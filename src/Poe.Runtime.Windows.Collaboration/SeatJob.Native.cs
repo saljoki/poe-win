@@ -72,12 +72,12 @@ internal static partial class SeatJob
         if(!ok)throw new Win32Exception(Marshal.GetLastPInvokeError(),stage);
     }
 
-    static (SafeProcessHandle Process,SafeFileHandle Thread) StartSuspended(WindowsSeat seat,SafeFileHandle job,
-        string scratch,string environment,AnonymousPipeServerStream input,AnonymousPipeServerStream output,AnonymousPipeServerStream error)
+    static (SafeProcessHandle Process,SafeFileHandle Thread) StartSuspended(WindowsSeat seat,IReadOnlyList<string> client,
+        SafeFileHandle job,string scratch,string environment,AnonymousPipeServerStream input,AnonymousPipeServerStream output,AnonymousPipeServerStream error)
     {
         var arguments = new List<string>{seat.Executable};
         if(seat.Script!=null)arguments.Add(seat.Script);
-        arguments.AddRange(Poe.Providers.NativeInvocation.Arguments(seat.Family));
+        arguments.AddRange(client);
         return StartSuspended(seat.Executable,arguments,job,scratch,environment,input,output,error);
     }
 

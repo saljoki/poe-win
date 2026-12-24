@@ -76,37 +76,97 @@ public sealed partial class ProjectMemory : IDisposable
             }
             else if (version!=2 || owner!=ApplicationId) throw new InvalidOperationException("Unsupported project memory schema");
             tx.Commit();
-            // A host-controlled store is cleared once its control store has accepted it (BindNoteControls).
-            if (!hostControlled) ClearEarlierDeletions();
+            // ProjectMemoryHost does both once its control store has accepted this one.
+            if (!hostControlled) { RecordForgetting(); Wipe(); }
         }
         catch { db.Dispose(); throw; }
     }
 
-    // #116: SQLite leaves the bytes of a deleted row in the file unless told to overwrite them. The setting lasts for one
-    // connection, so every open sets it and refuses to go on without it.
+    // #116: SQLite leaves the bytes of a deleted row in the file unless told to overwrite them. A wipe also copies every
+    // live note, and that copy must not go to a temporary file outside the private directory. A change must not reach the
+    // file before its commit: the host learns of an abandoned change only from the checkpoint that it reserves just before
+    // that. These settings last for one connection, so every open sets them and refuses to go on without them.
     void OverwriteFreed()
     {
-        using var cmd=Command("PRAGMA secure_delete=ON");
+        using var cmd=Command("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_spill=OFF");
         cmd.ExecuteNonQuery();
         cmd.CommandText="PRAGMA secure_delete";
         if (Convert.ToInt64(cmd.ExecuteScalar())!=1) throw new InvalidOperationException("Project memory requires SQLite secure_delete");
+        cmd.CommandText="PRAGMA temp_store";
+        if (Convert.ToInt64(cmd.ExecuteScalar())!=2) throw new InvalidOperationException("Project memory requires SQLite temp_store=MEMORY");
+        cmd.CommandText="PRAGMA cache_spill";
+        if (Convert.ToInt64(cmd.ExecuteScalar())!=0) throw new InvalidOperationException("Project memory requires SQLite cache_spill=OFF");
     }
 
-    // The search index has its own setting, kept in the file: without it a deleted note's terms stay until a later merge. A
-    // store without it is new or was written before this rule, so anything deleted earlier is cleared once: VACUUM drops the
-    // freed pages, then the index is rebuilt from the live notes. The setting commits with the rebuild, so an interrupted run
-    // starts again.
-    void ClearEarlierDeletions()
+    // secure_delete does not reach every copy of a note. SQLite can leave an older one in the unused part of a page when it
+    // moves rows, and words_idx keeps a deleted word that marks where a page of the index begins. So the file records that a
+    // wipe is owed, in the transaction that removes or replaces a text. The triggers are kept in the file, so an earlier
+    // build that opens it records this too. A store without them may already hold such text and owes a wipe at once.
+    void RecordForgetting()
     {
-        using var cmd=Command("SELECT count(*) FROM words_config WHERE k='secure-delete' AND v=1");
+        using var cmd=Command("SELECT count(*) FROM main.sqlite_schema WHERE name='wipe'");
         if (Convert.ToInt64(cmd.ExecuteScalar())!=0) return;
-        cmd.CommandText="VACUUM main";
-        cmd.ExecuteNonQuery();
         using var tx=db.BeginTransaction();
         cmd.Transaction=tx;
-        cmd.CommandText="INSERT INTO words(words) VALUES('rebuild'); INSERT INTO words(words,rank) VALUES('secure-delete',1);";
+        cmd.CommandText="""
+            CREATE TABLE main.wipe(owed INTEGER NOT NULL);
+            INSERT INTO main.wipe VALUES(1);
+            CREATE TRIGGER main.owe_removed AFTER DELETE ON notes BEGIN UPDATE wipe SET owed=1; END;
+            CREATE TRIGGER main.owe_replaced AFTER UPDATE OF body ON notes BEGIN UPDATE wipe SET owed=1; END;
+            INSERT INTO words(words,rank) VALUES('secure-delete',1);
+            """;
         cmd.ExecuteNonQuery();
         tx.Commit();
+    }
+
+    // False while the file may still hold text that was deleted, expired or replaced, and when the file cannot be read.
+    // A note past its retention day is hidden at once, but its text stays until a sweep succeeds. A sweep that fails takes
+    // its own record of the wipe back with it, so the note counts here too.
+    public bool ForgottenTextErased
+    {
+        get
+        {
+            int day=Math.Max(Today,utcDay().DayNumber);
+            try
+            {
+                using var cmd=Command("SELECT NOT EXISTS(SELECT 1 FROM main.notes WHERE retain<=$day)",("$day",day));
+                cmd.CommandTimeout=WipeSeconds;
+                return !WipeOwed() && cmd.ExecuteScalar() is 1L;
+            }
+            catch (SqliteException) { return false; }
+        }
+    }
+
+    // How long a wipe waits for another program. The change itself is made, so its caller does not wait longer.
+    const int WipeSeconds=2;
+    bool WipeOwed()
+    {
+        using var cmd=Command("SELECT owed FROM main.wipe");
+        cmd.CommandTimeout=WipeSeconds;
+        return cmd.ExecuteScalar() is not 0L;
+    }
+
+    // Writes the search index and then the whole file again from the notes that are left. The rebuild and VACUUM each take
+    // the exclusive lock before they do any work, so a program that is reading the file is found first, however large the
+    // file is. A crash or a refusal leaves the wipe owed. The next change, Expire or open tries again. Pages may go to the
+    // file early here, or the whole file would have to fit in the page cache as well.
+    internal bool Wipe()
+    {
+        try
+        {
+            if (!WipeOwed()) return true;
+            using var cmd=Command("PRAGMA cache_spill=ON; BEGIN EXCLUSIVE; INSERT INTO words(words) VALUES('rebuild'); COMMIT; VACUUM main; UPDATE main.wipe SET owed=0;");
+            cmd.CommandTimeout=WipeSeconds;
+            cmd.ExecuteNonQuery();
+            return true;
+        }
+        catch (SqliteException)
+        {
+            // SQLite does not end the transaction after every failure of the rebuild. When none is open this does nothing.
+            _=SQLitePCL.raw.sqlite3_exec(db.Handle,"ROLLBACK");
+            return false;
+        }
+        finally { _=SQLitePCL.raw.sqlite3_exec(db.Handle,"PRAGMA cache_spill=OFF"); }
     }
 
     SqliteCommand Command(string sql,params (string,object?)[] args)
@@ -178,7 +238,7 @@ public sealed partial class ProjectMemory : IDisposable
     }
 
     // The host publishes this instance only after every persisted head has been replayed or withdrawn.
-    // SQLite holds the pending IDs so startup does not also need an in-memory copy of the entire index.
+    // SQLite holds the pending IDs, in memory (OverwriteFreed).
     internal void ReplaySources(Action replay)
     {
         using var begin=Command("CREATE TEMP TABLE pending_replay(id TEXT PRIMARY KEY); INSERT INTO pending_replay SELECT id FROM heads");

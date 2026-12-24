@@ -121,13 +121,14 @@ public sealed class EnrolledOllamaProvider : IProviderAdapter
                 chat = new OllamaChat(transport, agent.ModelId, pin.ModelSha256, pin.ContextTokens,
                     screen, () => Refusal() == null, clock);
                 var result = await chat.InvokeAsync(turn, permit.OutputTokens, prompt, stop.Token);
-                return Refusal() ?? result;
+                return Refusal() is {} late ? late with { Usage = chat.WithheldUsage } : result;
             }
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             // Native broker, renderer and stream failures never expose diagnostics or release an unverified answer.
-            return cancellation.IsCancellationRequested ? Stop(TurnStatus.Cancelled, "turn.cancelled") : Withhold();
+            return (cancellation.IsCancellationRequested ? Stop(TurnStatus.Cancelled, "turn.cancelled") : Withhold())
+                with { Usage = chat?.WithheldUsage };
         }
     }
 

@@ -218,6 +218,8 @@ internal static class AlphaRoomsEndpoints
             execution = AlphaRooms.Execution(room),
             state = Code(state.State),
             reason = state.StateReason,
+            // Why the last refused turn was refused: policy's reason code, or that of the host check that stopped it.
+            refusal = snapshot.Events.LastOrDefault(e => e is { Kind: PeerEventKind.Settled, Status: TurnStatus.Denied })?.Reason,
             allowedActions = await host.AllowedActionsAsync(snapshot, ct, active),
             room.Brief,
             deadlineUtc = state.Room.Budget.DeadlineUtc == DateTimeOffset.UnixEpoch ? (DateTimeOffset?)null : state.Room.Budget.DeadlineUtc,

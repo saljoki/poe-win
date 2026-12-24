@@ -45,10 +45,10 @@ function Assert-PoeLiveStatusDirectory([string]$Record,[string]$Data) {
         (Get-Item -Force -LiteralPath $data).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid status directory.' }
     $acl=Get-Acl -LiteralPath $data
     $trusted=@('S-1-5-18','S-1-5-32-544')
-    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted -or -not $acl.AreAccessRulesProtected) { throw 'Unsafe status directory owner or inheritance.' }
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted -or -not $acl.AreAccessRulesProtected) { throw "Unsafe status directory owner or inheritance: $Data" }
     foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
         if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted -and
-            ($rule.FileSystemRights -band [Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership')) { throw 'Unsafe status directory grant.' }
+            ($rule.FileSystemRights -band [Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership')) { throw "Unsafe status directory grant: $Data" }
     }
 }
 
@@ -57,6 +57,7 @@ function Remove-PoeOwnedLiveStatus([string]$State,[string]$Data) {
     try { $null=[IO.File]::GetAttributes($record) }
     catch [IO.FileNotFoundException] { return }
     catch [IO.DirectoryNotFoundException] { return }
+    if (-not [IO.Directory]::Exists($Data)) { return }
     Assert-PoeLiveStatusDirectory $record $Data
     # Only unlink this name in the verified, administrator-owned directory.
     [IO.File]::Delete((Join-Path $Data 'live-status.json'))

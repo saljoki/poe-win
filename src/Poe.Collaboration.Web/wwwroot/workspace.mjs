@@ -123,6 +123,12 @@ export async function fetchWorkspaceOverview(fetcher = fetch) {
 
 const TERMINAL_DECISION_STATUSES = new Set(['approved', 'rejected', 'expired', 'cancelled', 'superseded']);
 
+// The shared texts for these codes speak of rooms, and a decision can be about something else.
+const DECISION_ERRORS = {
+  denied: 'The host refused this decision. If it saves a file, check that nothing in the data folder already has that name, and that the host can write to policy-decisions.sqlite there.',
+  notFound: 'This decision is no longer offered. Review the refreshed page.'
+};
+
 function isTerminalDecisionStatus(status) {
   return typeof status === 'string' && TERMINAL_DECISION_STATUSES.has(status);
 }
@@ -264,10 +270,11 @@ export function initWorkspace(options = {}) {
     try {
       const outcome = await decisionTracker.submit(decisionId, action, renderEngineering);
       if (outcome.skipped) return;
-      showNotice('');
+      showNotice(outcome.result.status === 'cancelled'
+        ? 'The host could not finish this, so the decision is cancelled. Nothing was saved. Restart the host to try again.' : '');
       await refreshOverview();
     } catch (error) {
-      showNotice(error instanceof ApiError ? error.message : 'Unable to submit workspace decision. Refreshing status.');
+      showNotice(error instanceof ApiError ? DECISION_ERRORS[error.code] ?? error.message : 'Unable to submit workspace decision. Refreshing status.');
       // Reconcile state after an ambiguous or dropped response.
       await refreshOverview();
     }
@@ -307,8 +314,12 @@ export function initWorkspace(options = {}) {
     render();
   }
 
+  function refused(error) {
+    return error instanceof ApiError && (error.code === 'unauthorized' || error.code === 'denied');
+  }
+
   function unavailableReasonForError(error) {
-    if (error instanceof ApiError && (error.code === 'unauthorized' || error.code === 'denied')) {
+    if (refused(error)) {
       return 'Workspace authentication or authorization failed; cached artifacts, decisions, and rooms are withheld until a fresh authenticated response arrives.';
     }
     if (error instanceof ApiError && error.code === 'unavailable') {
@@ -329,7 +340,7 @@ export function initWorkspace(options = {}) {
       // malformed nested overview shapes, render failure, or transport loss until a fresh
       // authenticated overview arrives. Do not clear decisionTracker so unresolved approval
       // retry keys remain intact across outages.
-      overview = unavailableOverview(unavailableReasonForError(error));
+      overview = unavailableOverview(unavailableReasonForError(error), !refused(error));
       render();
     }
   }

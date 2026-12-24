@@ -124,7 +124,8 @@ Check(Wire.Decode<ApiError>(await Send(roomPath,409)).Code==ErrorCode.HostBusy,"
 service.Failure=new InvalidOperationException("private failure detail");
 Check(Wire.Decode<ApiError>(await Send(roomPath,503)).Detail=="Unavailable","private error leaked");
 // Pilot retention defaults (#75): the Rooms HTTP surface reads and appends, and offers no way to delete history or to
-// export it. Deletion and external export stay disabled until the owner decides otherwise.
+// export it. Deletion and external export stay disabled until the owner decides otherwise. This checks names only: the
+// workspace decisions route can save the synthetic report, which is not history (storage.md).
 var routes=sources!.SelectMany(d=>d.Endpoints).OfType<RouteEndpoint>()
     .Select(e=>(Pattern:e.RoutePattern.RawText??"",Methods:e.Metadata.GetMetadata<IHttpMethodMetadata>()?.HttpMethods??[]))
     .Where(r=>r.Pattern.StartsWith(api,StringComparison.Ordinal)).ToArray();

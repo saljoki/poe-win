@@ -1,6 +1,8 @@
 using System.Collections.Immutable;
 using System.Reflection;
 using System.Text;
+using System.Text.Json;
+using Poe.Alpha.Onboarding;
 using Poe.Contracts;
 using Poe.Providers;
 using Poe.Runtime.Windows.Collaboration;
@@ -17,6 +19,7 @@ internal static class ActivationChecks
     internal static async Task Run(Action<bool,string> check)
     {
         RiskChecks(check);
+        OnboardingChecks(check);
         ActivationRefusals(check);
         PublicSurface(check);
         await ActivatedLaunch(check);
@@ -28,12 +31,12 @@ internal static class ActivationChecks
         RecordChecks(check);
     }
 
-    static WindowsSeat Seat(NativeFamily family)=>new(family,Guid.NewGuid(),Guid.NewGuid(),"stand-in",SeatSid,
+    internal static WindowsSeat Seat(NativeFamily family)=>new(family,Guid.NewGuid(),Guid.NewGuid(),"stand-in",SeatSid,
         @"C:\Program Files\Stand-in\"+(family==NativeFamily.Claude?"claude":"codex")+".exe",new string('b',64),
         DateTimeOffset.UtcNow.AddMinutes(-5),new());
-    static SeatActivationSettings Settings(NativeFamily family)=>new("PoeRooms-Seat-"+(family==NativeFamily.Claude?"Claude":"Codex"),
+    internal static SeatActivationSettings Settings(NativeFamily family)=>new("PoeRooms-Seat-"+(family==NativeFamily.Claude?"Claude":"Codex"),
         @"C:\Program Files\PoeWin\rooms-seat-"+(family==NativeFamily.Claude?"claude":"codex"),Image,HostSid);
-    static string[] Risks(NativeFamily family)=>family==NativeFamily.Codex?[SeatRisks.CodexApplyPatchReads]:[];
+    internal static string[] Risks(NativeFamily family)=>family==NativeFamily.Codex?[SeatRisks.CodexApplyPatchReads]:[];
 
     static void Refuses<T>(Action action,string name,Func<T,bool>? message=null) where T:Exception
     {
@@ -61,6 +64,48 @@ internal static class ActivationChecks
             "decision 17: a repeated code is refused");
         Refuses<InvalidDataException>(()=>SeatRisks.Check(NativeFamily.Codex,["CODEX.APPLY_PATCH_READS"]),
             "decision 17: codes are matched exactly");
+    }
+
+    // #178: the onboarding preflight reads Seats without this assembly, and must accept and refuse what the host does.
+    static void OnboardingChecks(Action<bool,string> check)
+    {
+        static bool Host(Action rule){try{rule();return true;}catch(Exception e) when(e is InvalidDataException or ArgumentException){return false;}}
+        static bool Preflight(WindowsSeat seat,string?[]? risks,string? without=null)
+        {
+            var entry=new Dictionary<string,object?>{["Family"]=seat.FamilyName,["AgentId"]=seat.AgentId,["ProviderId"]=seat.ProviderId,["ModelId"]=seat.ModelId,
+                ["AccountSid"]=seat.AccountSid,["Executable"]=seat.Executable,["ExecutableSha256"]=seat.ExecutableSha256,["ScriptSha256"]=seat.ScriptSha256,["OperatorConsentUtc"]="2026-12-04T10:00:00Z",["AcceptedRisks"]=risks};
+            if(without!=null)entry.Remove(without);
+            return PilotConfigReport.Read(JsonSerializer.SerializeToUtf8Bytes(new {Enabled=true,Port=8741,ServerCertificate=new string('1',64),
+                OperatorCertificate=new string('2',64),Seats=new[]{entry}}),DateTimeOffset.UtcNow).Valid;
+        }
+        var families=Enum.GetValues<NativeFamily>();
+        string[] known=[..families.SelectMany(f=>SeatRisks.Required(f)).Distinct()];
+        foreach(var family in families)
+        {
+            var seat=Seat(family);
+            string[] required=[..SeatRisks.Required(family)];
+            string?[]?[] lists=[null,[],[null],["codex.other"],known,[..known,..known],[..known,"codex.other"],[..known,null],[..known.Select(r=>r.ToUpperInvariant())],required];
+            check(lists.All(risks=>Preflight(seat,risks)==Host(()=>SeatRisks.Check(family,risks!))) && Preflight(seat,required),
+                family+": the onboarding preflight accepts and refuses the same AcceptedRisks as the host");
+            (string Name,WindowsSeat Read)[] lost=[("AgentId",seat with {AgentId=default}),("ProviderId",seat with {ProviderId=default}),("ModelId",seat with {ModelId=null!}),
+                ("AccountSid",seat with {AccountSid=null!}),("Executable",seat with {Executable=null!}),("ExecutableSha256",seat with {ExecutableSha256=null!}),
+                ("OperatorConsentUtc",seat with {OperatorConsentUtc=default})];
+            check(lost.All(l=>!Host(()=>SeatActivation.Create(l.Read,required,Settings(family))) && !Preflight(seat,required,l.Name)),
+                family+": the onboarding preflight refuses a seat without a member that the host needs");
+            string sha=new('b',64), folder=@"C:\Program Files\Stand-in\";
+            WindowsSeat node=seat with {Executable=folder+"node.exe",Script=folder+"cli.js",ScriptSha256=sha};
+            WindowsSeat[] good=[seat,node,node with {ScriptSha256=sha.ToUpperInvariant()},seat with {Executable=seat.Executable.ToUpperInvariant()},seat with {ExecutableSha256=sha.ToUpperInvariant()},
+                seat with {ModelId=new('m',128)},seat with {AccountSid="S-1-5-21-1-2-3-1000"},seat with {AccountSid="S-1-5-21-4294967295-2-3-1001"}];
+            WindowsSeat[] damaged=[seat with {AgentId=Guid.Empty},seat with {ProviderId=Guid.Empty},seat with {ModelId=" "},seat with {ModelId=new('m',129)},
+                ..new[]{"S-1-5-32-544","S-1-5-21-1-2-3-999","S-1-5-21-1-2-1001","S-1-5-21-4294967296-2-3-1001","S-1-5-21-0-2-3-1001"," "+SeatSid,SeatSid+"\n"}.Select(s=>seat with {AccountSid=s}),
+                ..new[]{"",sha[1..],sha+"b",new('g',64)}.SelectMany(h=>new[]{seat with {ExecutableSha256=h},node with {ScriptSha256=h}}),
+                ..new[]{seat.FamilyName+".exe",@"\\server\share\"+seat.FamilyName+".exe","C:/clients/"+seat.FamilyName+".exe",folder+"other.exe",folder+"node.exe",folder+"x"+seat.FamilyName+".exe",
+                    @"C:\"+new string('p',260)+@"\"+seat.FamilyName+".exe"}.Select(f=>seat with {Executable=f}),
+                node with {ScriptSha256=null},node with {Executable=seat.Executable},seat with {ScriptSha256=sha}];
+            check(good.All(s=>Preflight(s,required) && Host(()=>SeatActivation.Create(s,required,Settings(family)))) &&
+                !damaged.Any(s=>Preflight(s,required) || Host(()=>SeatActivation.Create(s,required,Settings(family)))),
+                family+": the onboarding preflight accepts and refuses the same values in a seat as the host");
+        }
     }
 
     static void ActivationRefusals(Action<bool,string> check)
@@ -113,6 +158,7 @@ internal static class ActivationChecks
             "AttendedSeats.Create(AttendedSeatOptions,ISeatUsageHold,AttendedApproval,Func`2,TimeProvider)",
             "NativeSeats.Activated(SeatActivation,ISeatUsageHold,TimeProvider)",
             "NativeSeats.Antigravity(AgentRegistration,AntigravityRoutineEnrollment,Func`2,ISeatUsageHold,TimeProvider)",
+            "NativeSeats.Grok(AgentRegistration,GrokEnrollment,Func`2,ISeatUsageHold,TimeProvider)",
             "WindowsTurnLauncher..ctor(TimeProvider)",
             "WindowsTurnLauncher.CreateActivatedAdapter(SeatActivation,AgentRegistration,Boolean,TimeProvider)",
             "WindowsTurnLauncher.CreateEnrolledAdapter(WindowsSeat,AgentRegistration,Boolean,TimeProvider)",
@@ -127,9 +173,9 @@ internal static class ActivationChecks
             "decision 14: an activated adapter needs an activation");
     }
 
-    static AgentRegistration Registration(WindowsSeat seat)=>new(seat.AgentId,seat.ProviderId,seat.ModelId,[Capability.StructuredResponse],
+    internal static AgentRegistration Registration(WindowsSeat seat)=>new(seat.AgentId,seat.ProviderId,seat.ModelId,[Capability.StructuredResponse],
         "native."+seat.FamilyName,true,Entitlement.Permitted);
-    static TurnRequest Turn(WindowsSeat seat)=>new(Guid.NewGuid(),Guid.NewGuid(),seat.AgentId,1,TurnPurpose.InitialAssessment,RoomMode.Roundtable,
+    internal static TurnRequest Turn(WindowsSeat seat)=>new(Guid.NewGuid(),Guid.NewGuid(),seat.AgentId,1,TurnPurpose.InitialAssessment,RoomMode.Roundtable,
         "reviewer",new([],false,null),DateTimeOffset.UtcNow.AddMinutes(2),[Capability.StructuredResponse]);
 
     static async Task ActivatedLaunch(Action<bool,string> check)

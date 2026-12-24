@@ -197,6 +197,32 @@ internal static class EnrolledOllamaGuards
                 inventory.StartsWith("GET /api/tags ", StringComparison.Ordinal) && chat.StartsWith("POST /api/chat ", StringComparison.Ordinal) &&
                 screenFault.Releases == 1, "answer-screen fault after the POST withholds the answer without retry and releases the lease once");
 
+            // Each stop follows a reply that was read in full. Its answer is withheld and its token counts are known.
+            foreach (var (source,status) in new[]{("caller",TurnStatus.Cancelled),("lease",TurnStatus.Unknown),("enrollment",TurnStatus.Unknown),
+                ("deadline",TurnStatus.TimedOut),("screen fault",TurnStatus.Unknown),("screen fault after cancellation",TurnStatus.Cancelled)})
+            foreach (var (usage,kept) in new (TokenUsage,bool)[]{(new(9,4),false),(new(81915,4),false),(new(9,null),false),(new(81915,5),true),(new(81919,41),true)})
+            {
+                using var caller=new CancellationTokenSource();
+                var h=new Host(agent,turn) { Reply=q=>EnrolledOllamaChecks.Counted(q,usage) };
+                var adapter=h.Adapter(clock,text=>{
+                    if (text!="synthetic answer" || !source.StartsWith("screen",StringComparison.Ordinal)) return false;
+                    if (source!="screen fault") caller.Cancel();
+                    throw new ArgumentException("Fixture answer screen unavailable");
+                });
+                h.OnResolve=()=>{
+                    if (h.Wire?.Requests.Count!=2) return;
+                    if (source=="caller") caller.Cancel();
+                    else if (source=="lease") h.Revocation.Cancel();
+                    else if (source=="enrollment") h.Pin=null;
+                    else if (source=="deadline") clock.Now=turn.DeadlineUtc;
+                };
+                var result=await adapter.InvokeAsync(turn,caller.Token);
+                clock.Now=baseTime;
+                result.Validate();
+                check(result.Status==status && result.Answer==null && result.Usage==(kept?usage:null) && h.Wire!.Requests.Count==2 && h.Releases==1,
+                    source+" after the reply "+(kept?"still reports a use of the whole window ":"reports nothing that would release the reservation ")+usage);
+            }
+
             foreach (var source in new[]{"caller","lease","deadline"})
             {
                 using var caller=new CancellationTokenSource();

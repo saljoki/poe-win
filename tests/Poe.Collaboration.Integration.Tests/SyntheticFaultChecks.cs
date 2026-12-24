@@ -92,7 +92,9 @@ internal static class SyntheticFaultChecks
             }
             catch (Exception ex) when (ex is not TimeoutException) { error = ex; }
             finally { Console.SetOut(prior); }
-            Check(error is not null && !Directory.Exists(path), name + " refuses before the Rooms store opens");
+            // Policy's answers are kept even when the exercise fails, so the folder holds their log and nothing else.
+            Check(error is not null && Directory.GetFileSystemEntries(path).SequenceEqual([Path.Combine(path, HostPolicy.DecisionFile)]),
+                name + " refuses before the Rooms store opens");
             var published = output.ToString() + error;
             Check(!published.Contains(PrivateDiagnostic) && !published.Contains(Screened) &&
                 !published.Contains("Synthetic synthesis.") && !published.Contains(new string('Z', 256)),
@@ -130,8 +132,9 @@ internal static class SyntheticFaultChecks
         var owner = new Caller(Guid.NewGuid());
         bool tested = false;
         bool currentClaim = false;
-        var admissions = new Dictionary<string, (bool Denied, UsageTotals Totals)>();
-        var exercise = await SyntheticWorkspace.StartAsync(owner, new Uri("https://127.0.0.1:18741"), default,
+        var admissions = new Dictionary<string, (string? Denied, UsageTotals Totals)>();
+        using var decisions = new PolicyDecisionChecks.Fixture();
+        var exercise = await SyntheticWorkspace.StartAsync(owner, new Uri("https://127.0.0.1:18741"), decisions.Log, default,
             new SyntheticWorkspaceHooks(BeforeDispatch: c =>
             {
                 if (tested) return;
@@ -149,25 +152,30 @@ internal static class SyntheticFaultChecks
                         return (e, pin);
                     });
                     var authority = new SyntheticTurnAuthority(c.Owner, c.Spec, c.Registry, ledger, seats,
-                        new Grants(scenario == "insufficient capability grant"), c.Work.DeadlineUtc, TimeProvider.System);
+                        new Grants(scenario == "insufficient capability grant"), decisions.Log, c.Work.DeadlineUtc, TimeProvider.System);
                     var token = Guid.NewGuid();
-                    bool denied = false;
+                    string? denied = null;
                     try
                     {
                         authority.ReserveAsync(c.Work.Item.To, c.Work.Item.ItemId, token, c.ClaimVersion,
                             () => c.State.Version + (scenario == "stale room version" ? 1 : 0), default).GetAwaiter().GetResult();
                     }
-                    catch (ContractException error) when (error.Code == ErrorCode.Denied) { denied = true; }
+                    catch (ContractException error) when (error.Code == ErrorCode.Denied) { denied = RoomTurnAuthority.Refusal(error); }
                     var totals = ledger.Totals(c.Spec.ProjectId!.Value, BudgetDimension.Room, c.Spec.RoomId);
                     admissions.Add(scenario, (denied, totals));
-                    if (!denied) authority.Settle(token, null);
+                    if (denied is null) authority.Settle(token, null);
                 }
                 tested = true;
             }));
         Check(currentClaim, "the admitted room version is the current durable C15 claim sequence");
         foreach (var (scenario, outcome) in admissions)
-            Check(scenario == "control" ? !outcome.Denied && outcome.Totals.OpenReservations == 1 :
-                outcome.Denied && outcome.Totals.OpenReservations == 0 && outcome.Totals.BudgetConsumed == 0,
+            Check(scenario == "control" ? outcome.Denied is null && outcome.Totals.OpenReservations == 1 :
+                outcome.Denied == (scenario switch
+                {
+                    "insufficient capability grant" => "policy.capability_not_negotiated",
+                    "different admitted model" => "policy.agent_identity_digest_mismatch",
+                    _ => "host.admission_refused"   // The host's own check of the room version comes first.
+                }) && outcome.Totals.OpenReservations == 0 && outcome.Totals.BudgetConsumed == 0,
                 "independent C28 admission and real C30 charge for " + scenario);
         Check(tested && exercise.ReadSynthesis(owner).Contains("Planner", StringComparison.Ordinal),
             "isolated authority comparisons leave the original synthetic exercise able to finish");

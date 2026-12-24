@@ -11,6 +11,9 @@ internal sealed class MemoryPeerLog : IPeerLog
     internal int Appends;
     // Runs once, inside the next read, before the read returns (to interleave a host stop with a settlement read).
     internal Func<Task>? DuringNextRead;
+    // The next append fails: before it is written, or after it is written and before it is acknowledged.
+    internal Exception? RefuseNextAppend;
+    internal bool LoseNextAcknowledgement;
     public async Task<ImmutableArray<PeerEvent>> ReadAsync(Guid roomId, CancellationToken cancellation)
     {
         if (Interlocked.Exchange(ref DuringNextRead, null) is { } hook) await hook();
@@ -19,9 +22,11 @@ internal sealed class MemoryPeerLog : IPeerLog
     public Task<long> AppendAsync(Guid roomId, long expectedVersion, ImmutableArray<PeerEvent> events, CancellationToken cancellation)
     {
         var list = rooms.TryGetValue(roomId, out var existing) ? existing : rooms[roomId] = [];
+        if (Interlocked.Exchange(ref RefuseNextAppend, null) is { } refusal) throw refusal;
         if (list.Count != expectedVersion) throw new ContractException(ErrorCode.StaleVersion);
         foreach (var e in events) list.Add(e with { Sequence = list.Count + 1 });
         Appends++;
+        if (LoseNextAcknowledgement) { LoseNextAcknowledgement = false; throw new IOException("fixed fixture"); }
         return Task.FromResult((long)list.Count);
     }
     internal void Raw(Guid roomId, PeerEvent e) { var list = rooms[roomId]; list.Add(e with { Sequence = list.Count + 1 }); }
@@ -32,7 +37,15 @@ internal sealed class SteppedClock : TimeProvider
 {
     DateTimeOffset now = DateTimeOffset.UnixEpoch;
     readonly List<SteppedTimer> timers = [];
-    public override DateTimeOffset GetUtcNow() { lock (timers) return now; }
+    // Runs once, inside the next read, after the time was taken.
+    internal Action? OnNextRead;
+    public override DateTimeOffset GetUtcNow()
+    {
+        DateTimeOffset read;
+        lock (timers) read = now;
+        Interlocked.Exchange(ref OnNextRead, null)?.Invoke();
+        return read;
+    }
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
         var timer = new SteppedTimer(this, callback, state);
@@ -75,7 +88,9 @@ internal sealed class GrantPolicy : IPeerPolicy
     { Dispatches.Add((agentId, item, effective)); OnDispatch?.Invoke(agentId); return !DenyDispatch.Contains(agentId); }
     // Runs inside AuthorizeDispatch, after the claim and before the agent is called.
     internal Action<Guid>? OnDispatch;
-    public bool AuthorizeDelegation(Guid roomId, Guid delegator, Guid delegatee, ImmutableArray<string> delegated) => !VetoDelegation;
+    internal Exception? DelegationFault;
+    public bool AuthorizeDelegation(Guid roomId, Guid delegator, Guid delegatee, ImmutableArray<string> delegated) =>
+        DelegationFault is { } fault ? throw fault : !VetoDelegation;
 }
 
 internal sealed class ScriptedAgent(Guid id, Func<PeerWork, CancellationToken, Task<PeerOutcome>> reply) : IPeerAgent
@@ -158,6 +173,201 @@ internal static class PeerChecks
         await Determinism(check);
         await ReviewFindings(check);
         await AgentFaults(check);
+        await RefusedSettlements(check);
+    }
+
+    // #124: the log refuses a settlement for a moment. The outcome is kept and written later, from the log as it is then.
+    static async Task RefusedSettlements(Action<bool, string> check)
+    {
+        static Exception Busy() => new ContractException(ErrorCode.Unavailable);
+        // One turn for A. meanwhile runs after its settlement was refused.
+        async Task<(Harness H, Guid Item, CancellationTokenSource Host, Func<Task<PeerEvent[]>> Settled)> Refused(string row, Func<CancellationToken, Task<PeerOutcome>> reply,
+            Action<Harness, CancellationTokenSource>? inTurn = null, Action<MemoryPeerLog>? fault = null, TimeProvider? clock = null, Exception? expected = null)
+        {
+            var h = new Harness(clock: clock);
+            var host = new CancellationTokenSource();
+            h.Agents[A].Reply = async (_, ct) =>
+            {
+                inTurn?.Invoke(h, host);
+                if (fault is null) h.Log.RefuseNextAppend = expected ?? Busy(); else fault(h.Log);
+                return await reply(ct);
+            };
+            await h.Coordinator.OpenAsync(h.Room, default);
+            Exception? thrown = null;
+            try { await h.Coordinator.StepAsync(h.Room.RoomId, host.Token); } catch (Exception e) { thrown = e; }
+            var state = await h.Coordinator.ReadAsync(h.Room.RoomId, default);
+            var item = state.Items.Single(i => i.Item.To == A).Item.ItemId;
+            check(thrown is ContractException or IOException && (fault is not null || state.OpenClaim == item), "peer: a refused settlement is reported and leaves the claim open: " + row);
+            return (h, item, host, async () => [.. (await h.Events()).Where(e => e.Kind == PeerEventKind.Settled && e.ItemId == item)]);
+        }
+        static Task<PeerOutcome> Reply(PeerOutcome outcome) => Task.FromResult(outcome);
+        static Task<PeerOutcome> Stop(CancellationToken ct) => Task.FromCanceled<PeerOutcome>(ct);
+
+        // A confirmed host stop is written once, and the item goes back to the queue.
+        var stopped = await Refused("host stop", Stop, (_, host) => host.Cancel());
+        await stopped.H.Coordinator.SettlePendingAsync(default);
+        await stopped.H.Coordinator.SettlePendingAsync(default);
+        var after = await stopped.H.Coordinator.ReadAsync(stopped.H.Room.RoomId, default);
+        check(await stopped.Settled() is [{ Status: TurnStatus.Cancelled, Reason: PeerReasons.Interrupted }] && after.OpenClaim is null &&
+            after[stopped.Item].State == PeerItemState.Queued, "peer: a confirmed stop that the log refused is written once, as confirmed");
+
+        // Still refused: the outcome is kept for the next attempt.
+        var twice = await Refused("refused twice", Stop, (_, host) => host.Cancel());
+        int refusals = 0;
+        foreach (var refusal in new Exception[] { new IOException("fixed fixture"), Busy(), new ContractException(ErrorCode.StaleVersion) })
+        {
+            twice.H.Log.RefuseNextAppend = refusal;
+            try { await twice.H.Coordinator.SettlePendingAsync(default); } catch (Exception e) when (e == refusal) { refusals++; }
+        }
+        await twice.H.Coordinator.SettlePendingAsync(default);
+        check(refusals == 3 && await twice.Settled() is [{ Reason: PeerReasons.Interrupted }], "peer: a settlement that is refused again is reported, kept and then written once");
+
+        // An unconfirmed ending stays Unknown, with its own diagnostic, whatever happens in the meantime.
+        var unknown = await Refused("Unknown", _ => Reply(new(TurnStatus.Unknown, null, [], [], "runtime.cleanup_unverified")), (_, host) => host.Cancel());
+        await unknown.H.Coordinator.SettlePendingAsync(default);
+        check(await unknown.Settled() is [{ Status: TurnStatus.Unknown, Reason: "runtime.cleanup_unverified" }] &&
+            await unknown.H.Coordinator.ReadAsync(unknown.H.Room.RoomId, default) is { State: PeerRoomState.Paused, StateReason: PeerReasons.TurnUnknown }, "peer: an Unknown that the log refused is written as Unknown and pauses the room");
+
+        // The append was written but not acknowledged.
+        var lost = await Refused("lost acknowledgement", _ => Reply(Answer("the answer")), fault: log => log.LoseNextAcknowledgement = true);
+        int appends = lost.H.Log.Appends;
+        await lost.H.Coordinator.SettlePendingAsync(default);
+        check(await lost.Settled() is [{ Status: TurnStatus.Success }] && lost.H.Log.Appends == appends, "peer: a settlement whose acknowledgement was lost is not written twice");
+
+        // A recovery settled the claim first. Its record stands.
+        var recovered = await Refused("recovered first", _ => Reply(Answer("the answer")));
+        await recovered.H.NewCoordinator().StepAsync(recovered.H.Room.RoomId, default);
+        appends = recovered.H.Log.Appends;
+        await recovered.H.Coordinator.SettlePendingAsync(default);
+        check(await recovered.Settled() is [{ Status: TurnStatus.Unknown, Reason: PeerReasons.RecoveredUnknown, Answer: null }] && recovered.H.Log.Appends == appends,
+            "peer: a refused settlement never overwrites a recovery's record");
+
+        // The next step writes it too, before it dispatches anything else.
+        var stepped = await Refused("next step", _ => Reply(Answer("the answer")));
+        await stepped.H.Coordinator.StepAsync(stepped.H.Room.RoomId, default);
+        check(await stepped.Settled() is [{ Status: TurnStatus.Success, Answer: "the answer" }] && stepped.H.Calls.Count(c => c.Agent == A) == 1 && stepped.H.Calls.Count == 2,
+            "peer: without a stop, the next step writes the refused answer and goes on without calling the agent again");
+
+        // What the operator or the host did before the write counts, as for any late answer.
+        foreach (var (row, command, reason, kept) in new (string, Func<Harness, Task>, string, PeerRoomState)[]
+        {
+            ("cancel", h => h.Coordinator.CancelAsync(h.Room.RoomId, default), PeerReasons.Operator, PeerRoomState.Cancelled),
+            ("pause", h => h.Coordinator.PauseAsync(h.Room.RoomId, default), PeerReasons.InterruptedLate, PeerRoomState.Paused),
+            ("pause and resume", async h => { await h.Coordinator.PauseAsync(h.Room.RoomId, default); await h.Coordinator.ResumeAsync(h.Room.RoomId, default); },
+                PeerReasons.InterruptedLate, PeerRoomState.Running),
+        })
+        {
+            var late = await Refused("operator " + row, _ => Reply(Answer("the answer")));
+            await command(late.H);
+            await late.H.Coordinator.SettlePendingAsync(default);
+            check(await late.Settled() is [{ Status: TurnStatus.Cancelled, Answer: null } settled] && settled.Reason == reason &&
+                (await late.H.Coordinator.ReadAsync(late.H.Room.RoomId, default)).State == kept, "peer: an operator " + row + " before the refused answer is written discards the answer");
+        }
+        var hostStop = await Refused("host stop after the answer", _ => Reply(Answer("the answer")));
+        hostStop.Host.Cancel();
+        await hostStop.H.Coordinator.SettlePendingAsync(default);
+        check(await hostStop.Settled() is [{ Status: TurnStatus.Cancelled, Reason: PeerReasons.InterruptedLate, Answer: null }],
+            "peer: a host stop before the refused answer is written discards the answer");
+
+        // An operator note moves the log on. The answer is written at the new version.
+        var steered = await Refused("operator note", _ => Reply(Answer("the answer")));
+        steered.H.Log.Raw(steered.H.Room.RoomId, new(0, PeerEventKind.Steered, DateTimeOffset.UnixEpoch, Reason: PeerReasons.Operator, Text: "Note."));
+        await steered.H.Coordinator.SettlePendingAsync(default);
+        check(await steered.Settled() is [{ Status: TurnStatus.Success, Answer: "the answer" }], "peer: a refused answer is written after an operator note");
+
+        // The turn ended in time. Waiting for the log does not make it late.
+        var clock = new SteppedClock();
+        var inTime = await Refused("deadline passes while the log is busy", _ => Reply(Answer("the answer")), clock: clock);
+        clock.Advance(TimeSpan.FromHours(2));
+        await inTime.H.Coordinator.SettlePendingAsync(default);
+        check(await inTime.Settled() is [{ Status: TurnStatus.Success, Answer: "the answer" }], "peer: an answer in time stays one when the log is busy past the deadline");
+
+        // A refusal that would only repeat is not kept: the claim is recovered as Unknown, once.
+        var final = await Refused("final refusal", _ => Reply(Answer("the answer")), expected: new ContractException(ErrorCode.TooLarge));
+        await final.H.Coordinator.SettlePendingAsync(default);
+        bool none = await final.Settled() is [];
+        await final.H.Coordinator.StepAsync(final.H.Room.RoomId, default);
+        check(none && await final.Settled() is [{ Status: TurnStatus.Unknown, Reason: PeerReasons.RecoveredUnknown }], "peer: a settlement that the log refuses for good is dropped and recovered as Unknown");
+
+        // The coordinator's own fault while it plans the intents is no refusal by the log. The next step recovers the claim,
+        // and another room goes on.
+        foreach (var (row, intent) in new[] { ("credential screen", Ask(ScreenDown, B)), ("delegation policy", Delegate(B, "Read it.", "tools.read")) })
+        {
+            var h = new Harness();
+            h.Policy.DelegationFault = new InvalidOperationException("fixed fixture");
+            h.Script(A, w => w.RoomId == h.Room.RoomId ? Answer("the answer", default, intent) : Answer("ack"));
+            var other = h.Room with { RoomId = Guid.Parse("00000000-0000-4000-8000-000000000200") };
+            await h.Coordinator.OpenAsync(h.Room, default);
+            await h.Coordinator.OpenAsync(other, default);
+            async Task<string> Step(Guid room)
+            {
+                try { return (await h.Coordinator.StepAsync(room, default)).ToString(); }
+                catch (Exception e) when (e is ContractException or InvalidOperationException) { return e.GetType().Name; }
+            }
+            string first = await Step(h.Room.RoomId), second = await Step(h.Room.RoomId), next = await Step(other.RoomId);
+            var state = await h.Coordinator.ReadAsync(h.Room.RoomId, default);
+            check(first != "True" && second == "False" && state is { State: PeerRoomState.Paused, StateReason: PeerReasons.TurnUnknown, OpenClaim: null } &&
+                (await h.Events()).Single(e => e.Kind == PeerEventKind.Settled) is { Status: TurnStatus.Unknown, Reason: PeerReasons.RecoveredUnknown } &&
+                h.Calls.Count(c => c.Agent == A) == 2, $"peer: a {row} that fails on an intent leaves the claim to the next step, which recovers it as Unknown ({first}, {second})");
+            check(next == "True", $"peer: a {row} that failed on an intent does not hold up another room ({next})");
+        }
+
+        // A limit or a sign-in failure is no answer. If it came first, it is recorded as itself, so that the account is held.
+        foreach (var status in new[] { TurnStatus.UsageLimited, TurnStatus.AuthRequired })
+            foreach (var (row, command, kept) in new (string, Func<Harness, CancellationTokenSource, Task>, PeerRoomState)[]
+            {
+                ("a host stop", (_, host) => host.CancelAsync(), PeerRoomState.Running),
+                ("an operator pause", (h, _) => h.Coordinator.PauseAsync(h.Room.RoomId, default), PeerRoomState.Paused),
+                ("an operator pause and resume", async (h, _) => { await h.Coordinator.PauseAsync(h.Room.RoomId, default); await h.Coordinator.ResumeAsync(h.Room.RoomId, default); }, PeerRoomState.Running),
+                ("an operator cancel", (h, _) => h.Coordinator.CancelAsync(h.Room.RoomId, default), PeerRoomState.Cancelled),
+            })
+                foreach (bool cameFirst in new[] { true, false })
+                {
+                    string label = $"{status} that came {(cameFirst ? "before" : "after")} {row}";
+                    var limit = await Refused(label, _ => Reply(new(status, null, [], [], "provider.stop")), cameFirst ? null : (h, host) => command(h, host).GetAwaiter().GetResult());
+                    if (cameFirst) await command(limit.H, limit.Host);
+                    await limit.H.Coordinator.SettlePendingAsync(default);
+                    var expect = kept == PeerRoomState.Cancelled ? (TurnStatus.Cancelled, PeerReasons.Operator) :
+                        cameFirst ? (status, "provider.stop") : (TurnStatus.Cancelled, PeerReasons.InterruptedLate);
+                    check(await limit.Settled() is [{ Status: { } written } settled] && (written, settled.Reason) == expect &&
+                        (await limit.H.Coordinator.ReadAsync(limit.H.Room.RoomId, default)).State == kept, $"peer: a refused {label} is written as {expect.Item1}/{expect.Item2}");
+                }
+
+        // Another command is waiting for the busy log when the turn ends, so the settlement has to wait too. What happens in
+        // the meantime does not count as having reached the turn. Resume is refused: it only holds the place.
+        foreach (var (row, waiting, meanwhile, kept, answer) in new (string, Func<Harness, Task>, Action<SteppedClock, CancellationTokenSource>, PeerRoomState, TurnStatus)[]
+        {
+            ("an operator's pause is written first", h => h.Coordinator.PauseAsync(h.Room.RoomId, default), (_, _) => { }, PeerRoomState.Paused, TurnStatus.Cancelled),
+            ("the host stops", h => h.Coordinator.ResumeAsync(h.Room.RoomId, default), (_, host) => host.Cancel(), PeerRoomState.Running, TurnStatus.Cancelled),
+            ("the deadline passes", h => h.Coordinator.ResumeAsync(h.Room.RoomId, default), (time, _) => time.Advance(TimeSpan.FromHours(2)), PeerRoomState.Running, TurnStatus.Success),
+        })
+            foreach (var status in new[] { TurnStatus.UsageLimited, TurnStatus.AuthRequired, TurnStatus.Success })
+            {
+                var time = new SteppedClock();
+                var h = new Harness(clock: time);
+                using var host = new CancellationTokenSource();
+                var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var free = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var command = Task.CompletedTask;
+                h.Agents[A].Reply = (_, _) =>
+                {
+                    h.Log.DuringNextRead = () => free.Task;
+                    command = waiting(h);
+                    // The coordinator's first look at the clock after the turn. If there is none, it is waiting already.
+                    time.OnNextRead = () => { meanwhile(time, host); ended.TrySetResult(); };
+                    return Reply(status == TurnStatus.Success ? Answer("the answer") : new(status, null, [], [], "provider.stop"));
+                };
+                await h.Coordinator.OpenAsync(h.Room, default);
+                var step = h.Coordinator.StepAsync(h.Room.RoomId, host.Token);
+                if (await Task.WhenAny(ended.Task, Task.Delay(TimeSpan.FromSeconds(2))) != ended.Task) Interlocked.Exchange(ref time.OnNextRead, null)?.Invoke();
+                bool held = !command.IsCompleted && !step.IsCompleted;
+                free.SetResult();
+                try { await command; } catch (ContractException e) when (e.Code == ErrorCode.InvalidState) { }
+                await step;
+                var settled = (await h.Events()).Single(e => e.Kind == PeerEventKind.Settled);
+                check(held && settled.Status == (status == TurnStatus.Success ? answer : status) && (await h.Coordinator.ReadAsync(h.Room.RoomId, default)).State == kept,
+                    $"peer: {status} while {row} and the log is busy is written as {settled.Status}/{settled.Reason}");
+            }
     }
 
     // Every string the log holds, so a test can prove that an agent's exception text never reaches it.

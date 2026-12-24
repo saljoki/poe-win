@@ -14,6 +14,9 @@ internal sealed class OllamaChat(HttpMessageHandler transport, string model, str
     static TurnResult Stop(TurnStatus status,string code,TokenUsage? usage=null)=>new(status,null,usage,code,[]);
     // True once the client may have transmitted the excerpt, even if no reply was received.
     internal bool MayHaveSubmitted { get; private set; }
+    // The usage that stands even if the reply is withheld. A complete report releases what it leaves of the reservation,
+    // which is the context window, so counts that are not final are kept only if they use all of it.
+    internal TokenUsage? WithheldUsage { get; private set; }
 
     internal static TurnResult? Prepare(TurnRequest turn, int contextTokens, int templateReserve, int outputTokens,
         Func<TurnRequest,string> render, Func<string,bool> screen, out string prompt)
@@ -68,13 +71,13 @@ internal sealed class OllamaChat(HttpMessageHandler transport, string model, str
             var bytes=await ReadBoundedAsync(response.Content,stop.Token);
             var result=bytes.HasValue ? ReadReply(bytes.Value,outputTokens) : Stop(TurnStatus.Failed,"reply.too-large");
             stop.Token.ThrowIfCancellationRequested();
-            if (clock.GetUtcNow()>=turn.DeadlineUtc) return Stop(TurnStatus.TimedOut,"turn.timed-out");
+            if (clock.GetUtcNow()>=turn.DeadlineUtc) return Stop(TurnStatus.TimedOut,"turn.timed-out",WithheldUsage);
             return result;
         }
-        catch(OperationCanceledException) when(cancellation.IsCancellationRequested) {return Stop(TurnStatus.Cancelled,"turn.cancelled");}
-        catch(OperationCanceledException) when(deadline.IsCancellationRequested) {return Stop(TurnStatus.TimedOut,"turn.timed-out");}
+        catch(OperationCanceledException) when(cancellation.IsCancellationRequested) {return Stop(TurnStatus.Cancelled,"turn.cancelled",WithheldUsage);}
+        catch(OperationCanceledException) when(deadline.IsCancellationRequested) {return Stop(TurnStatus.TimedOut,"turn.timed-out",WithheldUsage);}
         catch(Exception e) when(e is IOException or HttpRequestException or OperationCanceledException)
-        {return Stop(TurnStatus.Unknown,"turn.unknown-no-retry");}
+        {return Stop(TurnStatus.Unknown,"turn.unknown-no-retry",WithheldUsage);}
     }
 
     async Task<bool> VerifyModelAsync(HttpClient client,CancellationToken cancellation)
@@ -122,24 +125,23 @@ internal sealed class OllamaChat(HttpMessageHandler transport, string model, str
 
     TurnResult ReadReply(ReadOnlyMemory<byte> bytes,int outputBudget)
     {
-        TurnResult Invalid()=>Stop(TurnStatus.Failed,"reply.invalid-terminal");
+        TokenUsage? known=null;
+        TurnResult Invalid()=>Stop(TurnStatus.Failed,"reply.invalid-terminal",known);
         try
         {
             using var doc=JsonDocument.Parse(bytes,new JsonDocumentOptions{MaxDepth=16,AllowDuplicateProperties=false});
             var root=doc.RootElement;
+            bool counted=TryCounter(root,"prompt_eval_count",out var input) & TryCounter(root,"eval_count",out var output);
+            TokenUsage? usage=input!=null || output!=null?new(input,output):null;
+            known=WithheldUsage=(input??0)+(output??0)<contextTokens?null:usage;
             if (root.GetProperty("model").GetString()!=model || root.GetProperty("done").ValueKind!=JsonValueKind.True ||
                 root.TryGetProperty("error",out _)) return Invalid();
+            // The enrolled model finished, so its counts are final even if the reply is refused below.
+            known=usage;
             var message=root.GetProperty("message");
             if (message.GetProperty("role").GetString()!="assistant") return Invalid();
-            if (message.TryGetProperty("tool_calls",out _)) return Stop(TurnStatus.Denied,"reply.tools-refused");
-            long? Counter(string name)
-            {
-                if (!root.TryGetProperty(name,out var field)) return null;
-                long count=field.GetInt64();
-                return count is >=0 and <=Wire.MaxExactInteger ? count : throw new FormatException();
-            }
-            var input=Counter("prompt_eval_count");var output=Counter("eval_count");
-            TokenUsage? usage=input!=null || output!=null?new(input,output):null;
+            if (message.TryGetProperty("tool_calls",out _)) return Stop(TurnStatus.Denied,"reply.tools-refused",usage);
+            if (!counted) return Invalid();
             if (input>=contextTokens) return Stop(TurnStatus.Failed,"reply.context-truncated",usage);
             var reason=root.GetProperty("done_reason").GetString();
             if (reason=="length") return Stop(TurnStatus.Failed,"reply.output-truncated",usage);
@@ -152,5 +154,14 @@ internal sealed class OllamaChat(HttpMessageHandler transport, string model, str
         }
         catch(Exception e) when(e is JsonException or InvalidOperationException or FormatException or OverflowException or KeyNotFoundException or ContractException)
         {return Invalid();}
+    }
+
+    // An absent count is null. One that is present but unusable is false and also null.
+    static bool TryCounter(JsonElement root,string name,out long? count)
+    {
+        count=null;
+        if (!root.TryGetProperty(name,out var field)) return true;
+        if (field.ValueKind!=JsonValueKind.Number || !field.TryGetInt64(out long value) || value is <0 or >Wire.MaxExactInteger) return false;
+        count=value;return true;
     }
 }

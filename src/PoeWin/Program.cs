@@ -4,6 +4,7 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
+using System.Runtime.ExceptionServices;
 using System.Runtime.Versioning;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -16,10 +17,13 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Poe.Contracts;
 using Poe.Collaboration.Engine;
 using Poe.Collaboration.Store;
 using Poe.Collaboration.Web;
+using Poe.Collaboration.Web.Features.Memory;
+using Poe.Policy;
 using Poe.Providers;
 using Poe.Runtime.Windows.Collaboration;
 using System.Diagnostics;
@@ -89,11 +93,18 @@ static class Program
             }
             if (args is ["rooms-channel", ..])
                 return ChannelCommands.RunAsync(Home, args[1..]).GetAwaiter().GetResult();
+            // Read-only, and often run as a seat account, which has no access to supervisor or Rooms state.
+            if (args is ["rooms-provider", ..])
+                return ProviderCommands.Run(args[1..], Console.Out, Console.Error);
             if (args is ["rooms"])
                 return RoomsPilot.ServeAsync(Path.Combine(Home, "rooms")).GetAwaiter().GetResult();
             // Started by the seat's on-demand task as the seat account. It never opens supervisor state.
             if (args is ["rooms-seat", var seatFamily] && seatFamily is "claude" or "codex")
                 return SeatWorker.ServeAsync(WorkerHome(), seatFamily, new RoomPrompt(SecretScan.Matches)).GetAwaiter().GetResult();
+            if (args is ["rooms-seat-hold", var holdFamily, var holdSeat, var holdHost] && holdFamily is "claude" or "codex")
+                return SeatHoldEnrollment.Run(State, holdFamily, holdSeat, holdHost);
+            if (args is ["rooms-seat-hold-move", var oldHost, var newHost, var holdStage])
+                return SeatHoldEnrollment.RunMove(State, oldHost, newHost, holdStage);
             var store = new RunStore(State);
             switch (args)
             {
@@ -301,7 +312,7 @@ internal static class RoomsPilot
     internal sealed record FeatureOptions(bool AgentRegistry = false, bool ProjectMemory = false,
         bool Tools = false, bool AdditionalProviders = false, bool LiveSessions = false,
         bool Engineering = false, bool Channels = false, bool Artifacts = false, bool SyntheticRoom = false,
-        bool AlphaRoom = false);
+        bool AlphaRoom = false, bool SavedSessions = false, bool Connectors = false, bool PersonalMemory = false);
 
     internal sealed record Options(bool Enabled, int Port, string ServerCertificate, string OperatorCertificate,
         SeatOptions[]? Seats = null, int ConfigVersion = 1, FeatureOptions? Features = null);
@@ -493,24 +504,37 @@ internal static class RoomsPilot
     // outcome. The engine cancels a provider call at its turn deadline (at most 720 s); the grace covers its cleanup.
     internal static readonly TimeSpan SettleBound = TimeSpan.FromSeconds(720 + 60);
 
+    // Kestrel stops before the scheduler and waits for its connections. One still open after this is dropped, so that a slow
+    // or silent client leaves the rest of the shutdown budget to the scheduler.
+    internal static readonly TimeSpan DrainLimit = TimeSpan.FromSeconds(5);
+
     // This owner is the only caller of StopAsync. A pump that completes before we stop it,
     // including one whose exception triggered StopApplication, is an unsuccessful service run.
     internal static async Task<int> RunMonitoredAsync(IHost host, BackgroundService pump, TimeSpan? settleBound = null)
     {
         var shutdown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var registration = host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping
-            .Register(() => shutdown.TrySetResult());
+        var stopping = host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping;
+        using var registration = stopping.Register(() => shutdown.TrySetResult());
         var maintenance = host.Services.GetService<ProjectMemoryRetention>()?.Completion;
-        await host.StartAsync();
+        // A stop can arrive while the host is still starting. It cancels the startup, and with it a scheduler that has already
+        // started. That is a requested stop: what has started is stopped below as usual.
+        try { await host.StartAsync(); }
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested)
+        {
+            // The .NET host logs the cancelled startup as an error of its own.
+            Console.WriteLine("The Rooms host was stopped while it was starting. The error \"Hosting failed to start\" belongs to that stop.");
+        }
+        bool stoppedWhileStarting = stopping.IsCancellationRequested;
         bool unexpectedMaintenanceStop;
         int exitCode = 0;
         try
         {
-            var execution = pump.ExecuteTask ?? throw new InvalidOperationException("Rooms scheduler did not start.");
+            var execution = pump.ExecuteTask ?? (stoppedWhileStarting ? shutdown.Task
+                : throw new InvalidOperationException("Rooms scheduler did not start."));
             if (maintenance == null) await Task.WhenAny(execution, shutdown.Task);
             else await Task.WhenAny(execution, maintenance, shutdown.Task);
             unexpectedMaintenanceStop = maintenance?.IsCompleted == true;
-            if (execution.IsCompleted)
+            if (execution.IsCompleted && (execution.IsFaulted || !stoppedWhileStarting))
             {
                 Console.Error.WriteLine("Rooms scheduler ended unexpectedly.");
                 exitCode = 1;
@@ -518,15 +542,24 @@ internal static class RoomsPilot
         }
         finally
         {
-            try { await host.StopAsync(); }
-            catch when (pump.ExecuteTask is { IsCompleted: false } settling)
+            try
+            {
+                await host.StopAsync();
+                if (pump is RoomsPump { StopRan: false } missed)
+                {
+                    using var budget = new CancellationTokenSource(host.Services.GetRequiredService<IOptions<HostOptions>>().Value.ShutdownTimeout);
+                    await missed.StopAsync(budget.Token);
+                }
+            }
+            catch when (pump is RoomsPump rooms)
             {
                 // The stop already failed and was logged at the deadline. The caller disposes the host, and with it the
-                // store, as soon as this returns: wait for the scheduler first so the provider's eventual result, its usage
-                // and its pause are recorded. Startup recovery handles a turn that outlasts the bound.
-                try { await settling.WaitAsync(settleBound ?? SettleBound); }
-                catch (TimeoutException) { Console.Error.WriteLine("Rooms scheduler did not settle its turn before exit."); }
-                catch (Exception) { /* The scheduler's own failure is secondary to the failed stop rethrown below. */ }
+                // store, as soon as this returns: wait first until the provider's eventual result, its usage and any pause
+                // that belongs to it are recorded, also when the database refuses them for a while. Startup recovery handles
+                // a turn that outlasts the bound.
+                using var bound = new CancellationTokenSource(settleBound ?? SettleBound);
+                if (!await rooms.FinishSettlingAsync(bound.Token))
+                    Console.Error.WriteLine("Rooms scheduler did not settle its turn before exit.");
                 throw;
             }
         }
@@ -572,11 +605,15 @@ internal static class RoomsPilot
                 : new FeatureOptions(SyntheticRoom: options.Features.SyntheticRoom,
                     Artifacts: options.Features.SyntheticRoom && options.Features.Artifacts,
                     Tools: options.Features.SyntheticRoom && options.Features.Tools,
-                    LiveSessions: options.Features.SyntheticRoom && options.Features.LiveSessions);
+                    LiveSessions: options.Features.SyntheticRoom && options.Features.LiveSessions,
+                    SavedSessions: options.Features.SyntheticRoom && options.Features.SavedSessions,
+                    Connectors: options.Features.SyntheticRoom && options.Features.Connectors,
+                    Engineering: options.Features.SyntheticRoom && options.Features.Engineering,
+                    PersonalMemory: options.Features.SyntheticRoom && options.Features.PersonalMemory);
         if (options.Features != supported)
             throw new InvalidDataException(options.Features.AlphaRoom
                 ? "Unsupported Rooms feature combination. AlphaRoom must be enabled alone."
-                : "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools and LiveSessions, or Channels or project memory maintenance alone.");
+                : "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools, LiveSessions, SavedSessions, Connectors, Engineering and PersonalMemory, or Channels or project memory maintenance alone.");
     }
 
     static void Validate(Options options)
@@ -630,39 +667,43 @@ internal static class RoomsPilot
         if (OperatingSystem.IsWindows()) _ = WindowsSqlite.Value;
     }
 
-    internal static Version CheckSqliteVersion(string? value)
+    internal static Version CheckSqliteVersion(string? value, bool personalMemory = false)
     {
         if (!Version.TryParse(value, out var version) || version < new Version(3, 37, 0))
             throw new InvalidDataException("Rooms requires SQLite 3.37.0 or later for STRICT tables.");
+        if (personalMemory && version < new Version(3, 42, 0))
+            throw new InvalidDataException("Personal memory requires SQLite 3.42.0 or later, which can wipe deleted words from its search index.");
         return version;
     }
 
     static SqliteRoomStore OpenRoomStore(string path)
     {
         if (!Path.IsPathFullyQualified(path)) throw new ArgumentException("An absolute Rooms directory is required");
-        var dir = new DirectoryInfo(path);
-        if (!dir.Exists)
-        {
-            // Only create the final child of an existing protected directory. Existing store
-            // directories keep their ACLs and pass the store's usual ownership and link checks.
-            var parent = dir.Parent;
-            if (parent == null || !parent.Exists || dir.LinkTarget != null)
-                throw new UnauthorizedAccessException("Rooms data requires an existing private parent.");
-            if (File.Exists(path)) throw new UnauthorizedAccessException("Rooms data requires a directory.");
-            CheckPrivate(parent);
-            if (OperatingSystem.IsWindows())
-            {
-                using var identity = WindowsIdentity.GetCurrent();
-                var owner = identity.User ?? throw new UnauthorizedAccessException("Missing Rooms account SID.");
-                var acl = new DirectorySecurity();
-                acl.SetAccessRuleProtection(true, false);
-                acl.AddAccessRule(new FileSystemAccessRule(owner, FileSystemRights.FullControl,
-                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-                dir.Create(acl);
-            }
-            else Directory.CreateDirectory(dir.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        }
+        CreatePrivateDirectory(new DirectoryInfo(path));
         return new SqliteRoomStore(path);
+    }
+
+    // Only create the final child of an existing protected directory. Existing store
+    // directories keep their ACLs and pass the store's usual ownership and link checks.
+    internal static void CreatePrivateDirectory(DirectoryInfo dir)
+    {
+        if (dir.Exists) return;
+        var parent = dir.Parent;
+        if (parent == null || !parent.Exists || dir.LinkTarget != null)
+            throw new UnauthorizedAccessException("Rooms data requires an existing private parent.");
+        if (File.Exists(dir.FullName)) throw new UnauthorizedAccessException("Rooms data requires a directory.");
+        CheckPrivate(parent);
+        if (OperatingSystem.IsWindows())
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var owner = identity.User ?? throw new UnauthorizedAccessException("Missing Rooms account SID.");
+            var acl = new DirectorySecurity();
+            acl.SetAccessRuleProtection(true, false);
+            acl.AddAccessRule(new FileSystemAccessRule(owner, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            dir.Create(acl);
+        }
+        else Directory.CreateDirectory(dir.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
     static string Installation(string data) => Path.GetDirectoryName(Path.GetFullPath(data)) ??
@@ -676,7 +717,7 @@ internal static class RoomsPilot
         Validate(options);
         seats ??= [];
         if ((options.Seats?.Length ?? 0) != seats.Count) throw new InvalidDataException("Rooms seats were configured but not activated.");
-        bool alphaEnabled = options.Features?.AlphaRoom == true;
+        bool alphaEnabled = options.Features?.AlphaRoom == true, personalMemory = options.Features?.PersonalMemory == true;
         if (!server.HasPrivateKey || !server.MatchesHostname("127.0.0.1", allowWildcards: false, allowCommonName: false) ||
             !server.Extensions.OfType<X509EnhancedKeyUsageExtension>().Any(ext => ext.EnhancedKeyUsages.Cast<Oid>().Any(oid => oid.Value == "1.3.6.1.5.5.7.3.1")) ||
             server.NotBefore.ToUniversalTime() > DateTime.UtcNow ||
@@ -695,7 +736,7 @@ internal static class RoomsPilot
             probe.Open();
             using var command = probe.CreateCommand();
             command.CommandText = "SELECT sqlite_version()";
-            Console.WriteLine($"Rooms SQLite version {CheckSqliteVersion(command.ExecuteScalar() as string)}");
+            Console.WriteLine($"Rooms SQLite version {CheckSqliteVersion(command.ExecuteScalar() as string, personalMemory)}");
         }
         var origin = new Uri($"https://127.0.0.1:{options.Port}/");
         var actor = new Caller(new Guid(Convert.FromHexString(options.OperatorCertificate).AsSpan(0, 16)));
@@ -708,11 +749,19 @@ internal static class RoomsPilot
         builder.WebHost.UseKestrel(k => {
             k.AddServerHeader = false;
             k.Limits.MaxRequestBodySize = Wire.MaxFrameBytes;
-            k.Listen(IPAddress.Loopback, options.Port, listener => listener.UseHttps(new HttpsConnectionAdapterOptions {
-                ServerCertificate = server, ClientCertificateMode = ClientCertificateMode.RequireCertificate,
-                SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                ClientCertificateValidation = (peer, _, _) => OperatorConsole.Authorized(peer, options.OperatorCertificate)
-            }));
+            var drained = new CancellationTokenSource();
+            k.ApplicationServices.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.Register(() => drained.CancelAfter(DrainLimit));
+            k.Listen(IPAddress.Loopback, options.Port, listener => {
+                listener.Use(next => async connection => {
+                    using var drop = drained.Token.Register(connection.Abort);
+                    await next(connection);
+                });
+                listener.UseHttps(new HttpsConnectionAdapterOptions {
+                    ServerCertificate = server, ClientCertificateMode = ClientCertificateMode.RequireCertificate,
+                    SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                    ClientCertificateValidation = (peer, _, _) => OperatorConsole.Authorized(peer, options.OperatorCertificate)
+                });
+            });
         });
         if (listenerOverride is not null) builder.Services.AddSingleton(listenerOverride);
         builder.Services.AddSingleton<IRoomStore>(_ => OpenRoomStore(data));
@@ -739,10 +788,16 @@ internal static class RoomsPilot
             registrations.Add((await adapter.DiscoverAsync(default), adapter));
         }
         builder.Services.AddSingleton<RoomService>(sp => ActivatorUtilities.CreateInstance<RoomService>(sp, registrations, PolicyVersion));
+        // Opened only by the features that ask policy anything. The two-seat pilot does not.
+        builder.Services.AddSingleton(_ =>
+        {
+            CreatePrivateDirectory(new DirectoryInfo(data));
+            return HostPolicy.OpenLog(data);
+        });
         if (alphaEnabled)
         {
             builder.Services.AddSingleton(sp => new AlphaRooms(actor, origin, data,
-                (SqliteRoomStore)sp.GetRequiredService<IRoomStore>(), alphaHooks, alphaNative));
+                (SqliteRoomStore)sp.GetRequiredService<IRoomStore>(), sp.GetRequiredService<SqlitePolicyDecisionLog>(), alphaHooks, alphaNative));
             builder.Services.AddSingleton<AlphaRoomsPump>();
             builder.Services.AddHostedService(sp => sp.GetRequiredService<AlphaRoomsPump>());
         }
@@ -760,8 +815,15 @@ internal static class RoomsPilot
         }
         if (options.Features?.ProjectMemory == true)
         {
-            builder.Services.AddSingleton(_ => new ProjectMemoryRetention(memoryOperations ?? ProjectMemoryOperations.AzureVm));
+            builder.Services.AddSingleton(sp => new ProjectMemoryRetention(memoryOperations ?? ProjectMemoryOperations.AzureVm,
+                sp.GetRequiredService<ILogger<ProjectMemoryRetention>>(), TimeProvider.System));
             builder.Services.AddHostedService(sp => sp.GetRequiredService<ProjectMemoryRetention>());
+        }
+        if (personalMemory)
+        {
+            builder.Services.AddSingleton(sp => new RoomsMemory(Installation(data), sp.GetRequiredService<ILogger<RoomsMemory>>(),
+                syntheticHooks?.Clock ?? TimeProvider.System, sp.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping));
+            builder.Services.AddHostedService(sp => sp.GetRequiredService<RoomsMemory>());
         }
         SyntheticWorkspace? workspace = null;
         if (options.Features?.SyntheticRoom == true)
@@ -771,14 +833,18 @@ internal static class RoomsPilot
         {
             if (options.Features is { SyntheticRoom: true } syntheticFeatures)
             {
-                string OpenToolDirectory()
+                // The Rooms store creates and checks the data folder.
+                string OpenDataDirectory()
                 {
                     _ = app.Services.GetRequiredService<IRoomStore>();
                     return data;
                 }
-                workspace = await SyntheticWorkspace.StartAsync(actor, origin, syntheticCancellation, syntheticHooks,
-                    openToolDirectory: syntheticFeatures.Tools ? OpenToolDirectory : null,
-                    liveDirectory: syntheticFeatures.LiveSessions ? data : null);
+                workspace = await SyntheticWorkspace.StartAsync(actor, origin, app.Services.GetRequiredService<SqlitePolicyDecisionLog>(),
+                    syntheticCancellation, syntheticHooks,
+                    openToolDirectory: syntheticFeatures.Tools ? OpenDataDirectory : null,
+                    liveDirectory: syntheticFeatures.LiveSessions ? data : null,
+                    openSessionDirectory: syntheticFeatures.SavedSessions ? OpenDataDirectory : null,
+                    connectors: syntheticFeatures.Connectors, engineering: syntheticFeatures.Engineering, personalMemory: personalMemory);
                 // Resolve the factory registration now so the application owns disposal even before serving any request.
                 _ = app.Services.GetRequiredService<IWorkspaceProvider>();
             }
@@ -798,16 +864,20 @@ internal static class RoomsPilot
                 app.MapWorkspace(origin, alpha, Authenticate);
                 app.MapAlphaRooms(origin, alpha, Authenticate);
             }
-            else app.MapRooms(origin, engine, Authenticate);
+            else app.MapRooms(origin, engine, Authenticate, memory: personalMemory);
+            // Opened only now, after the synthetic room's last turn.
+            if (personalMemory)
+                app.MapMemoryFeature(origin, app.Services.GetRequiredService<RoomsMemory>().Service, Authenticate, new(Enabled: true));
             if (workspace is not null)
             {
                 syntheticCancellation.ThrowIfCancellationRequested();
                 // Publication completes before RunMonitoredAsync can start the listener.
-                if (options.Features!.Artifacts) workspace.PublishReport(data);
+                if (options.Features!.Artifacts) workspace.PublishReport(data, app.Services.GetRequiredService<ILogger<SyntheticReport>>());
                 syntheticCancellation.ThrowIfCancellationRequested();
                 app.MapWorkspace(origin, workspace, Authenticate);
                 if (workspace.Live is { } live) app.MapSyntheticLive(origin, live, Authenticate);
                 Console.WriteLine(workspace.ReadSynthesis(actor));
+                if (workspace.Engineering is { } plan) Console.WriteLine(plan.Describe(actor));
             }
             return app;
         }
@@ -838,57 +908,56 @@ internal static class RoomsPilot
             Task.FromResult(PolicyDecision.Denied);
     }
 
-    internal sealed class PilotPump(IRoomStore store, RoomService engine, Caller actor, ILogger<PilotPump> logger) : BackgroundService
+    // sqlite is given only when store is a wrapper around it.
+    internal sealed class PilotPump(IRoomStore store, RoomService engine, Caller actor, ILogger<PilotPump> logger, SqliteRoomStore? sqlite = null) : RoomsPump(logger)
     {
+        readonly SqliteRoomStore turns = sqlite ?? (SqliteRoomStore)store;
+        bool recovered;
+
         public override async Task StartAsync(CancellationToken ct)
         {
-            await store.RecoverIncompleteAsync(ct);
+            await RecoverAsync(ct);
             await base.StartAsync(ct);
         }
-        // Amendment 4: stop dispatching (a turn in flight settles as hostStopped), then pause every room still Running so
-        // the host's downtime uses none of its budget. Report the stop as unsuccessful, by throwing, unless both happened:
-        // the scheduler finished and every pause is durable. Anything less is an unclean exit, and the host must say so.
-        public override async Task StopAsync(CancellationToken ct)
+
+        // Once per host, before the first dispatch: later, it would settle this host's own turns as Unknown.
+        async Task RecoverAsync(CancellationToken ct)
         {
-            await base.StopAsync(ct);
-            // base.StopAsync returns when the shutdown budget runs out even if a turn is still settling. That turn has no
-            // durable outcome yet; the scheduler keeps running and settles it when the provider returns.
-            bool finished = ExecuteTask is null || ExecuteTask.IsCompleted;
-            int unpaused = 0;
+            if (recovered) return;
+            await store.RecoverIncompleteAsync(ct);
+            recovered = true;
+        }
+
+        protected override Task SettlePendingAsync(CancellationToken ct) => engine.SettlePendingAsync(actor, ct);
+
+        // The host's downtime uses none of a paused room's budget. Written with no cancellation, so that a pause already in
+        // progress at the deadline still lands. One refused room does not keep the others from being paused.
+        protected override async Task PauseRunningRoomsAsync(CancellationToken budget)
+        {
+            Exception? refused = null;
+            async Task Try(Func<Task> write)
+            {
+                // A refusal that can pass is worth another attempt, whatever else was refused.
+                try { await write(); }
+                catch (Exception e) when (e is not OutOfMemoryException) { if (refused is null || Final(refused)) refused = e; }
+            }
+            // A stop during startup can cancel the recovery, so it is made up for here.
+            await Try(async () => { await SettlePendingAsync(CancellationToken.None); await RecoverAsync(CancellationToken.None); });
             Guid? after = null;
             while (true)
             {
                 var page = await store.ListAsync(after, RoomApi.MaxPageSize, CancellationToken.None);
                 foreach (var room in page.Items.Where(r => r.State == RoomState.Running))
-                    if (!await PauseAsync(room.RoomId, ct)) unpaused++;
+                    await Try(() => engine.PauseForHostStopAsync(actor, room.RoomId, CancellationToken.None));
                 if (page.Items.Length < RoomApi.MaxPageSize) break;
                 after = page.Items[^1].RoomId;
             }
-            if (finished && unpaused == 0) return;
-            logger.LogError(new EventId(5102, "RoomsHostStopUnclean"),
-                "Rooms host stop was not clean: scheduler finished {Finished}, rooms left running {Unpaused}. Treat it as an unclean exit.",
-                finished, unpaused);
-            throw new InvalidOperationException("The Rooms host stop was not clean.");
+            // A claim that nobody runs is left to the next startup recovery, whatever its room's state. The engine does not pause
+            // a Running room that has one.
+            await Try(async () => { if (await turns.HasOpenTurnAsync(CancellationToken.None)) throw new ContractException(ErrorCode.InvalidState); });
+            if (refused is not null) ExceptionDispatchInfo.Throw(refused);
         }
 
-        // The pause is written with no cancellation, so it is never torn. A busy or briefly unavailable store is retried
-        // within the shutdown budget; each attempt re-reads the room, so a write that landed before an error is not repeated.
-        async Task<bool> PauseAsync(Guid roomId, CancellationToken ct)
-        {
-            for (int attempt = 1; ; attempt++)
-            {
-                try { await engine.PauseForHostStopAsync(actor, roomId, CancellationToken.None); return true; }
-                catch (Exception e) when (e is IOException or ContractException { Code: ErrorCode.Unavailable })
-                {
-                    logger.LogWarning(new EventId(5103, "RoomsHostStopRetry"),
-                        "Rooms host-stop pause could not be written ({Reason}, attempt {Attempt}).",
-                        e is ContractException contract ? contract.Code.ToString() : "IO", attempt);
-                    if (ct.IsCancellationRequested) return false;
-                    try { await Task.Delay(TimeSpan.FromMilliseconds(100), ct); }
-                    catch (OperationCanceledException) { return false; }
-                }
-            }
-        }
         protected override async Task ExecuteAsync(CancellationToken ct)
         {
             int failures = 0;
@@ -907,7 +976,7 @@ internal static class RoomsPilot
                     // Keep prompts, raw store/provider diagnostics and private paths out of the log.
                     failures = Math.Min(failures + 1, 5);
                     delaySeconds = 1 << (failures - 1);
-                    logger.LogWarning(new EventId(5101, "RoomsPumpRetry"),
+                    Logger.LogWarning(new EventId(5101, "RoomsPumpRetry"),
                         "Rooms scheduler pass failed ({Reason}). Retrying in {DelaySeconds}s.",
                         e is ContractException contract ? contract.Code.ToString() : "Unexpected", delaySeconds);
                 }

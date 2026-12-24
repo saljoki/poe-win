@@ -60,7 +60,11 @@ function Copy-CommitSource([string]$Repository, [string]$Commit, [string]$Destin
         $git.WaitForExit()
         if ($git.ExitCode -ne 0) { throw 'Could not copy the candidate source tree.' }
     } finally {
-        if (!$git.HasExited) { $git.Kill() }
+        # On Windows the git on PATH starts the real one and waits for it. Killing the first leaves the second in the
+        # repository's folder, which then cannot be removed. Closing its pipes ends both.
+        $git.StandardInput.Dispose()
+        $git.StandardOutput.Dispose()
+        if (!$git.WaitForExit(10000)) { $git.Kill($true); $git.WaitForExit() }
         $git.Dispose()
     }
 }

@@ -283,6 +283,36 @@ internal static class TranscriptChecks
         var invalid = new NativeOutput();
         await NativeTranscript.CaptureAsync(NativeFamily.Codex, new MemoryStream([0xff, 0xfe, 0x00]), new MemoryStream([]), Task.FromResult(0), default, invalid);
         check(invalid.Stdout.SequenceEqual(new byte[] { 0xff, 0xfe, 0x00 }), "decision 25: stdout that is not UTF-8 is kept as its bytes");
+
+        // Cancelled while the client's exit or its stderr is awaited: a limit it reported in full holds the account, whoever stopped the turn.
+        const string Limit = "{\"type\":\"fixture.error\",\"code\":\"quota_exhausted\"}\n", SignIn = "{\"type\":\"fixture.error\",\"code\":\"login_required\"}\n";
+        foreach (var family in Enum.GetValues<NativeFamily>())
+            foreach (var (output, outputOpen, errorOpen, exit, limited, name) in new[] {
+                (Limit, false, false, 1, true, "a limit whose exit follows"), (Limit, false, true, 1, true, "a limit with stderr still open"),
+                (Limit, true, false, 1, false, "a limit row with stdout still open"), (Limit, false, false, 0, false, "a limit row followed by exit 0"),
+                (SignIn, false, false, 1, false, "a sign-in stop"), ("", false, false, 1, false, "no output") })
+            {
+                using var stop = new CancellationTokenSource();
+                var ending = new TaskCompletionSource<int>();
+                static Stream Pipe(string text, bool open) => open ? new OpenPipe(Encoding.UTF8.GetBytes(text)) : new MemoryStream(Encoding.UTF8.GetBytes(text));
+                var reading = NativeTranscript.CaptureAsync(family, Pipe(output, outputOpen), Pipe("", errorOpen), ending.Task, stop.Token);
+                bool waiting = !reading.IsCompleted;
+                stop.Cancel();
+                ending.SetResult(exit);
+                TurnResult? ended = null;
+                try { ended = await reading.WaitAsync(TimeSpan.FromSeconds(30)); } catch (OperationCanceledException) { }
+                check(waiting && ended?.Status == (limited ? TurnStatus.UsageLimited : null), $"{family} cancelled capture: {name} {(limited ? "is still reported" : "ends as cancelled")}");
+            }
+    }
+}
+
+// Gives its bytes and then stays open until its reader is cancelled.
+internal sealed class OpenPipe(byte[] bytes) : MemoryStream(bytes)
+{
+    public override async ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken cancel = default)
+    {
+        if (Position == Length) await Task.Delay(Timeout.InfiniteTimeSpan, cancel);
+        return await base.ReadAsync(destination, cancel);
     }
 }
 

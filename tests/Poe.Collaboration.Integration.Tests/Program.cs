@@ -52,8 +52,9 @@ internal static class Integration
         else san.AddIpAddress(IPAddress.Loopback);
         request.CertificateExtensions.Add(san.Build());
         using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(2));
+        // Windows refuses to export a key loaded without Exportable, and --alpha-serve writes the operator's for a browser.
         return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pfx), null,
-            OperatingSystem.IsWindows() ? X509KeyStorageFlags.UserKeySet : X509KeyStorageFlags.EphemeralKeySet);
+            OperatingSystem.IsWindows() ? X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable : X509KeyStorageFlags.EphemeralKeySet);
     }
 
     internal static HttpClient Client(Uri origin, X509Certificate2 server, X509Certificate2? peer)
@@ -91,10 +92,23 @@ internal static class Integration
             await MemoryWitnessChecks.EnrollmentChildAsync(Guid.ParseExact(id, "N"), stop);
             return;
         }
+        if (args is ["--export-child", var export])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            await SyntheticExportChecks.ExportChildAsync(Guid.ParseExact(export, "N"), server, peer);
+            return;
+        }
         if (args is ["--ollama-admission"])
         {
             RoomsPilot.SelectHostSqlite();
             OllamaAdmissionChecks.Run();
+            await OllamaTurnChecks.RunAsync();
+            return;
+        }
+        if (args is ["--provider-commands"])
+        {
+            ProviderCommandChecks.Run();
             return;
         }
         if (args is ["--synthetic-workspace"])
@@ -106,11 +120,54 @@ internal static class Integration
             await SyntheticWorkspaceChecks.Run(server, peer, stranger, false);
             return;
         }
+        if (args is ["--tool-listener"])
+        {
+            RoomsPilot.SelectHostSqlite();
+            await ToolListenerChecks.Run();
+            return;
+        }
+        if (args is ["--saved-sessions"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            await SavedSessionChecks.Run(server, peer);
+            return;
+        }
+        if (args is ["--policy-decisions"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            await PolicyDecisionChecks.Run(server, peer);
+            return;
+        }
+        if (args is ["--personal-memory"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            using var stranger = Certificate(false);
+            await PersonalMemoryChecks.Run(server, peer, stranger);
+            return;
+        }
+        if (args is ["--engineering"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            using var stranger = Certificate(false);
+            await EngineeringHostChecks.Run(server, peer, stranger);
+            return;
+        }
+        if (args is ["--connectors"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            await ConnectorHostChecks.Run(server, peer);
+            return;
+        }
         if (args is ["--channel-host"])
         {
             using var server = Certificate(true);
             using var peer = Certificate(false);
-            await ChannelHostChecks.Run(server, peer);
+            await ChannelHostChecks.Run(server, peer, true);
             return;
         }
         if (args is ["--synthetic-extensions"])
@@ -154,6 +211,13 @@ internal static class Integration
             var options = RoomsPilot.ReadOptions(new(Path.Combine(root, "pilot.json")));
             await using var host = await RoomsPilot.BuildAsync(options, server, Path.Combine(root, "data"));
             Environment.ExitCode = await RoomsPilot.RunMonitoredAsync(host, host.Services.GetRequiredService<AlphaRoomsPump>());
+            return;
+        }
+        if (args is ["--alpha-serve"] or ["--alpha-serve", _])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            await AlphaHostChecks.ServeAsync(server, peer, args.ElementAtOrDefault(1));
             return;
         }
         if (args is ["--alpha-holds"])
@@ -200,7 +264,7 @@ internal static class Integration
         protected override Task ExecuteAsync(CancellationToken stoppingToken) => execute(stoppingToken);
     }
 
-    static async Task CheckExit(bool fault, bool requested)
+    static async Task CheckExit(bool fault, bool requested, bool whileStarting = false)
     {
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var pump = new ControlledPump(async ct => {
@@ -211,13 +275,19 @@ internal static class Integration
         var builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
         builder.Services.AddSingleton<IHostLifetime, ConsoleLifetimeFixture>();
         builder.Services.AddSingleton<IHostedService>(pump);
+        // The scheduler's failure stops the host before its last service has started.
+        if (whileStarting) builder.Services.AddSingleton<IHostedService>(sp => new DeadlineChecks.Neighbour(async _ => {
+            var stopping = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            sp.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.Register(() => stopping.TrySetResult());
+            await stopping.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }, _ => Task.CompletedTask));
         using var host = builder.Build();
         var run = RoomsPilot.RunMonitoredAsync(host, pump);
         await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
         if (requested) host.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
         var status = await run.WaitAsync(TimeSpan.FromSeconds(10));
         Check(status == (requested ? 0 : 1), requested ? "operator shutdown exits successfully" :
-            fault ? "faulted scheduler exits nonzero" : "unexpected successful scheduler completion exits nonzero");
+            fault ? "faulted scheduler exits nonzero" + (whileStarting ? " while the host is still starting" : "") : "unexpected successful scheduler completion exits nonzero");
     }
 
     sealed class ConsoleLifetimeFixture : IHostLifetime
@@ -385,6 +455,7 @@ internal static class Integration
         await CheckExit(false, true);
         await CheckExit(false, false);
         await CheckExit(true, false);
+        await CheckExit(true, false, whileStarting: true);
         foreach (var version in new[] { "3.36.99", "not-a-version" })
         {
             try { RoomsPilot.CheckSqliteVersion(version); throw new Exception("Unsupported SQLite accepted"); }
@@ -400,7 +471,9 @@ internal static class Integration
         catch (InvalidDataException ex) { Check(ex.Message.Contains(missingPin, StringComparison.Ordinal), "absent pinned server certificate identifies the requested SHA-256"); }
         await CheckStoreRecovery(server,peer);
         OllamaAdmissionChecks.Run();
+        await OllamaTurnChecks.RunAsync();
         MemoryWitnessChecks.Run();
+        ProviderCommandChecks.Run();
         await MemoryDeploymentChecks.Run();
         await MemoryWitnessChecks.RunMemoryOperationsAsync(server, peer);
         await MemoryWitnessDeadlineChecks.Run();
@@ -415,7 +488,13 @@ internal static class Integration
         await DesktopRoundtableChecks.RunAsync();
         await SyntheticWorkspaceChecks.Run(server, peer, stranger, !offlineOnly);
         await SyntheticExtensionChecks.Run(server, peer, stranger);
-        await ChannelHostChecks.Run(server, peer);
+        await ChannelHostChecks.Run(server, peer, !offlineOnly);
+        await ToolListenerChecks.Run();
+        await SavedSessionChecks.Run(server, peer);
+        await PolicyDecisionChecks.Run(server, peer);
+        await ConnectorHostChecks.Run(server, peer);
+        await EngineeringHostChecks.Run(server, peer, stranger);
+        await PersonalMemoryChecks.Run(server, peer, stranger);
         if (offlineOnly) return;
         using var reservation = new TcpListener(IPAddress.Loopback, 0);
         reservation.Start();

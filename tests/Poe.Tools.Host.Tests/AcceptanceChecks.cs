@@ -197,6 +197,15 @@ internal static class AcceptanceChecks
               (await endpoint.HandleAsync(Post(tokenA.Value, null, claude, "2025-11-25", raw: "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}"u8.ToArray()))).Status == 400 &&
               (await endpoint.HandleAsync(Post(tokenA.Value, null, claude, "2025-11-25", raw: "{not json"u8.ToArray()))).Status == 400,
             "a batch, a response or invalid JSON is not accepted");
+        // Half a surrogate pair is JSON, but no answer can carry it. Every refusal that names the request's id has to cope.
+        foreach (var (session, version, status) in new[] { (null, null, 400), (claude, "2025-06-18", 400), (claude, "2025-11-25", 200) })
+        {
+            var odd = await endpoint.HandleAsync(Post(tokenA.Value, null, session, version, raw: "{\"jsonrpc\":\"2.0\",\"id\":\"\\ud800\",\"method\":\"ping\"}"u8.ToArray()));
+            check(odd.Status == status && Body(odd).GetProperty("id").ValueKind == JsonValueKind.Null && Body(odd).GetProperty("error").GetProperty("code").GetInt32() == -32600,
+                "an id that cannot be written back is refused, not echoed: " + status);
+        }
+        check((await endpoint.HandleAsync(Post(tokenA.Value, null, claude, "2025-11-25", raw: "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"\\ud800\"}"u8.ToArray()))).Status == 400,
+            "a method that is no text is not accepted");
 
         foreach (var acceptable in new[] { "application/json;q=0.5, text/event-stream;q=1", "text/event-stream, application/*;q=0.1", "*/*", "application/json;q=0, application/json;q=1", "application/json;profile=example;q=0, */*;q=1", "application/*;profile=x;q=0, application/*;q=0.2", "application/json;q=1;ext=1", "application/json;q=1;ext=\"a;b\"", "text/plain;note=\"a;q=0\", application/json", "text/plain;note=\"a\\\"b\", application/json", "application/json;q=1;ext=\"a,b\"" })
         {

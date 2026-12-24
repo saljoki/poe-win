@@ -23,11 +23,18 @@ try {
         throw 'Unexpected arguments must refuse before memory provisioning.'
     }
     Write-Host 'PASS rooms-memory provision rejects extra arguments before accessing Rooms state'
+    $usage = & $exe rooms-provider grok record-sha256 2>&1
+    if ($LASTEXITCODE -ne 2 -or "$usage" -notmatch 'Usage: PoeWin rooms-provider grok' -or (Test-Path $root)) { throw 'The rooms-provider command did not reject missing arguments safely.' }
     $usage = & $exe rooms-channel store telegram extra 2>&1
     if ($LASTEXITCODE -ne 2 -or "$usage" -notmatch 'Usage: PoeWin rooms-channel status' -or (Test-Path $root)) {
         throw 'The rooms-channel command did not reject extra arguments safely.'
     }
     Write-Host 'PASS rooms-channel rejects extra arguments before accessing Rooms state'
+    $refused = & $exe rooms-channel approve telegram pilot 2 2>&1
+    if ($LASTEXITCODE -ne 1 -or "$refused" -notmatch 'redirected input or output is refused' -or (Test-Path $root)) {
+        throw 'A message approval did not refuse redirected output.'
+    }
+    Write-Host 'PASS rooms-channel approves no message when its output is redirected'
     $disabled = & $exe rooms
     if ($LASTEXITCODE -ne 0 -or $disabled -ne 'Rooms pilot disabled.' -or (Test-Path $root)) {
         throw 'Feature-off package changed state or failed.'

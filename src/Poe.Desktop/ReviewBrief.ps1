@@ -118,7 +118,7 @@ function Get-PoeReviewRefusal {
     }
     $credentialValue = @'
 (?ix)
-    gh[pousr]_[a-z0-9]{20,} | github_pat_[a-z0-9_]{20,} | (?:sk-|xai-)[\w-]{20,} | AIza[\w-]{35}
+    gh[pousr]_[a-z0-9_.-]{20,} | github_pat_[a-z0-9_]{20,} | (?:sk-|xai-)[\w-]{20,} | AIza[\w-]{35}
   | \b(?:AKIA|ASIA)[a-z0-9]{16}\b | \bxox[baprs]-[a-z0-9-]{10,} | \beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+
   | \b(?:[sr]k_live_|glpat-|ya29\.)[a-z0-9._-]{12,}
   | \bnpm_[a-z0-9]{20,}\b
