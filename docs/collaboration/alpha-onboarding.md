@@ -472,6 +472,12 @@ The pilot is one disposable room with two rounds. Note your credit balance befor
        if (-not (Test-Path -LiteralPath "$backup\rooms.sqlite") -or (Test-Path -LiteralPath "$backup\INCOMPLETE")) { throw 'That folder holds no complete backup.' }
        # As in H1, this stops here if a host runs.
        $lock = [IO.File]::Open((Join-Path $data 'rooms.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+       # The backup must lie outside data, because data is emptied below. Paths cannot show that, since one folder can have several.
+       # A lock file that is in use is the one held here. A rooms.sqlite in a folder of data belongs to a backup.
+       Get-ChildItem -LiteralPath $backup -Recurse -Force -Filter rooms.lock -ErrorAction Stop | ForEach-Object {
+           try { $_.Open('Open', 'Read', 'None').Dispose() } catch [IO.IOException] { throw 'That folder is in use: it is the data folder itself, or data is in it.' }
+       }
+       if (Get-ChildItem -LiteralPath $data -Directory -Force -ErrorAction Stop | Get-ChildItem -Recurse -Force -Filter rooms.sqlite -ErrorAction Stop) { throw 'A folder in data holds a backup. Move it out of data first.' }
        $result = 'The data is incomplete. Do not start the host.'
        Get-ChildItem -LiteralPath $data -Force -ErrorAction Stop | Where-Object Name -ne 'rooms.lock' | Remove-Item -Recurse -Force -ErrorAction Stop
        Get-ChildItem -LiteralPath $backup -Force -ErrorAction Stop | Where-Object Name -ne 'rooms.lock' | Copy-Item -Destination $data -Recurse -ErrorAction Stop
@@ -486,7 +492,7 @@ The pilot is one disposable room with two rounds. Note your credit balance befor
 
    Start the host only after `Restore complete.` Otherwise:
 
-   - `Nothing was changed.` The host still runs, or the folder is not a complete backup. `data` is as it was.
+   - `Nothing was changed.` The reason comes with it: the host still runs, or the folder is not a complete backup, is `data` itself or has `data` in it, or a folder in `data` holds a backup. `data` and the backups are as they were. In the last case, first move that folder out of `data` in this window, for example to `poe-rooms-backup` in the profile. If it is the backup to restore, give its new place in the commands.
    - `The data is incomplete. Do not start the host.` Some files are deleted or not yet back, and a host could start with an empty or damaged history. Both backups are unchanged. Remove the cause, for example a full disk or another program that has a file in `data` open, and run the commands again. They start from the beginning.
    - None of these lines, because the window closed or Windows restarted: treat the data as incomplete.
 5. Enrol the seats again, then run the check run.

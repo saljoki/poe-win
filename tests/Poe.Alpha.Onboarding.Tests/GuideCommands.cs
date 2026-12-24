@@ -101,7 +101,7 @@ internal static class GuideCommands
                 .GetSecurityDescriptorSddlForm(AccessControlSections.Access | AccessControlSections.Owner);
         void Write(params string[] files) { foreach (string f in files) File.WriteAllText(Path.Combine(data, f), f + Guid.NewGuid()); }
         // rooms.lock is empty, and the commands hold it instead of copying it.
-        static string Read(string path) => string.Join('|', Directory.GetFiles(path).Where(f => Path.GetFileName(f) != "rooms.lock").Order(StringComparer.Ordinal).Select(f => Path.GetFileName(f) + "=" + File.ReadAllText(f)));
+        static string Read(string path) => string.Join('|', Directory.GetFiles(path, "*", SearchOption.AllDirectories).Where(f => Path.GetFileName(f) != "rooms.lock").Order(StringComparer.Ordinal).Select(f => Path.GetRelativePath(path, f) + "=" + File.ReadAllText(f)));
         // The host keeps rooms.lock open like this while it runs. Any other file stands for another program that has it open.
         static FileStream Hold(string path, string file) => new(Path.Combine(path, file), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
         (int Exit, string Said) Backup(string profile) => PowerShell(shell, scratch, backup.Replace(Data, data).Replace(Profile, $"'{profile}'"));
@@ -134,6 +134,8 @@ internal static class GuideCommands
         // The file whose copy failed is missing here, so only the mark can stop this.
         File.Copy(Path.Combine(copy, "rooms.sqlite"), Path.Combine(unfinished, "rooms.sqlite"), true);
         check(Refused(Restore(kept)) && Refused(Restore(unfinished)) && Read(data) == after, "H2 changes nothing when the folder it is given holds no complete backup");
+        Overlaps(shell, scratch, data, () => Read(Path.GetDirectoryName(data)!), from => Refused(Restore(from)), check);
+
         // Only Windows refuses to delete a file that another program has open.
         if (OperatingSystem.IsWindows())
         {
@@ -142,17 +144,46 @@ internal static class GuideCommands
         }
         using (Hold(copy, "rooms.sqlite-shm")) run = Restore(copy);
         check(Incomplete(run) && Read(data) != before, "H2 says that the data is incomplete when one file could not be copied");
+        // A backup made by hand, as storage.md describes, holds a copy of the lock. Only a lock that is in use shows the data folder.
+        File.WriteAllText(Path.Combine(copy, "rooms.lock"), "");
         run = Restore(copy);
-        check(run.Exit == 0 && run.Said.Contains("Restore complete.") && Read(data) == before, "H2, run again, puts back exactly the files of the backup");
+        check(run.Exit == 0 && run.Said.Contains("Restore complete.") && Read(data) == before && Read(copy) == before, "H2, run again, puts back exactly the files of the backup, also of one that holds a copy of the lock");
         if (OperatingSystem.IsWindows())
             check(Descriptor(data) == folderRules && Directory.GetFiles(data).All(f => Descriptor(f) == fileRules), "H2 keeps the data folder's rules, and each file has the owner and rules of one that the host wrote");
+    }
+
+    /// <summary>H2 is given the data folder itself, a folder in it or a folder around it, also under another name.</summary>
+    static void Overlaps(string shell, string scratch, string data, Func<string> read, Func<string, bool> refused, Action<bool, string> check)
+    {
+        string Link(string name, string target) => Directory.CreateSymbolicLink(Path.Combine(scratch, name), target).FullName;
+        void Unchanged(string from, string what)
+        {
+            string was = read();
+            // Any path that does not lead to a backup is refused, so each name must work.
+            bool works = File.Exists(Path.Combine(scratch, from, "rooms.sqlite"));
+            check(works && refused(from) && read() == was, $"H2 changes nothing when {what}: {from.Replace(scratch, "...")}");
+        }
+        string rooms = Path.GetDirectoryName(data)!, inside = Path.Combine(data, "old"), around = Path.Combine(rooms, "rooms.sqlite");
+        List<string> names = [data, data + Path.DirectorySeparatorChar, Path.Combine(rooms, ".", "data"), Path.GetRelativePath(scratch, data), Link("data-link", data)];
+        if (OperatingSystem.IsWindows())
+            names.AddRange([@"\\?\" + data, PowerShell(shell, scratch, $"(New-Object -ComObject Scripting.FileSystemObject).GetFolder('{data}').ShortPath").Said.Trim()]);
+        foreach (string name in names) Unchanged(name, "the folder it is given is the data folder itself");
+
+        File.WriteAllText(around, "around");
+        Unchanged(rooms, "the data folder is in the folder it is given");
+        File.Delete(around);
+
+        Directory.CreateDirectory(inside);
+        File.WriteAllText(Path.Combine(inside, "rooms.sqlite"), "inside");
+        foreach (string name in new[] { inside, Link("inside-link", inside) }) Unchanged(name, "the backup is in the data folder");
+        Directory.Delete(inside, true);
     }
 
     static (int Exit, string Said) PowerShell(string shell, string scratch, string commands)
     {
         string file = Path.Combine(scratch, "guide.ps1");
         File.WriteAllText(file, commands, Encoding.UTF8);
-        var start = new ProcessStartInfo(shell) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+        var start = new ProcessStartInfo(shell) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = scratch };
         foreach (string argument in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-File", file }) start.ArgumentList.Add(argument);
         // CI starts this from PowerShell 7, whose module path would make Windows PowerShell load the wrong modules.
         start.Environment.Remove("PSModulePath");
