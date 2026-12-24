@@ -90,6 +90,8 @@ and sends the owner's release. The host decides what can be released and checks 
 - **Blocked holds.** An Unknown, earlier-build or second hold, or a seat with an unended launch, an unreadable record,
   an Unknown or unavailable status, or a sign-in seat that is not Ready, gets fixed text and no control. An
   unrecognised code gets a neutral "cannot be released from the dashboard".
+- **Keyboard.** If a refresh removes the form you are in, because the hold was released or changed elsewhere, focus moves
+  to that account's heading, or to the **Account holds** heading if the account is gone as well.
 - **Retry.** The idempotency key and exact body survive only an ambiguous outcome (transport loss, 503, malformed
   reply). Releasing again then repeats the same request, and the host returns the original record instead of clearing
   twice. A 503 means the account stays held: release again. On 409 or 404 the page refreshes and never retries on its

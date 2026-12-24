@@ -181,8 +181,11 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     holdForms.clear();
     for (const [k, form] of kept) holdForms.set(k, form);
     if (focused && list.contains(focused)) focused.focus({ preventScroll: true });
+    // The form in use is gone. The keyboard goes on from its account, or from the list if the account is gone as well.
+    else if (focused?.closest('.release-form')) (accountHeading(focused.closest('article').dataset.account) ?? el('holds-title')).focus();
     toggle();
   }
+  const accountHeading = key => el('hold-accounts').querySelector('article[data-account="' + key + '"] h3');
   function accountView(a, index, kept) {
     const article = node('article', '', 'hold-account'); article.dataset.account = a.accountKey;
     const heading = node('h3', PROVIDER_TEXT[a.provider] + ' seat account'); heading.id = 'hold-account-' + index; heading.tabIndex = -1;
@@ -273,7 +276,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
         holds = holds.map(a => a.accountKey === receipt.account.accountKey ? receipt.account : a);
         applyReleases(holds);
         renderRoster();
-        el('hold-accounts').querySelector('article[data-account="' + account.accountKey + '"] h3')?.focus();
+        accountHeading(account.accountKey)?.focus();
       }
       notice('Released the ' + (hold.reason === 'usageLimited' ? 'usage' : 'sign-in') + ' hold on ' + PROVIDER_TEXT[account.provider] + ' ' +
         account.accountKey + '. The room that stopped on it stays cancel-only: cancel it, then create a new room.');
