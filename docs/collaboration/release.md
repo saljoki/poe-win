@@ -89,11 +89,20 @@ The host reads `channels.json` again for every decision, so pausing, denying or 
 
 Message text goes to a phone only after an approval at the console, one message at a time. Start the Rooms host first. Run the command from an elevated console whose account holds the operator certificate in its Personal store: the command reads the message from the running host with it, as the browser does.
 
-1. Find the message's number on the Rooms page, for example 12, and run `PoeWin.exe rooms-channel approve telegram pilot 12`. The command shows the whole text, the channel, when the phone was bound and the last three digits of its ID. Every row of the text starts with a bar (`|`). A row without one is the command's own.
-2. Read it, then type `yes`. The prompt gives the number of rows and characters: if you see fewer rows, scroll up first. Do not make the window narrower before you answer, because its rows would then wrap without the bar. Anything else approves nothing. Redirected input or output and a window narrower than 40 columns are refused.
+1. Find the message's number on the Rooms page, for example 12, and run `PoeWin.exe rooms-channel approve telegram pilot 12`. The command shows the whole text, the channel, when the phone was bound and the last three digits of its ID. Every line of the text starts with a bar (`|`). A line too long for the window goes on in rows that start with a colon (`:`). A row with neither is the command's own.
+2. Read it, then type `yes`. The prompt gives the number of rows and characters: if you see fewer rows, scroll up first. Do not make the window narrower before you answer, because its rows would then wrap without a mark. Anything else approves nothing. Redirected input or output and a window narrower than 40 columns are refused.
 3. Before the time that the command prints, send `/room select pilot` and then `/room show 12` from the phone. The host sends the text once, to that phone only.
 
-The command refuses a message that does not exist, is longer than 4,096 bytes, is addressed to one participant, looks like a credential, or contains control characters or hidden formatting characters, such as those that reorder text. A character that takes no space of its own, such as a separate accent or an emoji's variation selector, and a blank that is not a space are shown as a number, for example `<U+0301>`. The phone gets the character itself. The command also refuses a paused channel and a room that is not allowed.
+The command refuses a message that does not exist, is longer than 4,096 bytes, is addressed to one participant, looks like a credential, or contains control characters or hidden formatting characters, such as those that reorder text. The command also refuses a paused channel and a room that is not allowed.
+
+Two different messages never give the same rows. A character that you could miss or mistake is shown as its number, and the phone gets the character itself:
+
+- one that takes no space of its own, such as a separate accent (`<U+0301>`) or an emoji's variation selector;
+- a blank that is not a plain space, such as a tab (`<U+0009>`) or a no-break space (`<U+00A0>`);
+- the last space of a row (`<U+0020>`), and the extra character of a Windows line end (`<U+000D>`);
+- a `<` in the text that would read as the start of such a number (`<U+003C>`).
+
+Letters that look alike in the console's font, such as a Latin and a Cyrillic a, still look alike, and so do characters that the font does not have.
 
 An approval lasts ten minutes, or until the room's own permission ends if that is sooner. It is stored in `channels.json`, which the host can read but not change, as a digest of the phone, the room's grant and the exact message. It fits no other message, text, phone or grant. Approving another message on the same channel replaces it. `pause`, `deny`, `revoke` or allowing the room again removes it. The host checks the message, the phone and the approval again just before it sends.
 

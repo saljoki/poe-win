@@ -193,20 +193,17 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
         catch (Exception e) when (e is HttpRequestException or ContractException) { return Say(channel, "rooms-unavailable; start the Rooms host", false); }
         if (message is null || !RoomChannel.Showable(message, room.RoomId, sequence)) return Say(channel, "no-such-message, or not one a phone may receive", false);
         if (SecretScreen.Matches(SecretScan.Matches, message.Content)) return Say(channel, "credential-refused", false);
-        string text = message.Content.Replace("\r\n", "\n");
         // Text that would hide or reorder itself on the console cannot be approved by reading it.
-        if (!Pipeline.PlanTextSafe(text)) return Say(channel, "hidden-characters-refused", false);
+        if (!Pipeline.PlanTextSafe(message.Content.Replace("\r\n", "\n"))) return Say(channel, "hidden-characters-refused", false);
         if (width < 40) return Say(channel, "window-too-narrow; widen it and try again", false);
 
         output.WriteLine($"Message {sequence} of the room {alias}:");
-        // The bar keeps text in the message from passing for a line of this command, so every row needs it. Some consoles
-        // wrap when the last column is filled, so it stays free.
-        string[] rows = [.. text.Split('\n').SelectMany(line => Rows(line, width - 5))];
-        foreach (string row in rows) output.WriteLine("  | " + row);
+        string[] rows = [.. Rows(message.Content, width)];
+        foreach (string row in rows) output.WriteLine(row);
         output.WriteLine($"It would go through {channel} to the phone bound on {entry.Enrollment.BoundUtc.ToString("yyyy-MM-dd HH:mm'Z'", CultureInfo.InvariantCulture)}, ID ending {entry.Enrollment.CreatorId[^Math.Min(3, entry.Enrollment.CreatorId.Length)..]}.");
         output.WriteLine("It cannot be recalled, and the provider and the phone may keep it.");
         // Spaces or empty lines can push text out of the window. The count gives that away.
-        output.Write($"Rows above: {rows.Length}. Characters: {text.EnumerateRunes().Count()}. Type yes to approve sending it once: ");
+        output.Write($"Rows above: {rows.Length}. Characters: {message.Content.EnumerateRunes().Count()}. Type yes to approve sending it once: ");
         if (confirm?.Invoke() != true) return Say(channel, "not-approved", false);
 
         return Alone(channel, settings =>
@@ -227,26 +224,40 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
 
     static string Time(DateTimeOffset utc) => utc.ToString("HH:mm:ss'Z'", CultureInfo.InvariantCulture);
 
-    // Breaks one line of a message into rows of the window, counting two columns for every character outside ASCII: a
-    // console gives none more. One that takes no space of its own, or is blank without being a space, is shown as its number.
-    static IEnumerable<string> Rows(string line, int columns)
+    // A message as rows of the window. No two messages give the same rows: a bar starts a line of the text, a colon goes on
+    // with a line that was too long, and a character that could be missed or mistaken is shown as its number. That covers the
+    // last space of a row, which a console does not show, and a < that would read as the start of such a number. The bar or
+    // colon also keeps the text from passing for a line of this command, so every row needs one.
+    internal static IEnumerable<string> Rows(string text, int width)
     {
-        var row = new StringBuilder();
-        int used = 0;
-        foreach (var rune in line.EnumerateRunes())
+        // Four columns for the mark, seven so that the last space always has room for its number, and one that stays free:
+        // some consoles wrap when the last column is filled.
+        int columns = width - 12;
+        foreach (string line in text.Split('\n'))
         {
-            string shown = rune.Value == '\t' ? new(' ', 8) : Unseen(rune) ? $"<U+{rune.Value:X4}>" : rune.ToString();
-            int size = rune.IsAscii || shown.Length > 2 ? shown.Length : 2;
-            if (used + size > columns) { yield return row.ToString(); row.Clear(); used = 0; }
-            row.Append(shown);
-            used += size;
+            string mark = "  | ";
+            var row = new StringBuilder();
+            int used = 0, at = 0;
+            foreach (var rune in line.EnumerateRunes())
+            {
+                string shown = Unclear(rune) || string.CompareOrdinal(line, at, "<U+", 0, 3) == 0 ? $"<U+{rune.Value:X4}>" : rune.ToString();
+                at += rune.Utf16SequenceLength;
+                // Two columns for every character outside ASCII: a console gives none more.
+                int size = rune.IsAscii || shown.Length > 2 ? shown.Length : 2;
+                if (used + size > columns) { yield return mark + Closed(row); mark = "  : "; row.Clear(); used = 0; }
+                row.Append(shown);
+                used += size;
+            }
+            yield return mark + Closed(row);
         }
-        yield return row.ToString();
+
+        static string Closed(StringBuilder row) => row.Length > 0 && row[^1] == ' ' ? row.ToString(0, row.Length - 1) + "<U+0020>" : row.ToString();
     }
 
-    // The blanks are the fillers of Hangul, Braille, hieroglyphs and music. Unicode files them under letters and symbols.
-    static bool Unseen(Rune rune) => Rune.GetUnicodeCategory(rune) is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark or
-        UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator ||
+    // Takes no space of its own, or is blank without being a space. The last blanks are the fillers of Hangul, Braille,
+    // hieroglyphs and music, which Unicode files under letters and symbols.
+    static bool Unclear(Rune rune) => rune.Value != ' ' && Rune.GetUnicodeCategory(rune) is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark or
+        UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator or UnicodeCategory.SpaceSeparator or UnicodeCategory.Control ||
         rune.Value is 0x115F or 0x1160 or 0x3164 or 0xFFA0 or 0x2800 or 0x13441 or 0x13442 or 0x1D159;
 
     // The rooms data folder admits only the host account, so the operator reads a message as the browser does: from the

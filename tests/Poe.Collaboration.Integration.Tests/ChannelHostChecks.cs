@@ -8,6 +8,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
@@ -970,7 +971,7 @@ internal static class ChannelHostChecks
                 answer = () => false;
                 var shown = await Do($"approve telegram pilot {Wanted}");
                 string[] lines = shown.Text.Split(Environment.NewLine);
-                Check(shown.Code == 1 && lines.Contains("  | First line.") && lines.Contains("  | telegram: approved \u2014 na\u00efve") &&
+                Check(shown.Code == 1 && lines.Contains("  | First line.<U+000D>") && lines.Contains("  | telegram: approved \u2014 na\u00efve") &&
                     lines.Contains($"Message {Wanted} of the room pilot:"), "the operator sees the whole text, set apart from the command's own lines");
                 Check(shown.Text.Contains("through Telegram to the phone bound on ") && shown.Text.Contains("ID ending 789.") && !shown.Text.Contains(Creator.ToString()) &&
                     !shown.Text.Contains(Bot.ToString()), "the operator sees where it would go, without the full ID");
@@ -994,6 +995,7 @@ internal static class ChannelHostChecks
                 width = 39;
                 await Refused($"pilot {Wanted}", "window-too-narrow; widen it and try again", "a window too narrow to set the text apart");
 
+                static string[] Rows(string screen) => [.. screen.Split(Environment.NewLine).Skip(1).TakeWhile(l => !l.StartsWith("It would go through", StringComparison.Ordinal))];
                 // From here the room holds whatever text the check needs.
                 var sample = (await read(pilot, Wanted, default))!;
                 async Task<(int Code, string Text)> Show(string content)
@@ -1010,11 +1012,11 @@ internal static class ChannelHostChecks
                     string content = string.Join('\n', forged, "", new string('\u4e2d', 90), string.Concat(Enumerable.Repeat("\U0001F642", 70)),
                         string.Concat(Enumerable.Repeat("\U000E0101", 30)), new string('\t', 30) + "after tabs");
                     var screen = await Show(content);
-                    string[] rows = [.. screen.Text.Split(Environment.NewLine).Skip(1).TakeWhile(l => !l.StartsWith("It would go through", StringComparison.Ordinal))];
+                    string[] rows = Rows(screen.Text);
                     // At most two columns for a character, and none in the last one: some consoles wrap as soon as it is filled.
-                    Check(rows.Length > 24 && rows.All(r => r.StartsWith("  | ", StringComparison.Ordinal) && !r.EnumerateRunes().Contains(Rune.ReplacementChar) &&
-                        r.EnumerateRunes().Sum(c => c.IsAscii ? 1 : 2) < columns), $"no row of a message can wrap past the bar in a window of {columns} columns");
-                    Check(string.Concat(rows.Select(r => r[4..])) == content.Replace("\n", "").Replace("\t", new(' ', 8)).Replace("\U000E0101", "<U+E0101>"), $"every part of the message is shown in {columns} columns");
+                    Check(rows.Length > 24 && rows.All(r => r[..4] is "  | " or "  : " && !r.EnumerateRunes().Contains(Rune.ReplacementChar) &&
+                        r.EnumerateRunes().Sum(c => c.IsAscii ? 1 : 2) < columns), $"no row of a message can wrap past its mark in a window of {columns} columns");
+                    Check(Reads(rows) == content, $"every part of the message is shown in {columns} columns");
                     Check(screen.Text.Contains($"Rows above: {rows.Length}. Characters: {content.EnumerateRunes().Count()}. Type yes"), "the prompt gives the size of the message, so text that scrolled away is missed");
                 }
                 width = 80;
@@ -1026,8 +1028,16 @@ internal static class ChannelHostChecks
                     "\u115f", "\u1160", "\u3164", "\uffa0", "\u2800", "\U00013441", "\U00013442", "\U0001d159" })
                     Check((await Show("Build passed" + unseen + ".")).Text.Contains($"  | Build passed<U+{unseen.EnumerateRunes().First().Value:X4}>.{Environment.NewLine}"),
                         $"U+{unseen.EnumerateRunes().First().Value:X4} is shown as its number");
-                Check((await Show("\u26a0\ufe0f Caf\u00e9 cafe\u0301 \u4e2d\u6587 \U0001f642 a\u00a0b")).Text.Contains("  | \u26a0<U+FE0F> Caf\u00e9 cafe<U+0301> \u4e2d\u6587 \U0001f642 a\u00a0b" + Environment.NewLine),
+                Check((await Show("\u26a0\ufe0f Caf\u00e9 cafe\u0301 \u4e2d\u6587 \U0001f642 a\u00a0b")).Text.Contains("  | \u26a0<U+FE0F> Caf\u00e9 cafe<U+0301> \u4e2d\u6587 \U0001f642 a<U+00A0>b" + Environment.NewLine),
                     "emoji, letters and other scripts stay readable");
+                foreach (var (what, one, two) in new[] {
+                    ("a tab and eight spaces", "\tx", new string(' ', 8) + "x"), ("two kinds of line end", "a\r\nb", "a\nb"),
+                    ("a character and its number written out", "a\u0301", "a<U+0301>"), ("spaces at the end of a line", "a  \nb", "a\nb"), ("a no-break space and a space", "a\u00a0b", "a b"),
+                    ("a long line and one that is broken there", new string('a', 90), string.Join('\n', Rows((await Show(new string('a', 90))).Text).Select(row => row[4..]))) })
+                    Check(Seen(Rows((await Show(one)).Text)) != Seen(Rows((await Show(two)).Text)), "the operator can tell apart " + what);
+                Check((await Show("\u0301" + new string(' ', 8) + ".")).Text != (await Show("<U+0301>\t.")).Text, "two messages of the same length do not look the same");
+                Check((await Show("  if (a < b)  // <u+1>, <U>")).Text.Contains("  |   if (a < b)  // <u+1>, <U>" + Environment.NewLine), "ordinary text is shown as it is");
+                Previews();
                 read = Reader(host);
 
                 // The read that gives the approval's ID also decides that it is live.
@@ -1216,6 +1226,35 @@ internal static class ChannelHostChecks
         {
             try { Directory.Delete(root, true); } catch (IOException) { }
         }
+    }
+
+    // A preview read back by the rules of the guide.
+    static string Reads(IEnumerable<string> rows) => Regex.Replace(string.Concat(rows.Select((row, i) => (row[..4], i) switch
+    {
+        ("  | ", 0) or ("  : ", > 0) => "", ("  | ", _) => "\n", _ => throw new InvalidDataException("A row without its mark.")
+    } + row[4..])), @"<U\+([0-9A-F]{4,6})>", number => new Rune(Convert.ToInt32(number.Groups[1].Value, 16)).ToString());
+
+    // What the operator can see of the rows: a console shows no space at the end of one, and every blank as a space.
+    static string Seen(IEnumerable<string> rows) => string.Join('\n', rows.Select(row => row.TrimEnd().Replace('\u00a0', ' ')));
+
+    // Every message of up to five parts that could pass for each other, in a window so narrow that nearly all of them wrap.
+    static void Previews()
+    {
+        string[] parts = ["a", " ", "\t", "\n", "\r\n", "\u0301", "<U+0301>", "<", "U+", "\u00a0", "\u4e2d", ":"];
+        const int Width = 22;
+        var seen = new Dictionary<string, string>();
+        HashSet<string> messages = [""];
+        IEnumerable<string> longest = messages;
+        for (int length = 1; length <= 5; length++) messages.UnionWith(longest = [.. longest.SelectMany(m => parts.Select(p => m + p)).Distinct()]);
+        foreach (string message in messages)
+        {
+            string[] rows = [.. ChannelCommands.Rows(message, Width)];
+            static string Name(string text) => JsonSerializer.Serialize(text);
+            if (!seen.TryAdd(Seen(rows), message)) throw new InvalidOperationException($"FAIL channels: {Name(message)} and {Name(seen[Seen(rows)])} look the same");
+            if (Reads(rows) != message) throw new InvalidOperationException($"FAIL channels: {Name(message)} is shown as something else");
+            if (rows.Any(r => r.EnumerateRunes().Sum(c => c.IsAscii ? 1 : 2) >= Width)) throw new InvalidOperationException($"FAIL channels: {Name(message)} is too wide");
+        }
+        Check(messages.Count > 200_000, $"no two of {messages.Count} short messages look the same, and each can be read back");
     }
 
     sealed class SetClock : TimeProvider
