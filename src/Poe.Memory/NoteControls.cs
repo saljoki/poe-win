@@ -171,6 +171,8 @@ public sealed partial class ProjectMemory
             """ + advance);
         tx.Commit();
         RecordForgetting();
+        // SQLite rolled this change back, but the text of its note can still be in a free page that it had reused.
+        if (abandoning) { using var owe = Command("UPDATE main.wipe SET owed=1"); owe.ExecuteNonQuery(); }
         noteControlsBound = true;
         return abandoning;
     }

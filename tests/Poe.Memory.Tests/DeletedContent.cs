@@ -86,6 +86,7 @@ internal static class DeletedContent
         Interrupted(check);
         Refused(check);
         Reader(check);
+        FailedRebuild(check);
         FailedSweep(check);
         Rewrites(check);
     }
@@ -363,23 +364,48 @@ internal static class DeletedContent
         }
     }
 
-    // Another connection starts to read the file once the note is deleted and before the wipe.
+    // Another connection starts to read the file once the note is deleted: before the wipe, or between two of its steps.
     static void Reader(Action<bool,string> check)
+    {
+        foreach (var (at,when) in new[]{("SELECT owed","before the wipe"),("VACUUM main","in the middle of it")})
+        {
+            using var memory=new MemoryFixture();
+            var owner=memory.Register(Owner);
+            var gone=Publish(memory,owner,"gone",Gone+" goes");
+            using var other=new SqliteConnection(new SqliteConnectionStringBuilder { DataSource=memory.PathToDb,Mode=SqliteOpenMode.ReadOnly,Pooling=false }.ToString());
+            other.Open();
+            using var query=other.CreateCommand(); query.CommandText="SELECT name FROM sqlite_schema";
+            SqliteDataReader? row=null; var ran=new List<string>();
+            SQLitePCL.raw.sqlite3_trace(Inside(memory).Handle,(_,sql)=>{ ran.Add(sql); if (row is null && sql.Contains(at,StringComparison.Ordinal)) (row=query.ExecuteReader()).Read(); },null);
+            memory.Service.Delete(owner,gone.Note,1);
+            check(row is not null && !memory.Service.ForgottenTextErased && memory.Service.Export(owner).Length==0,
+                $"deleted content: a reader that starts {when} keeps the file from being wiped, and the store says so");
+            // In a large store the rebuild takes seconds, so a reader must be found before it starts.
+            int Ran(string step) => ran.Count(sql=>sql.Contains(step,StringComparison.Ordinal));
+            check(at=="VACUUM main" ? Ran("'rebuild'")==1 && Ran("SET owed=0")==0 : Ran("'rebuild'")==0 && Ran("VACUUM")==0,
+                $"deleted content: a reader that starts {when} stops it there, and no later step runs");
+            row!.Dispose();
+            memory.Service.Expire();
+            check(memory.Service.ForgottenTextErased && Residue(memory.PathToDb,Gone)==0,$"deleted content: the next sweep wipes the file once nobody reads it, after a reader {when}");
+        }
+    }
+
+    // The rebuild itself fails and SQLite leaves its transaction open. Here a trigger refuses it when one table of the index is empty.
+    static void FailedRebuild(Action<bool,string> check)
     {
         using var memory=new MemoryFixture();
         var owner=memory.Register(Owner);
-        var gone=Publish(memory,owner,"gone",Gone+" goes");
-        using var other=new SqliteConnection(new SqliteConnectionStringBuilder { DataSource=memory.PathToDb,Mode=SqliteOpenMode.ReadOnly,Pooling=false }.ToString());
-        other.Open();
-        using var query=other.CreateCommand(); query.CommandText="SELECT name FROM sqlite_schema";
-        SqliteDataReader? row=null;
-        SQLitePCL.raw.sqlite3_trace(Inside(memory).Handle,(_,sql)=>{ if (row is null && sql.Contains("'rebuild'",StringComparison.Ordinal)) (row=query.ExecuteReader()).Read(); },null);
+        var gone=Publish(memory,owner,"gone",Gone+" goes"); Publish(memory,owner,"kept",Kept+" stays");
+        Raw(memory.PathToDb,run=>run("CREATE TRIGGER refuse_rebuild AFTER DELETE ON words_docsize WHEN NOT EXISTS(SELECT 1 FROM words_docsize) BEGIN SELECT RAISE(ABORT,'refused'); END"));
         memory.Service.Delete(owner,gone.Note,1);
-        check(row is not null && !memory.Service.ForgottenTextErased && memory.Service.Export(owner).Length==0,
-            "deleted content: a second reader keeps the file from being wiped, and the store says so");
-        row!.Dispose();
+        check(!memory.Service.ForgottenTextErased && Owed(memory.PathToDb),"deleted content: a rebuild that fails leaves the wipe owed");
+        Publish(memory,owner,"later",Filler+" stays");
+        check(memory.Service.Export(owner).Length==2 && memory.IndexedMatches(Kept)==1 && memory.IndexedMatches(Filler)==1,
+            "deleted content: a rebuild that fails leaves no transaction open, and the store and its index still work");
+        Raw(memory.PathToDb,run=>run("DROP TRIGGER refuse_rebuild"));
         memory.Service.Expire();
-        check(memory.Service.ForgottenTextErased && Residue(memory.PathToDb,Gone)==0,"deleted content: the next sweep wipes the file once nobody reads it");
+        check(memory.Service.ForgottenTextErased && Residue(memory.PathToDb,Gone)==0 && memory.Service.Export(owner).Length==2,"deleted content: the next sweep pays it");
+        memory.Close(); check(Sound(memory.PathToDb),"deleted content: the file and its index are sound after a rebuild that failed"); memory.Reopen();
     }
 
     // A sweep that another program refuses rolls back whole. The note is hidden and all of its text is still in the file.

@@ -9,7 +9,10 @@ internal static class ClearedFiles
 {
     static int Count(string path, string text)
     {
-        ReadOnlySpan<byte> file = File.ReadAllBytes(path), wanted = Encoding.UTF8.GetBytes(text);
+        using var open = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var bytes = new byte[open.Length];
+        open.ReadExactly(bytes);
+        ReadOnlySpan<byte> file = bytes, wanted = Encoding.UTF8.GetBytes(text);
         int found = 0;
         for (int at; (at = file.IndexOf(wanted)) >= 0; file = file[(at + wanted.Length)..]) found++;
         return found;
@@ -58,6 +61,7 @@ internal static class ClearedFiles
         RefusedWipe(check);
         UnpublishedDeletion(check);
         FailedSweep(check);
+        AbandonedPromotion(check);
     }
 
     // Seventeen notes of alike words. The search index marks where its pages begin with some of them, and the sixth note
@@ -186,6 +190,44 @@ internal static class ClearedFiles
         Raw("DROP TRIGGER refuse_sweep");
         using var next = a.Start();
         check(next.ForgottenTextErased && !a.Holds() && next.Export(a.F.Session).Length == 16, "the next start that succeeds erases the text");
+    }
+
+    // SQLite does not keep the old content of a free page that a change reuses, so a rollback leaves the new text there. A
+    // tiny page cache makes it write such pages before the commit, as a commit does that fails part way.
+    static void AbandonedPromotion(Action<bool, string> check)
+    {
+        using var a = new Alike();
+        ClearedFiles.Raw(a.Content, "CREATE TABLE filler(data BLOB)", "INSERT INTO filler VALUES(zeroblob(200000))", "DROP TABLE filler");
+        int Cookie()
+        {
+            using var file = new FileStream(a.Content, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var header = new byte[100];
+            file.ReadExactly(header);
+            return System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(40));
+        }
+        int before = Cookie();
+        a.Start().Dispose();
+        using (var ordinary = a.Start()) check(ordinary.ForgottenTextErased && Cookie() == before, "an ordinary start owes nothing and rewrites nothing");
+
+        const string word = "quillworkrefusedword";
+        var source = a.F.Source with { Message = a.F.Source.Message with { MessageId = Guid.NewGuid(), Sequence = 40, Content = string.Join(' ', Enumerable.Repeat(word, 380)) } };
+        ProjectMemoryHost Start() => a.F.Start([.. a.Sources, source]);
+        using (var host = Start())
+        {
+            const System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            var store = typeof(ProjectMemoryHost).GetField("store", hidden)!.GetValue(host)!;
+            using var small = ((SqliteConnection)typeof(ProjectMemory).GetField("db", hidden)!.GetValue(store)!).CreateCommand();
+            small.CommandText = "PRAGMA main.cache_size=1";
+            small.ExecuteNonQuery();
+            var refused = a.F.Candidate with { Note = Guid.NewGuid(), Source = source.Message.MessageId, Excerpt = source.Message.Content };
+            var receipt = host.Approve(a.F.Session, refused);
+            a.F.Freshness.LoseReply = true;
+            RetentionLifecycle.Refuses<IOException>(() => host.Promote(a.F.Session, receipt, refused), check, "a promotion whose reservation is not confirmed is refused");
+            a.F.Freshness.LoseReply = false;
+        }
+        check(Holds(a.Content, word) && Cookie() == before, "the refused note's text is in a free page of the content file");
+        using var next = Start();
+        check(next.ForgottenTextErased && !Holds(a.Content, word) && next.Export(a.F.Session).Length == 17, "the next start abandons the promotion and wipes its text too");
     }
 
     // The deletion is made and its checkpoint is not confirmed. The host stops, and nothing rewrites the file before the next start.

@@ -134,7 +134,7 @@ public sealed partial class ProjectMemory : IDisposable
         }
     }
 
-    // The change itself is made, so its caller does not wait long for another program.
+    // How long a wipe waits for another program. The change itself is made, so its caller does not wait longer.
     const int WipeSeconds=2;
     bool WipeOwed()
     {
@@ -143,19 +143,25 @@ public sealed partial class ProjectMemory : IDisposable
         return cmd.ExecuteScalar() is not 0L;
     }
 
-    // Writes the search index and then the whole file again from the notes that are left. A crash or a refusal, such as
-    // another program reading the file or a full disk, leaves the wipe owed. The next change, Expire or open tries again.
+    // Writes the search index and then the whole file again from the notes that are left. The rebuild and VACUUM each take
+    // the exclusive lock before they do any work, so a program that is reading the file is found first, however large the
+    // file is. A crash or a refusal leaves the wipe owed. The next change, Expire or open tries again.
     internal bool Wipe()
     {
         try
         {
             if (!WipeOwed()) return true;
-            using var cmd=Command("INSERT INTO words(words) VALUES('rebuild'); VACUUM main; UPDATE main.wipe SET owed=0;");
+            using var cmd=Command("BEGIN EXCLUSIVE; INSERT INTO words(words) VALUES('rebuild'); COMMIT; VACUUM main; UPDATE main.wipe SET owed=0;");
             cmd.CommandTimeout=WipeSeconds;
             cmd.ExecuteNonQuery();
             return true;
         }
-        catch (SqliteException) { return false; }
+        catch (SqliteException)
+        {
+            // SQLite does not end the transaction after every failure of the rebuild. When none is open this does nothing.
+            _=SQLitePCL.raw.sqlite3_exec(db.Handle,"ROLLBACK");
+            return false;
+        }
     }
 
     SqliteCommand Command(string sql,params (string,object?)[] args)
