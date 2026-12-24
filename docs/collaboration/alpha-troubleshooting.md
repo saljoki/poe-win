@@ -5,6 +5,7 @@ This page is the companion to [alpha-onboarding.md](alpha-onboarding.md). Find t
 **General rules**
 
 - Never fix a refusal by loosening access rules, turning off a check, copying sign-in files between accounts or adding an API key. The refusals are deliberate.
+- The host's messages appear in its own window, which closes at once when the host refuses to start. Onboarding C5 shows how to keep the message on screen.
 - Run checks again after each fix: `dotnet run --project tests\Poe.Alpha.Onboarding.Tests -c Release -- preflight`.
 - Nothing on this page has been exercised by the builder on Windows. Treat each fix as an **OWNER GATE**: confirm that it worked, and note what you did.
 
@@ -12,9 +13,9 @@ This page is the companion to [alpha-onboarding.md](alpha-onboarding.md). Find t
 
 | You see | What it means | Fix |
 | --- | --- | --- |
-| `Candidate archive SHA-256 mismatch.` (AlphaReleaseVerify) | The ZIP is not the reviewed candidate, or you copied the hash for another version. | Do not install. Delete the download. Copy the ZIP SHA-256 from the release issue, never from the `.sha256` file beside the ZIP, then download again. |
+| `Candidate archive SHA-256 mismatch.` (AlphaReleaseVerify) | The ZIP is not the reviewed candidate, you copied the hash for another version, or you built it with another SDK or PowerShell version. | Do not install. Delete the ZIP. Copy the ZIP SHA-256 from the release issue, never from the `.sha256` file beside the ZIP, then build it again with the versions named there (onboarding B1). |
 | `Candidate manifest does not match the expected revision, version and runtime.` | The ZIP is for another revision or version. | Check that the revision (40 characters) and the version you typed match the release issue. Otherwise, stop. |
-| `Candidate executable SHA-256 mismatch.` or `Missing candidate file ...` | The ZIP is damaged or was altered. | Delete it and download again. Report the problem if it repeats. |
+| `Candidate executable SHA-256 mismatch.` or `Missing candidate file ...` | The ZIP is damaged or was altered. | Delete it and build it again (onboarding B1). Report the problem if it repeats. |
 | `Verification requires a new extraction directory.` | The destination folder already exists. | Choose a new folder. Never extract over an earlier version, because that version is your rollback target. |
 | `#Requires -Version 7.4` or a parse error from the verifier | You ran it in Windows PowerShell 5.1. | Run B1 in `pwsh` (PowerShell 7.4 or later). Run the installer (B2) in elevated Windows PowerShell 5.1. |
 | `NOT TRUSTED manifest.revision` or `manifest.version` (verify-package) | The extracted folder is not the one you verified for this revision or version. | Use the folder that `AlphaReleaseVerify.ps1` created in B1, with the same revision and version. |
@@ -28,7 +29,7 @@ This page is the companion to [alpha-onboarding.md](alpha-onboarding.md). Find t
 | `Unrecognized installation at C:\Program Files\PoeWin` | Something else, or an early untagged pilot, is installed there. | Use a fresh disposable VM. On a machine you must keep, see README "untagged pilot" before removing anything. |
 | `Worker identity is unrecognized` or `Recorded worker account is missing` | The `PoeWinWorker` account was changed or deleted outside the installer. | Do not recreate the account by hand. Restore the VM snapshot, or run `Uninstall.ps1` and install again. |
 | `Refusing an administrator worker.` | Someone added `PoeWinWorker` to Administrators. | Remove it from Administrators, then run the installer again. |
-| A task "without this installation's ownership tag" | An older Poe task exists. | Inspect the task's action in Task Scheduler and delete only old Poe tasks. Then install again. |
+| `Refused to modify unowned scheduled task: ...` | An older Poe task exists. | Inspect the task's action in Task Scheduler and delete only old Poe tasks. Then install again. |
 | `install.trusted FAIL` in preflight | The installed `PoeWin.exe` is not the one you verified. | Run the verified folder's `install\Install.ps1` again with `-Payload <folder>\payload`. |
 
 ## Port
@@ -50,16 +51,16 @@ No firewall rule is needed, because loopback traffic does not leave the machine.
 | --- | --- | --- |
 | `Rooms configuration requires a private owner and DACL.` | `rooms` or `pilot.json` is owned by your own account, inherits rules from `Program Files`, or grants access to an account other than the host, SYSTEM or Administrators. | Repeat onboarding C2 for the folder. For the file, run `icacls '<path>\pilot.json' /setowner '*S-1-5-32-544'`. Check with `icacls` that only SYSTEM, Administrators and `poe-rooms` appear. |
 | `Linked Rooms configuration` or `Linked Rooms configuration directory.` | `rooms` or `pilot.json` is a link or junction. | Delete the link and create a real folder and file. |
-| `Rooms data requires an existing private parent.` | The host could not create `rooms\data`. | Check that C2 gave `poe-rooms` the `(AD)` right on `rooms`. If you created `data` yourself, it must be owned by a trusted account, and only trusted accounts may have access, with write access for `poe-rooms`. |
-| `Invalid Rooms configuration.`, or `rooms.config FAIL config.json` | The JSON is malformed, repeats a member or starts with a byte-order mark. | Write it again with `[IO.File]::WriteAllText` (onboarding C4), not `Set-Content -Encoding UTF8` and not Notepad's "UTF-8 with BOM". |
-| `rooms.config FAIL config.member` | The file has a misspelt member. Names are case-sensitive: `Enabled`, `Port`, `ServerCertificate`, `OperatorCertificate`. | Correct the spelling. |
+| `Access to the path '...\rooms\data' is denied.` | The host could not create `rooms\data`. | Check that C2 gave `poe-rooms` the `(AD)` right on `rooms`. If you created `data` yourself, it must be owned by a trusted account, and only trusted accounts may have access, with write access for `poe-rooms`. |
+| `'0xEF' is an invalid start of a value.`, `Duplicate property ...` or another JSON error, or `rooms.config FAIL` with `pilot.json is not valid JSON, or repeats a member.` | The JSON is malformed, repeats a member or starts with a byte-order mark. | Write it again with `[IO.File]::WriteAllText` (onboarding C4), not `Set-Content -Encoding UTF8` and not Notepad's "UTF-8 with BOM". |
+| `The JSON property '...' could not be mapped to any .NET member ...`, or `rooms.config FAIL` with `pilot.json has a member the host does not know` | The file has a misspelt member. Names are case-sensitive: `Enabled`, `Port`, `ServerCertificate`, `OperatorCertificate`. | Correct the spelling. |
 | `Rooms Features requires ConfigVersion 2.` or `Unsupported Rooms feature combination` | `Features` was used without `"ConfigVersion": 2`, or with switches this host does not accept. | Use only `SyntheticRoom` (optionally with `Artifacts`, `Tools` and `LiveSessions`), or `Channels` or `ProjectMemory` alone. Use no feature switches at all when seats are configured. |
 | `Unsupported Rooms feature combination. AlphaRoom must be enabled alone.` or `rooms.config FAIL` naming AlphaRoom | Another switch is on next to `AlphaRoom`. | Turn every other switch off, or remove it. |
 | `Alpha Rooms currently requires a configuration without live seats.` | `Seats` is present together with `AlphaRoom`. | Remove `Seats`. Real seats in Alpha rooms are not ready (onboarding Part F). |
 | The host refuses `AlphaRoom` as an unknown member, or refuses to start | The installed build predates A01 (#184). | Restore the previous `pilot.json`. Use `AlphaRoom` only with a candidate that includes #184. |
 | A room is created when the host starts while `AlphaRoom` is on | Unexpected: the Alpha profile never creates a room by itself. | Stop and report it, together with the evidence summary. |
 | `Rooms pilot disabled.` and the host exits | `pilot.json` is missing, or `"Enabled": false`. | Expected when Rooms is off. |
-| Cannot read `pilot.json` in preflight | Preflight was not elevated. | Run it from a **Run as administrator** window. |
+| `os.elevated FAIL`, with `install.present` and `rooms.config` on `SKIP` | Preflight was not elevated, so it could not read the installation or `pilot.json`. | Run it from a **Run as administrator** window. |
 | The drill says it is run from a folder that other accounts can change (exit 2) | The checkout is in a shared folder such as `C:\src`. | Clone it under `C:\Users\<you>`. |
 
 ## Certificates and the browser
@@ -69,9 +70,9 @@ No firewall rule is needed, because loopback traffic does not leave the machine.
 | `STOP cert.mismatch` from `trust-certificate` or `check-certificate` | The exported file is not the certificate whose SHA-256 you wrote down in the host session. It may have been replaced in `C:\Users\Public`, or the value was mistyped. | Nothing was trusted. Do not import the file by any other means. Compare your written value digit by digit. If it was mistyped, run the check again. Otherwise, follow the mismatch steps in onboarding C3: delete the file and the host certificate, report it and start C3 again. |
 | `STOP cert.format` or `cert.file` | The file is not a single certificate, or it is a link. | Delete it and export it again in the host session. |
 | `cert.server-trust FAIL` in preflight | The certificate the host pins is not in your Trusted Root store, or you trusted a different one. | Repeat the checked import in C3. Remove any other `Poe Rooms local server` entry from your Trusted Root store (`certmgr.msc`). |
-| `Rooms server certificate with SHA-256 pin ... was not found in CurrentUser/My.` | The server certificate was created in the wrong account's store, or the pin is wrong. | Create it in the window that runs **as `poe-rooms`** (C3), then copy the pin again from the exported `.cer`. |
+| `Rooms server certificate with SHA-256 pin ... and a private key was not found in CurrentUser/My.` | The server certificate was created in the wrong account's store, or the pin is wrong. | Create it in the window that runs **as `poe-rooms`** (C3). The pin is the value that you wrote down there. Never take it from the exported `.cer`. |
 | `Rooms requires a valid pinned server-auth certificate for 127.0.0.1.` | The certificate lacks the `127.0.0.1` address or Server Authentication, has expired or has no private key. | Create a new certificate with the exact C3 command and update `ServerCertificate`. |
-| The browser warns that the connection is not private | You did not trust the server certificate in your own account. | Import `poe-rooms-server.cer` into **your** Trusted Root store (C3). Do not click through the warning. |
+| The browser warns that the connection is not private | You did not trust the server certificate in your own account. | Repeat the checked import in C3 with `trust-certificate`. Do not import the file by hand, and do not click through the warning. |
 | The browser does not offer a certificate, or the host rejects the connection | The operator certificate is missing from your store, lacks Client Authentication, or does not match `OperatorCertificate`. | Run preflight. `cert.operator` says which. Create the certificate again in a **non-elevated** window and update the pin. |
 | The certificate has expired after 90 days | Expected. | Create new certificates (C3), update both pins and restart the host. |
 
@@ -108,8 +109,8 @@ Stop at once and do not accept. Then:
 
 | You see | What it means | Fix |
 | --- | --- | --- |
-| A room paused with `hostStopped` | The host stopped (or you signed out or rebooted) during a turn. | Read the transcript, then resume. The same slot is tried again with a fresh turn. |
-| A room paused with `turnUnknown` or `recoveredUnknown` | Poe could not confirm how a turn ended. | Read the transcript and the drill summary before resuming. Do not resume on a guess. |
+| A paused room with `Host stopped during the turn`, or in Alpha `the host stopped; check the transcript before resuming` | The host stopped (or you signed out or rebooted) during a turn. | Read the transcript, then resume. The same slot is tried again with a fresh turn. |
+| A paused room with `Provider reported an unknown turn outcome` or `recoveredUnknown`, or in Alpha `a turn outcome is unknown` | Poe could not confirm how a turn ended. | Read the transcript and the drill summary before resuming. Do not resume on a guess. |
 | Repeated scheduler warnings in the host window | Another process holds the database, or the store has a problem. | Stop the host, check that no other `PoeWin.exe rooms` runs, then start it again. |
 | `Rooms requires SQLite 3.37.0 or later for STRICT tables.` | Windows' built-in SQLite is too old. | Update Windows 11. The guide needs a current Windows 11 Pro. |
 
@@ -118,9 +119,9 @@ Stop at once and do not accept. Then:
 | You see | What it means | Fix |
 | --- | --- | --- |
 | After rollback, the host refuses `ConfigVersion` or `Features` | Older versions do not know these members. | Remove both from `pilot.json` (keep its owner). |
-| After rollback, the database refuses `hostStopped` or `turnUnknown` | The newer version recorded reasons that the older one cannot read. | Stop the host. Restore the `rooms\data` backup taken before the upgrade (onboarding H1), then start again. A program rollback alone cannot undo this. |
+| After rollback, the database refuses `hostStopped` or `turnUnknown` | The newer version recorded reasons that the older one cannot read. | Stop the host. Restore the `rooms\data` backup taken before the upgrade (onboarding H2, step 4), then start again. A program rollback alone cannot undo this. |
 | The installer refuses the older package | It is from an earlier installer generation (framework-dependent). | Roll back only to single-file packages of this generation. Otherwise restore the VM snapshot. |
-| Seats fail with `worker.image` after a rollback or upgrade | The seat records name the previous program. | Enrol the seats again (release.md step 5). |
+| `Rooms seat ... does not match its enrolment record or this host. Re-run Enable-RoomSeats.ps1.` after a rollback or upgrade | The seat records name the previous program, so the host does not start. | Enrol the seats again (release.md step 5). |
 
 ## The checking tool itself
 

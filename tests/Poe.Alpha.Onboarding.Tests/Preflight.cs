@@ -7,13 +7,13 @@ namespace Poe.Alpha.Onboarding;
 
 public sealed record Finding(string Id, string Status, string Detail);
 
-public sealed record PreflightOptions(string InstallRoot, string ClientsRoot, string? ExpectedExeSha256, int DefaultPort = 8741);
+public sealed record PreflightOptions(string InstallRoot, string ClientsRoot, string? ExpectedExeSha256, int DefaultPort = 8741, bool Elevated = true);
 
 /// <summary>
 /// Read-only machine check before and after installation. It never starts PoeWin or a client,
 /// never reads a credential, password, token or certificate private key, and prints no value from
 /// pilot.json. Statuses: PASS, FAIL (fix before going on), WARN (read the detail), OWNER (a step only
-/// the owner can do is still open), SKIP (not applicable on this machine).
+/// the owner can do is still open), SKIP (not applicable on this machine, or needs an elevated window).
 /// </summary>
 public static class Preflight
 {
@@ -29,10 +29,20 @@ public static class Preflight
         "CLAUDE_CODE_USE_VERTEX", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
     static readonly string[] RiskyPrefix = ["GEMINI_", "GOOGLE_", "AGY_", "ANTIGRAVITY_"];
 
+    // state and rooms admit only administrators, SYSTEM and the host account. To anyone else File.Exists says that a file in them is absent.
+    const string NotElevated = "Not checked: this needs a window opened with 'Run as administrator'.";
+
+    public static bool IsElevated()
+    {
+        if (!OperatingSystem.IsWindows()) return true;
+        using var identity = WindowsIdentity.GetCurrent();
+        return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+    }
+
     public static IReadOnlyList<Finding> Run(PreflightOptions options, DateTimeOffset now)
     {
         var findings = new List<Finding>();
-        findings.AddRange(Machine());
+        findings.AddRange(Machine(options));
         findings.AddRange(Installation(options));
         var config = Config(options, now, findings);
         findings.Add(Port(config?.Port ?? options.DefaultPort));
@@ -43,7 +53,7 @@ public static class Preflight
         return findings;
     }
 
-    static IEnumerable<Finding> Machine()
+    static IEnumerable<Finding> Machine(PreflightOptions options)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -58,10 +68,8 @@ public static class Preflight
                   System.Runtime.InteropServices.RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.X64;
         yield return new("os.windows", ok ? "PASS" : "FAIL",
             ok ? $"Windows 11 Pro x64, build {build}." : $"Needs Windows 11 Pro x64 (found edition '{edition}', build {build}). Use a disposable Windows 11 Pro VM.");
-        using var identity = WindowsIdentity.GetCurrent();
-        bool admin = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
-        yield return new("os.elevated", admin ? "PASS" : "FAIL",
-            admin ? "Running as administrator." : "Open Windows PowerShell with 'Run as administrator' and run the check again.");
+        yield return new("os.elevated", options.Elevated ? "PASS" : "FAIL",
+            options.Elevated ? "Running as administrator." : "Open Windows PowerShell with 'Run as administrator' and run the check again.");
     }
 
     public static IEnumerable<Finding> Installation(PreflightOptions options)
@@ -70,6 +78,11 @@ public static class Preflight
         if (!Directory.Exists(root))
         {
             yield return new("install.present", "OWNER", "PoeWin is not installed yet. Guide: Part B, Install.");
+            yield break;
+        }
+        if (!options.Elevated)
+        {
+            yield return new("install.present", "SKIP", NotElevated);
             yield break;
         }
         string id = Path.Combine(state, "installation.id");
@@ -98,11 +111,16 @@ public static class Preflight
                 ? new("install.trusted", "PASS", "Installed PoeWin.exe matches the trusted package.")
                 : new("install.trusted", "FAIL", "Installed PoeWin.exe does not match the trusted package. Reinstall from the verified package (Guide: Part B).");
         else
-            yield return new("install.trusted", "OWNER", "Run again with --expect-exe <PoeWin.exe SHA-256 from the verified package's SHA256SUMS>.");
+            yield return new("install.trusted", "OWNER", "Run again with --expect-exe <payload/PoeWin.exe SHA-256 that verify-package printed> (Guide: B1).");
     }
 
     static PilotConfigReport.Report? Config(PreflightOptions options, DateTimeOffset now, List<Finding> findings)
     {
+        if (!options.Elevated && Directory.Exists(options.InstallRoot))
+        {
+            findings.Add(new("rooms.config", "SKIP", NotElevated));
+            return null;
+        }
         string file = Path.Combine(options.InstallRoot, "rooms", "pilot.json");
         if (!File.Exists(file))
         {
@@ -138,31 +156,34 @@ public static class Preflight
 
     static Finding OperatorCertificate(PilotConfigReport.Report? config, DateTimeOffset now)
     {
-        if (config?.OperatorPin is not { } pin) return new("cert.operator", "SKIP", "No enabled Rooms configuration to check the operator certificate against.");
+        if (config?.OperatorPin is not { } pin) return new("cert.operator", "SKIP", "No enabled Rooms configuration was read to check the operator certificate against.");
         if (!OperatingSystem.IsWindows()) return new("cert.operator", "SKIP", "Certificate stores are checked on Windows only.");
         using var store = new X509Store(StoreName.My, StoreLocation.CurrentUser);
         store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly);
         foreach (var cert in store.Certificates)
-        {
             using (cert)
-            {
-                if (!cert.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256).Equals(pin, StringComparison.OrdinalIgnoreCase)) continue;
-                bool clientAuth = cert.Extensions.OfType<X509EnhancedKeyUsageExtension>()
-                    .Any(e => e.EnhancedKeyUsages.Cast<System.Security.Cryptography.Oid>().Any(o => o.Value == "1.3.6.1.5.5.7.3.2"));
-                bool dated = cert.NotBefore.ToUniversalTime() <= now.UtcDateTime && now.UtcDateTime < cert.NotAfter.ToUniversalTime();
-                if (!cert.HasPrivateKey) return new("cert.operator", "FAIL", "Your operator certificate is present but has no private key in your store. Import the .pfx again (Guide: Part C).");
-                if (!clientAuth) return new("cert.operator", "FAIL", "Your operator certificate lacks Client Authentication. Create it again as the guide shows.");
-                if (!dated) return new("cert.operator", "FAIL", "Your operator certificate is expired or not yet valid. Create a new one and update the pin.");
-                return new("cert.operator", "PASS", $"Your operator certificate is in your store, valid until {cert.NotAfter.ToUniversalTime():yyyy-MM-dd}.");
-            }
-        }
-        return new("cert.operator", "FAIL", "No certificate in your Personal store matches OperatorCertificate. Run this as the operator, or import the operator .pfx (Guide: Part C).");
+                if (cert.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256).Equals(pin, StringComparison.OrdinalIgnoreCase))
+                    return Operator(cert, now);
+        return Operator(null, now);
+    }
+
+    public static Finding Operator(X509Certificate2? cert, DateTimeOffset now)
+    {
+        const string again = " Create it again (Guide: C3) and update the pin.";
+        if (cert is null) return new("cert.operator", "FAIL", "No certificate in your Personal store matches OperatorCertificate. Run this from your own account." + again);
+        bool clientAuth = cert.Extensions.OfType<X509EnhancedKeyUsageExtension>()
+            .Any(e => e.EnhancedKeyUsages.Cast<System.Security.Cryptography.Oid>().Any(o => o.Value == "1.3.6.1.5.5.7.3.2"));
+        bool dated = cert.NotBefore.ToUniversalTime() <= now.UtcDateTime && now.UtcDateTime < cert.NotAfter.ToUniversalTime();
+        if (!cert.HasPrivateKey) return new("cert.operator", "FAIL", "Your operator certificate has no private key in your store." + again);
+        if (!clientAuth) return new("cert.operator", "FAIL", "Your operator certificate lacks Client Authentication." + again);
+        if (!dated) return new("cert.operator", "FAIL", "Your operator certificate is expired or not yet valid." + again);
+        return new("cert.operator", "PASS", $"Your operator certificate is in your store, valid until {cert.NotAfter.ToUniversalTime():yyyy-MM-dd}.");
     }
 
     /// <summary>The certificate you trusted for the dashboard must be the one the host pins, found by its SHA-256 only.</summary>
     static Finding ServerTrust(PilotConfigReport.Report? config)
     {
-        if (config?.ServerPin is not { } pin) return new("cert.server-trust", "SKIP", "No enabled Rooms configuration to check the trusted server certificate against.");
+        if (config?.ServerPin is not { } pin) return new("cert.server-trust", "SKIP", "No enabled Rooms configuration was read to check the trusted server certificate against.");
         if (!OperatingSystem.IsWindows()) return new("cert.server-trust", "SKIP", "Certificate stores are checked on Windows only.");
         using var store = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
         store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly);
@@ -178,16 +199,16 @@ public static class Preflight
     {
         if (!Directory.Exists(clientsRoot))
         {
-            yield return new("clients.pinned", "OWNER", "The pinned clients are not installed yet. Guide: Part D.");
+            yield return new("clients.pinned", "OWNER", "The pinned clients are not installed yet. Guide: Part E, step 3.");
             yield break;
         }
         foreach (var (family, rel, sha) in PinnedClients)
         {
             string exe = Path.Combine(clientsRoot, rel.Replace('\\', Path.DirectorySeparatorChar));
-            if (!File.Exists(exe)) { yield return new($"clients.{family}", "OWNER", $"The pinned {family} client is not unpacked yet. Guide: Part D."); continue; }
+            if (!File.Exists(exe)) { yield return new($"clients.{family}", "OWNER", $"The pinned {family} client is not unpacked yet. Guide: Part E, step 3."); continue; }
             bool match = string.Equals(CandidatePackage.Sha256File(exe), sha, StringComparison.OrdinalIgnoreCase);
             yield return new($"clients.{family}", match ? "PASS" : "FAIL",
-                match ? $"The {family} client is the pinned build." : $"The {family} client is not the pinned build. Delete its folder and repeat Part D; never run it.");
+                match ? $"The {family} client is the pinned build." : $"The {family} client is not the pinned build. Delete its folder and repeat the guide's Part E, step 3; never run it.");
         }
     }
 

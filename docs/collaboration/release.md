@@ -7,7 +7,7 @@ The live pilot, with the real Claude Code and Codex clients in their own seat ac
 ## Enable on a disposable machine
 
 1. Publish with `dotnet publish src/PoeWin -c Release -r win-x64 -o out`. Keep the previous versioned package. The existing installer copies only `PoeWin.exe`. The Rooms process checks the version of Windows' SQLite at startup. SQLite 3.37.0 or later is required for STRICT tables. The Windows package drill records the actual version.
-2. Create `rooms` under the installed `%ProgramFiles%\PoeWin` on local NTFS. Protect its DACL and allow only the host account, SYSTEM and Administrators. For automatic first-run creation of `rooms\data`, grant the host account permission to create subdirectories in `rooms`. The host creates `data` with a protected DACL granting full control only to the host account. If you pre-create `data`, protect its DACL, allow only trusted accounts, and grant the host account write access. Startup validates ownership, ACLs and reparse points. It refuses an unsafe existing directory.
+2. Create `rooms` under the installed `%ProgramFiles%\PoeWin` on local NTFS. Protect its DACL and allow only the host account, SYSTEM and Administrators. For automatic first-run creation of `rooms\data`, grant the host account permission to create subdirectories in `rooms`. The host creates `data` with a protected DACL granting full control only to the host account, so everything this document asks you to do with a file in `data` needs a window of that account. An administrator's window is refused. If you pre-create `data`, protect its DACL, allow only trusted accounts, and grant the host account write access. Startup validates ownership, ACLs and reparse points. It refuses an unsafe existing directory.
 3. Enroll a server-auth certificate with a 127.0.0.1 IP SAN, valid dates, and a private key accessible in the host account’s CurrentUser Personal store. Configure the browser to trust its issuer. Enroll a separate client-auth certificate in the operator’s browser. Pin each leaf certificate by its full SHA-256 hash.
 4. Write `rooms\pilot.json` using the following case-sensitive shape. Replace the placeholders with the actual 64 hex digits. No configuration file, or `Enabled: false`, disables the pilot. The dashboard and existing scheduled tasks do not start Rooms automatically.
 
@@ -91,7 +91,7 @@ A host stopping with a turn in flight records the turn as Cancelled and pauses t
 
 ## Rollback
 
-Stop the Rooms process, disable the flag, and keep the private data directory and its ACLs. A missing configuration does not create any state. The existing installer and scheduled tasks keep their original entry points. Re-enable only with a version supporting the saved SQLite schema. Back up the entire private data directory with the host stopped before changing versions. The pilot keeps Rooms history until you delete it, never deletes or exports it automatically, and leaves backups to you; see "Pilot retention and export defaults" in `storage.md`. The v1 wire version is unchanged. Rolling back past Amendment 2 requires a database containing no `hostStopped` or `turnUnknown` state event; older binaries reject these reasons. Retain a protected pre-amendment backup if such a rollback may be needed. A binary rollback alone cannot undo a schema migration.
+Stop the Rooms process, disable the flag, and keep the private data directory and its ACLs. A missing configuration does not create any state. The existing installer and scheduled tasks keep their original entry points. Re-enable only with a version supporting the saved SQLite schema. Back up the entire private data directory with the host stopped before changing versions ([commands](alpha-onboarding.md#h1-upgrade-owner-action-owner-gate)). The pilot keeps Rooms history until you delete it, never deletes or exports it automatically, and leaves backups to you; see "Pilot retention and export defaults" in `storage.md`. The v1 wire version is unchanged. Rolling back past Amendment 2 requires a database containing no `hostStopped` or `turnUnknown` state event; older binaries reject these reasons. Retain a protected pre-amendment backup if such a rollback may be needed. A binary rollback alone cannot undo a schema migration.
 
 The Rooms integration matrix reopens the same synthetic SQLite database with the candidate, compatible predecessor `b736de6`, and candidate again on Windows Server 2025 and Linux. It compares the paused room, all four ordered events and the original Start receipt byte for byte, including after replay of that receipt. Run `pwsh -File tests/RoomStoreRollback/Run.ps1` from a checkout containing the predecessor in its Git history, with the .NET 10 SDK. The drill creates and removes its own temporary database. This check covers the Rooms store and engine with bundled SQLite. The Windows package drill separately exercises the installed executable and Windows SQLite.
 
@@ -262,13 +262,13 @@ The Codex seat also needs `AcceptedRisks`:
 Stop the host if it runs (close its window, or `Stop-Process` its `PoeWin.exe rooms` process), then start the installed image as `poe-rooms` from your elevated window. The image's path is read from the installation:
 
 ```powershell
-$version = [IO.File]::ReadAllText('C:\Program Files\PoeWin\state\version')
-$image = "C:\Program Files\PoeWin\$version\PoeWin.exe"
+$installed = [IO.File]::ReadAllText('C:\Program Files\PoeWin\state\version')
+$image = "C:\Program Files\PoeWin\$installed\PoeWin.exe"
 $hostAccount = Get-Credential -UserName "$env:COMPUTERNAME\poe-rooms" -Message 'Rooms host'
 Start-Process -FilePath $image -ArgumentList 'rooms' -Credential $hostAccount -LoadUserProfile -WorkingDirectory "$env:SystemRoot\System32"
 ```
 
-It opens its own window and runs with the host account's own, ordinary token, as CI starts it. It refuses to start if a seat does not match its enrolment, if consent is missing, in the future or without the `Z`, if a Codex seat lacks its accepted risk, or if the host's own account is an administrator; its window shows the reason. A host started this way stops when you sign out of Windows and at a reboot: start it again the same way before the runs of step 12.
+It opens its own window and runs with the host account's own, ordinary token, as CI starts it. It refuses to start if a seat does not match its enrolment, if consent is missing, in the future or without the `Z`, if a Codex seat lacks its accepted risk, or if the host's own account is an administrator. Its window then closes at once; [read the reason](alpha-onboarding.md#c5-start-open-and-stop-the-host-owner-action-owner-gate) in a window that stays open. A host started this way stops when you sign out of Windows and at a reboot: start it again the same way before the runs of step 12.
 
 ### 9. The check run
 

@@ -14,6 +14,8 @@ public static class PilotConfigReport
     static readonly string[] TopLevel = ["Enabled", "Port", "ServerCertificate", "OperatorCertificate", "Seats", "ConfigVersion", "Features"];
     static readonly string[] FeatureNames = ["AgentRegistry", "ProjectMemory", "Tools", "AdditionalProviders", "LiveSessions", "Engineering", "Channels", "Artifacts", "SyntheticRoom", "AlphaRoom"];
     static readonly string[] SeatMembers = ["Family", "AgentId", "ProviderId", "ModelId", "AccountSid", "Executable", "ExecutableSha256", "ScriptSha256", "OperatorConsentUtc", "AcceptedRisks"];
+    // What Enable-RoomSeats.ps1 prints for every seat, besides Family. It prints ScriptSha256 only for a seat that starts a script.
+    static readonly string[] SeatPrinted = ["AgentId", "ProviderId", "ModelId", "AccountSid", "Executable", "ExecutableSha256"];
 
     public sealed record Report(bool Valid, string Code, string Detail, bool Enabled, int? Port, int Seats,
         IReadOnlyList<string> Families, IReadOnlyList<string> EnabledFeatures, string? OperatorPin, string? ServerPin = null);
@@ -76,12 +78,16 @@ public static class PilotConfigReport
                     if (family is not ("claude" or "codex")) return Bad("config.seats", "A seat's Family must be \"claude\" or \"codex\".", port);
                     if (families.Contains(family)) return Bad("config.seats", "The same seat family appears twice.", port);
                     families.Add(family);
+                    if (!SeatPrinted.All(name => seat.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(value.GetString())))
+                        return Bad("config.seats", $"The {family} seat lacks something that Enable-RoomSeats.ps1 printed. Paste the Seats fragment again.", port);
                     if (!seat.TryGetProperty("OperatorConsentUtc", out var consent) || consent.ValueKind != JsonValueKind.String ||
                         !Consent(consent.GetString()!, now))
-                        return Bad("config.consent", $"The {family} seat needs your consent time in UTC ending in Z, not in the future (guide step: Owner consent).", port);
-                    if (family == "codex" && !(seat.TryGetProperty("AcceptedRisks", out var risks) && risks.ValueKind == JsonValueKind.Array &&
-                        risks.EnumerateArray().Any(r => r.ValueKind == JsonValueKind.String && r.GetString() == "codex.apply_patch_reads")))
-                        return Bad("config.risk", "The codex seat needs \"AcceptedRisks\": [\"codex.apply_patch_reads\"] after you have read the risk.", port);
+                        return Bad("config.consent", $"The {family} seat needs your consent time in UTC ending in Z, not in the future (Guide: Part E, step 7).", port);
+                    // The host wants every risk of the family, once each, and no other.
+                    string[] risks = family == "codex" ? ["codex.apply_patch_reads"] : [];
+                    if (!Listed(seat, "AcceptedRisks").SequenceEqual(risks))
+                        return Bad("config.risk", risks.Length == 0 ? $"The {family} seat has no risk to accept. Remove its \"AcceptedRisks\"."
+                            : $"The {family} seat needs exactly \"AcceptedRisks\": [\"{string.Join("\", \"", risks)}\"] after you have read the risk.", port);
                 }
                 if (families.Count > 0 && features.Count > 0)
                     return Bad("config.mixed", "Live seats cannot be combined with feature switches in this host. Use one or the other.", port);
@@ -101,6 +107,11 @@ public static class PilotConfigReport
 
     static string? Pin(JsonElement root, string name) =>
         root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && CandidatePackage.IsSha256(v.GetString()) ? v.GetString() : null;
+
+    // An absent or null list is empty, as in the host. Anything that is not a text becomes a null, which matches no risk.
+    static string?[] Listed(JsonElement seat, string name) =>
+        !seat.TryGetProperty(name, out var list) || list.ValueKind == JsonValueKind.Null ? []
+        : list.ValueKind == JsonValueKind.Array ? [.. list.EnumerateArray().Select(v => v.ValueKind == JsonValueKind.String ? v.GetString() : null)] : [null];
 
     // Same form as the host's check: a UTC instant ending in Z, optional fraction, nothing else.
     static readonly System.Text.RegularExpressions.Regex UtcInstant =

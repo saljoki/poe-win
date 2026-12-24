@@ -1,6 +1,8 @@
 using System.Collections.Immutable;
 using System.Reflection;
 using System.Text;
+using System.Text.Json;
+using Poe.Alpha.Onboarding;
 using Poe.Contracts;
 using Poe.Providers;
 using Poe.Runtime.Windows.Collaboration;
@@ -17,6 +19,7 @@ internal static class ActivationChecks
     internal static async Task Run(Action<bool,string> check)
     {
         RiskChecks(check);
+        OnboardingChecks(check);
         ActivationRefusals(check);
         PublicSurface(check);
         await ActivatedLaunch(check);
@@ -61,6 +64,35 @@ internal static class ActivationChecks
             "decision 17: a repeated code is refused");
         Refuses<InvalidDataException>(()=>SeatRisks.Check(NativeFamily.Codex,["CODEX.APPLY_PATCH_READS"]),
             "decision 17: codes are matched exactly");
+    }
+
+    // #178: the onboarding preflight reads Seats without this assembly, and must accept and refuse what the host does.
+    static void OnboardingChecks(Action<bool,string> check)
+    {
+        static bool Host(Action rule){try{rule();return true;}catch(Exception e) when(e is InvalidDataException or ArgumentException){return false;}}
+        static bool Preflight(WindowsSeat seat,string?[]? risks,string? without=null)
+        {
+            var entry=new Dictionary<string,object?>{["Family"]=seat.FamilyName,["AgentId"]=seat.AgentId,["ProviderId"]=seat.ProviderId,["ModelId"]=seat.ModelId,
+                ["AccountSid"]=seat.AccountSid,["Executable"]=seat.Executable,["ExecutableSha256"]=seat.ExecutableSha256,["OperatorConsentUtc"]="2026-12-04T10:00:00Z",["AcceptedRisks"]=risks};
+            if(without!=null)entry.Remove(without);
+            return PilotConfigReport.Read(JsonSerializer.SerializeToUtf8Bytes(new {Enabled=true,Port=8741,ServerCertificate=new string('1',64),
+                OperatorCertificate=new string('2',64),Seats=new[]{entry}}),DateTimeOffset.UtcNow).Valid;
+        }
+        var families=Enum.GetValues<NativeFamily>();
+        string[] known=[..families.SelectMany(f=>SeatRisks.Required(f)).Distinct()];
+        foreach(var family in families)
+        {
+            var seat=Seat(family);
+            string[] required=[..SeatRisks.Required(family)];
+            string?[]?[] lists=[null,[],[null],["codex.other"],known,[..known,..known],[..known,"codex.other"],[..known,null],[..known.Select(r=>r.ToUpperInvariant())],required];
+            check(lists.All(risks=>Preflight(seat,risks)==Host(()=>SeatRisks.Check(family,risks!))) && Preflight(seat,required),
+                family+": the onboarding preflight accepts and refuses the same AcceptedRisks as the host");
+            (string Name,WindowsSeat Read)[] lost=[("AgentId",seat with {AgentId=default}),("ProviderId",seat with {ProviderId=default}),("ModelId",seat with {ModelId=null!}),
+                ("AccountSid",seat with {AccountSid=null!}),("Executable",seat with {Executable=null!}),("ExecutableSha256",seat with {ExecutableSha256=null!}),
+                ("OperatorConsentUtc",seat with {OperatorConsentUtc=default})];
+            check(lost.All(l=>!Host(()=>SeatActivation.Create(l.Read,required,Settings(family))) && !Preflight(seat,required,l.Name)),
+                family+": the onboarding preflight refuses a seat without a member that the host needs");
+        }
     }
 
     static void ActivationRefusals(Action<bool,string> check)

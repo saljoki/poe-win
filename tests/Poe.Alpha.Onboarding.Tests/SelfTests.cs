@@ -29,6 +29,7 @@ internal static class SelfTests
             Config();
             Machine(scratch);
             Bundles(scratch);
+            GuideCommands.Run(scratch, Check);
         }
         finally { Directory.Delete(scratch, true); }
         Console.WriteLine($"Alpha onboarding self-tests: {passed} passed");
@@ -273,7 +274,7 @@ internal static class SelfTests
     static PilotConfigReport.Report R(string json) => PilotConfigReport.Read(Encoding.UTF8.GetBytes(json), Now);
 
     static string Seat(string family, string consent = "2026-12-12T10:00:00Z", bool risk = true) =>
-        $"{{\"Family\":\"{family}\",\"AgentId\":\"{Guid.Empty}\",\"AccountSid\":\"S-1-5-21-1-2-3-1001\",\"Executable\":\"C:\\\\x.exe\",\"ExecutableSha256\":\"{new string('c', 64)}\",\"OperatorConsentUtc\":\"{consent}\"" +
+        $"{{\"Family\":\"{family}\",\"AgentId\":\"{Guid.Empty}\",\"ProviderId\":\"{Guid.Empty}\",\"ModelId\":\"m\",\"AccountSid\":\"S-1-5-21-1-2-3-1001\",\"Executable\":\"C:\\\\x.exe\",\"ExecutableSha256\":\"{new string('c', 64)}\",\"OperatorConsentUtc\":\"{consent}\"" +
         (family == "codex" && risk ? ",\"AcceptedRisks\":[\"codex.apply_patch_reads\"]" : "") + "}";
 
     static void Config()
@@ -323,7 +324,14 @@ internal static class SelfTests
         Check(!seats.Detail.Contains("S-1-5-21") && !seats.Detail.Contains("x.exe") && !seats.Detail.Contains("cccc"),
             "the report never prints seat SIDs, paths or hashes");
         Check(R(basic + $",\"Seats\":[{Seat("codex", risk: false)}]}}").Code == "config.risk", "a codex seat without its accepted risk refuses");
+        // ActivationChecks in the seat runtime tests compares more lists with the host's own rule.
+        Check(R(basic + $",\"Seats\":[{Seat("codex").Replace("reads\"]", "reads\",\"codex.other\"]")}]}}").Code == "config.risk", "a codex seat with a risk the host does not know refuses");
+        Check(R(basic + $",\"Seats\":[{Seat("claude").Replace("}", ",\"AcceptedRisks\":[\"codex.apply_patch_reads\"]}")}]}}").Code == "config.risk", "a claude seat with the codex risk refuses");
+        foreach (string member in new[] { "AgentId", "ProviderId", "ModelId", "AccountSid", "Executable", "ExecutableSha256" })
+            Check(R(basic + $",\"Seats\":[{System.Text.RegularExpressions.Regex.Replace(Seat("claude"), $",\"{member}\":\"[^\"]*\"", "")}]}}") is { Code: "config.seats" } lost && lost.Detail.Contains("Paste the Seats fragment again"),
+                $"a seat without {member} refuses");
         Check(R(basic + $",\"Seats\":[{Seat("claude", "2026-12-13T10:00:00Z")}]}}").Code == "config.consent", "consent in the future refuses");
+        Check(R(basic + $",\"Seats\":[{Seat("claude", "")}]}}").Detail.Contains("Part E, step 7"), "a missing consent names the guide step that adds it");
         Check(R(basic + $",\"Seats\":[{Seat("claude", "2026-12-12T10:00:00+00:00")}]}}").Code == "config.consent", "consent without Z refuses");
         Check(R(basic + $",\"Seats\":[{Seat("claude", "12/12/2026 10:00:00Z")}]}}").Code == "config.consent", "a regional date format refuses");
         Check(R(basic + $",\"Seats\":[{Seat("claude", "2026-12-12T10:00Z")}]}}").Code == "config.consent", "consent without seconds refuses, as in the host");
@@ -356,17 +364,29 @@ internal static class SelfTests
         File.WriteAllText(Path.Combine(root, key, "PoeWin.exe"), "installed");
         string exeHash = Hex(Encoding.UTF8.GetBytes("installed"));
         var found = Preflight.Installation(opts).ToList();
-        Check(found[0].Status == "PASS" && found[0].Detail.Contains(exeHash) && found[1].Status == "OWNER", "an installation reports its exe hash and asks for the trusted value");
+        Check(found[0].Status == "PASS" && found[0].Detail.Contains(exeHash) && found[1].Status == "OWNER" && found[1].Detail.Contains("verify-package"), "an installation reports its exe hash and asks for the value that verify-package printed");
         Check(Preflight.Installation(opts with { ExpectedExeSha256 = exeHash.ToUpperInvariant() }).Last().Status == "PASS", "the installed exe matching the package passes");
         Check(Preflight.Installation(opts with { ExpectedExeSha256 = new string('0', 64) }).Last().Status == "FAIL", "an installed exe that differs from the package fails");
 
-        Check(Preflight.Clients(clients).Single().Status == "OWNER", "missing client folder is an owner step");
+        // An ordinary window is denied both files, and File.Exists reports that as absent.
+        string unread = Path.Combine(scratch, "unread", "PoeWin");
+        Directory.CreateDirectory(Path.Combine(unread, "state"));
+        var ordinary = Preflight.Run(opts with { InstallRoot = unread, Elevated = false }, Now);
+        var judged = ordinary.Where(f => f.Id.StartsWith("install.") || f.Id == "rooms.config").ToList();
+        Check(judged.Select(f => f.Id).SequenceEqual(["install.present", "rooms.config"]) && judged.All(f => f.Status == "SKIP" && f.Detail.Contains("Run as administrator")),
+            "without elevation the installation and the configuration are not judged, and the check says what it needs");
+        Check(ordinary.Where(f => f.Id.StartsWith("cert.")).All(f => f.Status == "SKIP" && f.Detail.Contains("was read")), "the certificate checks do not claim that there is no configuration");
+        Check(Preflight.Installation(opts with { InstallRoot = Path.Combine(scratch, "none"), Elevated = false }).Single().Status == "OWNER", "a machine without an installation is still recognised without elevation");
+        Operator();
+
+        Check(Preflight.Clients(clients).Single() is { Status: "OWNER" } none && none.Detail.Contains("Part E, step 3"), "missing client folder is an owner step, with the guide's step");
         var (family, rel, _) = Preflight.PinnedClients[0];
         string exe = Path.Combine(clients, rel.Replace('\\', Path.DirectorySeparatorChar));
         Directory.CreateDirectory(Path.GetDirectoryName(exe)!);
         File.WriteAllText(exe, "not the pinned build");
         var clientFindings = Preflight.Clients(clients).ToList();
         Check(clientFindings.Single(f => f.Id == "clients." + family).Status == "FAIL", "a client that is not the pinned build fails");
+        Check(clientFindings.All(f => f.Detail.Contains("Part E, step 3")), "each open or failed client finding names the guide's step");
         Check(clientFindings.Single(f => f.Id == "clients.codex").Status == "OWNER", "a client not yet unpacked is an owner step");
 
         var env = Preflight.EnvironmentNames(["PATH", "openai_api_key", "GOOGLE_CLOUD_PROJECT", "HTTPS_PROXY", "ANTHROPIC_BASE_URL"]);
@@ -394,6 +414,25 @@ internal static class SelfTests
 
         var all = Preflight.Run(opts, Now);
         Check(all.All(f => f.Status is "PASS" or "FAIL" or "WARN" or "OWNER" or "SKIP"), "the full preflight runs offline with known statuses");
+    }
+
+    // The guide never exports the operator's private key, so every way out is a new certificate.
+    static void Operator()
+    {
+        using var key = RSA.Create(2048);
+        System.Security.Cryptography.X509Certificates.X509Certificate2 Certificate(string usage)
+        {
+            var request = new System.Security.Cryptography.X509Certificates.CertificateRequest("CN=Poe Rooms operator", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            request.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension([new(usage)], false));
+            return request.CreateSelfSigned(Now.AddDays(-1), Now.AddDays(1));
+        }
+        using var good = Certificate("1.3.6.1.5.5.7.3.2");
+        using var server = Certificate("1.3.6.1.5.5.7.3.1");
+        using var bare = System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadCertificate(good.RawData);
+        Check(Preflight.Operator(good, Now).Status == "PASS", "a dated client certificate with its private key passes");
+        Finding[] bad = [Preflight.Operator(null, Now), Preflight.Operator(bare, Now), Preflight.Operator(server, Now), Preflight.Operator(good, Now.AddDays(2))];
+        Check(bad.All(f => f.Status == "FAIL" && !f.Detail.Contains(".pfx") && f.Detail.Contains("Create it again (Guide: C3)")),
+            "a certificate that is missing, has no private key, is no client certificate or is out of date is to be created again");
     }
 
     // ---- evidence ----------------------------------------------------------------------------
