@@ -106,7 +106,7 @@ function renderRoom(view) {
     const article = document.createElement('article'); article.setAttribute('role','listitem');
     const byline = text('div','','byline'); byline.append(text('strong',sender(m)));
     if (m.recipientIds.length) byline.append(text('small','to '+m.recipientIds.map(name).join(', ')));
-    byline.append(text('small',label(m.kind)+' · '+time(m.createdUtc)));
+    byline.append(text('small','Message '+m.sequence+' · '+label(m.kind)+' · '+time(m.createdUtc)));
     article.append(byline,text('p',m.content,'body')); return article;
   });
   const count=view.history===1 ? '1 message' : view.history+' messages';

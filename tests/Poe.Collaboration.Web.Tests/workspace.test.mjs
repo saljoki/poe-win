@@ -5,7 +5,8 @@ import {
   SURFACES,
   defaultOverview,
   formatUsageSummary,
-  syncMemoryPanel
+  syncMemoryPanel,
+  unavailableOverview
 } from '../../src/Poe.Collaboration.Web/wwwroot/surfaces.mjs';
 import {
   DecisionAttemptTracker,
@@ -425,6 +426,24 @@ test('syncMemoryPanel mounts C29 once, preserves persistent slot across refreshe
     assert.equal(container.querySelector('[data-memory-mount-slot]'), mountedSlotRef, 'slot element identity must stay stable');
     assert.equal(slotAfterFirst.children[0].value, 'unsaved-note', 'C29 local DOM state must survive refresh');
 
+    // An overview that cannot be read hides the slot and keeps the component with what the operator was writing.
+    syncMemoryPanel(container, unavailableOverview('No answer.', true), lifecycle);
+    assert.equal(unmountCount, 0, 'a lost connection must not discard an unsaved note');
+    assert.equal(slotAfterFirst.hidden, true);
+    assert.equal(container.querySelector('[data-memory-banner-host]').hidden, false);
+    syncMemoryPanel(container, enabledOverview, lifecycle);
+    assert.deepEqual([mountCount, updateCount, slotAfterFirst.hidden], [1, 2, false]);
+    assert.equal(slotAfterFirst.children[0].value, 'unsaved-note');
+
+    // A refusal does discard it.
+    syncMemoryPanel(container, unavailableOverview('Refused.'), lifecycle);
+    assert.deepEqual([unmountCount, lifecycle.mounted, slotAfterFirst.children.length], [1, false, 0]);
+    syncMemoryPanel(container, unavailableOverview('No answer.', true), lifecycle);
+    assert.deepEqual([mountCount, unmountCount], [1, 1], 'an interruption mounts nothing');
+    syncMemoryPanel(container, enabledOverview, lifecycle);
+    assert.equal(mountCount, 2);
+    unmountCount = 0;
+
     // Flipping disabled unmounts cleanly once and clears slot.
     const disabledOverview = {
       memory: { enabled: false, disabledReason: 'C29 disabled by policy.', mountId: 'surface-memory-mount', componentMounted: false, ownerTrack: 'C29' }
@@ -625,9 +644,12 @@ test('initWorkspace refreshOverview withholds cached artifacts, decisions, and r
   globalThis.location = { hash: '#surface=engineering', pathname: '/collaboration/', search: '' };
   globalThis.history = { replaceState() {} };
 
-  let mode = 'ok';
+  let mode = 'ok', emptyReason = '';
+  let mounts = 0;
+  const unregister = registerMemoryFeature({ mount() { mounts++; }, update() {}, unmount() { mounts--; } });
   const okOverview = {
     ...defaultOverview(),
+    memory: { ...defaultOverview().memory, enabled: true, disabledReason: null },
     surfaces: SURFACES.map(s => ({ id: s.id, label: s.label, enabled: s.id === 'collaborate' || s.id === 'engineering', reason: '', consoleLink: null })),
     rooms: [{
       roomId: '51000000-0000-4000-8000-000000000001',
@@ -661,6 +683,7 @@ test('initWorkspace refreshOverview withholds cached artifacts, decisions, and r
         if (mode === 'invalid_surfaces') return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: { ...okOverview, surfaces: {} } }) };
         if (mode === 'invalid_rooms') return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: { ...okOverview, rooms: {} } }) };
         if (mode === 'invalid_artifacts') return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: { ...okOverview, engineering: { enabled: true, disabledReason: null, artifacts: {}, decisions: [] } } }) };
+        if (mode === 'no_report') return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: { ...okOverview, engineering: { ...okOverview.engineering, disabledReason: emptyReason, artifacts: [] } } }) };
         if (mode === 'invalid_decisions') return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: { ...okOverview, engineering: { enabled: true, disabledReason: null, artifacts: [], decisions: 'bad' } } }) };
         return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: okOverview }) };
       }
@@ -692,6 +715,7 @@ test('initWorkspace refreshOverview withholds cached artifacts, decisions, and r
       assert.equal(engPanel.querySelectorAll('button').length, 0, `${failMode}: decision controls must be withheld`);
       assert.equal(summary.querySelectorAll('.workspace-room-row').length, 0, `${failMode}: stale rooms must be withheld`);
       assert.match(engPanel.textContent, expected);
+      assert.equal(mounts, failMode === '401' || failMode === '403' ? 0 : 1, `${failMode}: only a refusal ends the memory page`);
 
       mode = 'ok';
       await ws.refreshOverview();
@@ -699,6 +723,15 @@ test('initWorkspace refreshOverview withholds cached artifacts, decisions, and r
       assert.match(engPanel.textContent, /sha256:abc123/, `${failMode}: digest must recover`);
       assert.equal(engPanel.querySelectorAll('button').length, 2, `${failMode}: decision controls must recover`);
       assert.equal(summary.querySelectorAll('.workspace-room-row').length, 1, `${failMode}: room row must recover`);
+    }
+
+    // A plan keeps the surface open without its report. The host then sends the reason with an empty list.
+    for (const [reason, expected] of [['The report could not be verified.', /The report could not be verified\./], ['', /No scoped artifacts recorded yet\./]]) {
+      [mode, emptyReason] = ['no_report', reason];
+      await ws.refreshOverview();
+      assert.match(engPanel.textContent, expected);
+      assert.doesNotMatch(engPanel.textContent, /Verified Synthesis Report/);
+      assert.equal(engPanel.querySelectorAll('button').length, 2, 'the plan can still be decided');
     }
 
     // Preserve v1 404 compatibility: 404 degrades cleanly to defaultOverview() and next valid response restores.
@@ -710,6 +743,7 @@ test('initWorkspace refreshOverview withholds cached artifacts, decisions, and r
     await ws.refreshOverview();
     assert.match(engPanel.textContent, /Verified Synthesis Report/, 'valid overview after 404 must restore');
   } finally {
+    unregister();
     globalThis.document = origDocument;
     globalThis.window = origWindow;
     globalThis.location = origLocation;

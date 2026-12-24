@@ -14,7 +14,7 @@ public sealed record SeatHoldKey(NativeSeatProvider Provider, string AccountSid)
     public static SeatHoldKey For(SeatActivation activation)
     {
         ArgumentNullException.ThrowIfNull(activation);
-        return Create(activation.Seat.Family == NativeFamily.Claude ? NativeSeatProvider.Claude : NativeSeatProvider.Codex, activation.Seat.AccountSid);
+        return Create(NativeSeats.Provider(activation.Seat.Family), activation.Seat.AccountSid);
     }
 
     public static SeatHoldKey Create(NativeSeatProvider provider, string accountSid)
@@ -69,12 +69,15 @@ public sealed class SeatUsageHoldFile : ISeatUsageHold
     public static void Initialize(string directory, SeatHoldKey key)
     {
         var store = Open(directory, key);
-        store.Locked(() => {
-            using var file = new FileStream(store.path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough);
-            file.Write(Encode(new Record(1, store.Key.Provider, store.Key.AccountSid, false, null, [], null)));
-            file.Flush(true);
-            return 0;
-        });
+        store.Create(new Record(1, store.Key.Provider, store.Key.AccountSid, false, null, [], null));
+    }
+
+    // Enrollment only: the same record, held or not, in the folder of another host account. It must be readable, and the
+    // target must have none. The original stays. The caller first makes sure that no host still writes the original.
+    public static void Copy(string directory, string target, SeatHoldKey key)
+    {
+        var source = Open(directory, key);
+        Open(target, key).Create(source.Locked(source.ReadRecord));
     }
 
     // Owner only (see SeatHoldClearance). The record must be readable and for this key; the reset must have been seen after
@@ -173,15 +176,23 @@ public sealed class SeatUsageHoldFile : ISeatUsageHold
         return record;
     }
 
-    void Write(Record record)
+    // The first record gets its name only when it is complete. An interruption leaves a temporary file, which enrollment
+    // takes as the trace of a lost record, and never an empty record. Such a trace is not written over.
+    void Create(Record record) => Locked(() => {
+        if (File.Exists(path)) throw new IOException("A usage hold record already exists.");
+        Write(record, first: true);
+        return 0;
+    });
+
+    void Write(Record record, bool first = false)
     {
         string temporary = path + ".tmp";
-        using (var file = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+        using (var file = new FileStream(temporary, first ? FileMode.CreateNew : FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
         {
             file.Write(Encode(record));
             file.Flush(true);
         }
-        File.Move(temporary, path, overwrite: true);
+        File.Move(temporary, path, overwrite: !first);
     }
 
     static string CheckDirectory(string directory)

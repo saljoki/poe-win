@@ -257,7 +257,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     const error = form.querySelector('.release-error');
     const built = releaseRequest(account, hold, { resetLocal: form.elements.reset?.value ?? '', confirmed: form.elements.confirm.checked });
     if (built.error) { error.textContent = built.error; return; }
-    error.textContent = '';
+    error.textContent = ''; notice('');
     const { signature, body } = attempts.body(RELEASE_PATH, built.fields, undefined);
     const sent = generation;
     pending = true; toggle();
@@ -281,8 +281,11 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     } catch (e) {
       attempts.settle(signature, e);
       if (!(e instanceof ApiError) || ['invalidResponse', 'unauthorized'].includes(e.code)) { withhold(failureReason(e)); return; }
-      error.textContent = Object.hasOwn(RELEASE_ERROR_TEXT, e.code) ? RELEASE_ERROR_TEXT[e.code] : e.message;
-      if (['staleVersion', 'conflict', 'invalidState', 'notFound'].includes(e.code)) void refresh();
+      if (generation !== sent) return;
+      const message = Object.hasOwn(RELEASE_ERROR_TEXT, e.code) ? RELEASE_ERROR_TEXT[e.code] : e.message;
+      // These refusals refresh the list, which can remove this hold and its form, so the page's own notice carries them.
+      if (['staleVersion', 'conflict', 'invalidState', 'notFound'].includes(e.code)) { notice(message); void refresh(); }
+      else error.textContent = message;
     } finally { pending = false; toggle(); }
   }
   function renderList() {
@@ -351,6 +354,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     const lines = [];
     // A normal finish shows its outcome. A room that ended at its deadline or budget has none, so it shows the reason.
     if (room.reason && (closed || room.state === 'paused') && room.reason !== 'peer.quiescent') lines.push(humanize(room.state) + ': ' + fixed(REASON_TEXT, room.reason) + '.');
+    if (cancelOnly && room.refusal) lines.push('Refused because: ' + fixed(REASON_TEXT, room.refusal) + '.');
     if (cancelOnly) lines.push(REASON_TEXT.stuck);
     if (!closed) {
       for (const p of room.participants) {

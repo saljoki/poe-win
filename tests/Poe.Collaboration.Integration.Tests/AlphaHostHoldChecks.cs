@@ -20,8 +20,8 @@ using PoeWin;
 // a stub status that never launches anything. No provider, account or network is used.
 internal static class AlphaHostHoldChecks
 {
-    const string Holds = AlphaRoomsEndpoints.Prefix + "/account-holds";
-    const string Release = Holds + "/release";
+    internal const string Holds = AlphaRoomsEndpoints.Prefix + "/account-holds";
+    internal const string Release = Holds + "/release";
     const string Authority = "127.0.0.1:8741";
     const string Origin = "https://" + Authority;
     static readonly SeatHoldKey CodexKey = SeatHoldKey.Create(NativeSeatProvider.Codex, "S-1-5-21-100-200-300-1001");
@@ -32,6 +32,7 @@ internal static class AlphaHostHoldChecks
     internal static async Task Run(X509Certificate2 server, X509Certificate2 peer, X509Certificate2 stranger, bool listener)
     {
         await CheckInertWithoutSeatsAsync(server, peer);
+        await CheckEveryProviderAsync(server, peer);
         await CheckUsageReleaseAsync(server, peer, stranger);
         await CheckSeatAgreementAsync(server, peer);
         await CheckPartialWriteAsync(server, peer);
@@ -146,10 +147,12 @@ internal static class AlphaHostHoldChecks
         public int Launches;
 
         // Enrolls the fixture agent as a native seat on the key. A key's A02 record is created once and kept across re-enrollment.
-        public TrackedSeat Bind(int fixture, SeatHoldKey key)
+        public TrackedSeat Bind(int fixture, SeatHoldKey key) => Bind(AlphaRooms.FixtureAgent(fixture), key);
+
+        public TrackedSeat Bind(Guid agent, SeatHoldKey key)
         {
             if (!File.Exists(Path.Combine(Directory, key.Id + ".hold.json"))) SeatUsageHoldFile.Initialize(Directory, key);
-            var seat = new TrackedSeat(new StubSeat(AlphaRooms.FixtureAgent(fixture), key, Directory, Clock), Directory, Clock);
+            var seat = new TrackedSeat(new StubSeat(agent, key, Directory, Clock), Directory, Clock);
             Seats.Add(seat);
             return seat;
         }
@@ -201,7 +204,7 @@ internal static class AlphaHostHoldChecks
     }
 
     // In-memory dispatch through the real route, filter and authentication.
-    static async Task<(int Status, JsonElement Data)> Send(AlphaHostChecks.InMemoryServer listener, X509Certificate2 certificate,
+    internal static async Task<(int Status, JsonElement Data)> Send(AlphaHostChecks.InMemoryServer listener, X509Certificate2 certificate,
         string path, object? body = null, string? origin = Origin, string? control = "1")
     {
         var http = new DefaultHttpContext();
@@ -228,7 +231,7 @@ internal static class AlphaHostHoldChecks
         return (http.Response.StatusCode, json.RootElement.GetProperty("data").Clone());
     }
 
-    static object Request(Guid key, SeatHoldKey account, AlphaAccountHold hold, DateTimeOffset? reset = null, bool? signedIn = null,
+    internal static object Request(Guid key, SeatHoldKey account, AlphaAccountHold hold, DateTimeOffset? reset = null, bool? signedIn = null,
         string? reason = null) => new
     {
         idempotencyKey = key, accountKey = account.Id, roomId = hold.RoomId, sequence = hold.Sequence,
@@ -251,7 +254,7 @@ internal static class AlphaHostHoldChecks
         }
     }
 
-    static async Task<AlphaAccountHold> HoldOf(AlphaRooms host, Caller owner, SeatHoldKey key) =>
+    internal static async Task<AlphaAccountHold> HoldOf(AlphaRooms host, Caller owner, SeatHoldKey key) =>
         (await ((AlphaRoomService)host.Rooms).GetAccountHoldsAsync(owner, AlphaAccounts.FromHoldKey(key.Id), default)).Single();
 
     static async Task<bool> Selectable(AlphaRooms host, Caller owner, Guid agent) =>
@@ -277,6 +280,23 @@ internal static class AlphaHostHoldChecks
             await app.StopAsync();
         }
         finally { Directory.Delete(data, true); }
+    }
+
+    // The runtime's own list of providers decides: the host lists a seat of each, and the sample makes the dashboard read them all.
+    static async Task CheckEveryProviderAsync(X509Certificate2 server, X509Certificate2 peer)
+    {
+        using var bench = new Bench();
+        var providers = Enum.GetValues<NativeSeatProvider>();
+        foreach (var provider in providers) bench.Bind(Guid.NewGuid(), SeatHoldKey.Create(provider, CodexKey.AccountSid));
+        var listener = new AlphaHostChecks.InMemoryServer();
+        await using var app = await bench.BuildAsync(server, peer, listener);
+        await app.StartAsync();
+        var list = await Send(listener, peer, Holds);
+        AlphaHoldContractSample.Record("everyProvider", list.Status, list.Data);
+        Check(list.Data.GetProperty("accounts").EnumerateArray().Select(a => (a.GetProperty("provider").GetString(), a.GetProperty("accountKey").GetString()))
+                .ToHashSet().SetEquals(bench.Seats.Select(s => ((string?)AlphaRoomsEndpoints.Code(s.Key.Provider), (string?)s.Key.Id))),
+            $"hold recovery: the route lists the hold record of a seat of each provider ({string.Join(", ", providers)})");
+        await app.StopAsync();
     }
 
     static async Task CheckUsageReleaseAsync(X509Certificate2 server, X509Certificate2 peer, X509Certificate2 stranger)

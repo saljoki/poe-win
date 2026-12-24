@@ -29,6 +29,7 @@ internal static class SelfTests
             Config();
             Machine(scratch);
             Bundles(scratch);
+            GuideCommands.Run(scratch, Check);
         }
         finally { Directory.Delete(scratch, true); }
         Console.WriteLine($"Alpha onboarding self-tests: {passed} passed");
@@ -249,6 +250,7 @@ internal static class SelfTests
         Check(!c("key sk-ant-api03-abcdefgh12345").Contains("abcdefgh"), "Anthropic-style keys are removed");
         Check(!c("jwt eyJhbGciOi.eyJzdWIiOiIx.sig").Contains("eyJ"), "JWT-shaped tokens are removed");
         Check(!c("ghp_abcdefghijklmnopqrstu").Contains("ghp_abc"), "GitHub tokens are removed");
+        Check(c("ghs_1234567_eyJhbGci.eyJpc3Mi.c2ln") == "<token>", "GitHub installation tokens are removed whole");
         Check(!c("AIzaSyA1234567890abcdefghijk").Contains("AIza"), "Google API keys are removed");
         Check(c("https://example.test/cb?code=secret#frag") == "https://example.test/cb?<query>", "URL query strings are removed");
         Check(c("blob " + new string('Q', 40)) == "blob <redacted>", "long opaque runs are removed");
@@ -272,8 +274,11 @@ internal static class SelfTests
 
     static PilotConfigReport.Report R(string json) => PilotConfigReport.Read(Encoding.UTF8.GetBytes(json), Now);
 
+    // The claude seat has 1 and 2 as its agent and provider, the codex seat 3 and 4.
+    static string Id(int n) => $"{n}0000000-0000-4000-8000-000000000000";
+
     static string Seat(string family, string consent = "2026-12-12T10:00:00Z", bool risk = true) =>
-        $"{{\"Family\":\"{family}\",\"AgentId\":\"{Guid.Empty}\",\"AccountSid\":\"S-1-5-21-1-2-3-1001\",\"Executable\":\"C:\\\\x.exe\",\"ExecutableSha256\":\"{new string('c', 64)}\",\"OperatorConsentUtc\":\"{consent}\"" +
+        $"{{\"Family\":\"{family}\",\"AgentId\":\"{Id(family == "codex" ? 3 : 1)}\",\"ProviderId\":\"{Id(family == "codex" ? 4 : 2)}\",\"ModelId\":\"m\",\"AccountSid\":\"S-1-5-21-1-2-3-1001\",\"Executable\":\"C:\\\\clients\\\\{family}.exe\",\"ExecutableSha256\":\"{new string('c', 64)}\",\"OperatorConsentUtc\":\"{consent}\"" +
         (family == "codex" && risk ? ",\"AcceptedRisks\":[\"codex.apply_patch_reads\"]" : "") + "}";
 
     static void Config()
@@ -303,6 +308,15 @@ internal static class SelfTests
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"Telepathy\":true}}").Code == "config.features", "an unknown switch refuses");
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"Tools\":1}}").Code == "config.features", "a non-boolean switch refuses");
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"Tools\":false}}").Valid, "switches set to false are accepted");
+        // HostFeatureChecks compares every combination with the host. These run where the host is not built.
+        const string v2 = ",\"ConfigVersion\":2,\"Features\":";
+        foreach (var extra in new[] { "Tools", "LiveSessions", "SavedSessions", "Connectors", "Engineering", "PersonalMemory" })
+            Check(R(basic + v2 + $"{{\"SyntheticRoom\":true,\"{extra}\":true}}}}").Valid && R(basic + v2 + $"{{\"{extra}\":false}}}}").Valid &&
+                  R(basic + v2 + $"{{\"{extra}\":true}}}}").Code == "config.features", $"{extra} is accepted beside SyntheticRoom and refused without it");
+        Check(R(basic + v2 + "{\"Channels\":true}}").Valid && R(basic + v2 + "{\"Channels\":true,\"SyntheticRoom\":true}}").Code == "config.features", "Channels is accepted alone");
+        string off = basic.Replace("true", "false");
+        Check(R(off + "}").Code == "config.disabled" && R(off + v2 + "{\"SyntheticRoom\":true}}") is { Valid: true, Enabled: false } &&
+              R(off + v2 + "{\"Tools\":true}}").Code == "config.features", "a host that is switched off still refuses switches it does not accept");
         // Codex #185 finding 2: #184's documented AlphaRoom profile.
         var alpha = R(basic + ",\"ConfigVersion\":2,\"Features\":{\"AlphaRoom\":true}}");
         Check(alpha.Valid && alpha.EnabledFeatures.SequenceEqual(["AlphaRoom"]) && alpha.Detail.Contains("#184"), "the #184 AlphaRoom profile is accepted and named");
@@ -312,7 +326,12 @@ internal static class SelfTests
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"AlphaRoom\":true,\"SyntheticRoom\":true}}").Detail.Contains("AlphaRoom must be the only switch"),
             "the AlphaRoom conflict names the host's own rule");
         Check(R(basic + ",\"Features\":{\"AlphaRoom\":true}}").Code == "config.features", "AlphaRoom without ConfigVersion 2 refuses");
-        Check(R(basic + $",\"ConfigVersion\":2,\"Features\":{{\"AlphaRoom\":true}},\"Seats\":[{Seat("claude")}]}}").Code == "config.mixed", "AlphaRoom with live seats refuses");
+        Check(R(basic + $",\"ConfigVersion\":2,\"Features\":{{\"AlphaRoom\":true}},\"Seats\":[{Seat("claude")}]}}").Code == "config.mixed", "AlphaRoom with one live seat refuses");
+        string pair = $",\"Seats\":[{Seat("claude")},{Seat("codex").Replace("1001", "1002")}]}}";
+        Check(R(basic + v2 + "{\"AlphaRoom\":true}" + pair) is { Valid: true, Seats: 2 } both && both.Detail.Contains("cannot be used"), "AlphaRoom with one claude and one codex seat is accepted, and the seats are said to be unusable");
+        Check(R(basic + v2 + "{\"AlphaRoom\":true}" + pair.Replace("1002", "1001")).Code == "config.mixed" &&
+              R(basic + v2 + "{\"AlphaRoom\":true}" + pair.Replace(Id(1), "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1")).Code == "config.mixed",
+            "AlphaRoom refuses seats that share an account or use a synthetic agent's ID");
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"AlphaRoom\":\"true\"}}").Code == "config.features", "a quoted AlphaRoom refuses");
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"alpharoom\":true}}").Code == "config.features", "AlphaRoom is case-sensitive");
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"AlphaRoom\":true}}").ServerPin == S, "the server pin is kept for the local trust lookup only");
@@ -320,10 +339,24 @@ internal static class SelfTests
 
         var seats = R(basic + $",\"Seats\":[{Seat("claude")},{Seat("codex")}]}}");
         Check(seats.Valid && seats.Seats == 2 && seats.Families.SequenceEqual(["claude", "codex"]), "two consented seats are accepted");
-        Check(!seats.Detail.Contains("S-1-5-21") && !seats.Detail.Contains("x.exe") && !seats.Detail.Contains("cccc"),
-            "the report never prints seat SIDs, paths or hashes");
+        Check(!seats.Detail.Contains("S-1-5-21") && !seats.Detail.Contains("clients") && !seats.Detail.Contains(Id(1)) && !seats.Detail.Contains("cccc"),
+            "the report never prints seat SIDs, IDs, paths or hashes");
         Check(R(basic + $",\"Seats\":[{Seat("codex", risk: false)}]}}").Code == "config.risk", "a codex seat without its accepted risk refuses");
+        // ActivationChecks in the seat runtime tests compares more lists with the host's own rule.
+        Check(R(basic + $",\"Seats\":[{Seat("codex").Replace("reads\"]", "reads\",\"codex.other\"]")}]}}").Code == "config.risk", "a codex seat with a risk the host does not know refuses");
+        Check(R(basic + $",\"Seats\":[{Seat("claude").Replace("}", ",\"AcceptedRisks\":[\"codex.apply_patch_reads\"]}")}]}}").Code == "config.risk", "a claude seat with the codex risk refuses");
+        foreach (string member in new[] { "AgentId", "ProviderId", "ModelId", "AccountSid", "Executable", "ExecutableSha256" })
+            Check(R(basic + $",\"Seats\":[{System.Text.RegularExpressions.Regex.Replace(Seat("claude"), $",\"{member}\":\"[^\"]*\"", "")}]}}") is { Code: "config.seats" } lost && lost.Detail.Contains("Paste the Seats fragment again"),
+                $"a seat without {member} refuses");
+        string codex = Seat("codex"), hash = new('c', 64), node = codex.Replace("codex.exe", "node.exe").Replace("\"ModelId\"", $"\"ScriptSha256\":\"{hash}\",\"ModelId\"");
+        Check(R(basic + $",\"Seats\":[{Seat("claude")},{node}]}}").Valid, "a seat that starts a script with node.exe is accepted");
+        foreach (var (what, damaged) in new[] {
+            ("an ID that is not a GUID", codex.Replace(Id(3), "agent")), ("an empty ID", codex.Replace(Id(4), Guid.Empty.ToString())),
+            ("a GUID in a form that the host does not read", codex.Replace(Id(3), Id(3).Replace("-", ""))), ("the same ID twice", codex.Replace(Id(4), Id(3))), ("an ID of the other seat", codex.Replace(Id(3), Id(2))),
+            ("a cut hash", codex.Replace(hash, hash[1..])), ("a script hash that is not a text", node.Replace($"\"ScriptSha256\":\"{hash}\"", "\"ScriptSha256\":1")), ("an ID that is not a text", codex.Replace($"\"{Id(3)}\"", "3")) })
+            Check(damaged != codex && R(basic + $",\"Seats\":[{Seat("claude")},{damaged}]}}").Code == "config.seats", $"a seat with {what} refuses");
         Check(R(basic + $",\"Seats\":[{Seat("claude", "2026-12-13T10:00:00Z")}]}}").Code == "config.consent", "consent in the future refuses");
+        Check(R(basic + $",\"Seats\":[{Seat("claude", "")}]}}").Detail.Contains("Part E, step 7"), "a missing consent names the guide step that adds it");
         Check(R(basic + $",\"Seats\":[{Seat("claude", "2026-12-12T10:00:00+00:00")}]}}").Code == "config.consent", "consent without Z refuses");
         Check(R(basic + $",\"Seats\":[{Seat("claude", "12/12/2026 10:00:00Z")}]}}").Code == "config.consent", "a regional date format refuses");
         Check(R(basic + $",\"Seats\":[{Seat("claude", "2026-12-12T10:00Z")}]}}").Code == "config.consent", "consent without seconds refuses, as in the host");
@@ -356,17 +389,30 @@ internal static class SelfTests
         File.WriteAllText(Path.Combine(root, key, "PoeWin.exe"), "installed");
         string exeHash = Hex(Encoding.UTF8.GetBytes("installed"));
         var found = Preflight.Installation(opts).ToList();
-        Check(found[0].Status == "PASS" && found[0].Detail.Contains(exeHash) && found[1].Status == "OWNER", "an installation reports its exe hash and asks for the trusted value");
+        Check(found[0].Status == "PASS" && found[0].Detail.Contains(exeHash) && found[1].Status == "OWNER" && found[1].Detail.Contains("verify-package"), "an installation reports its exe hash and asks for the value that verify-package printed");
         Check(Preflight.Installation(opts with { ExpectedExeSha256 = exeHash.ToUpperInvariant() }).Last().Status == "PASS", "the installed exe matching the package passes");
         Check(Preflight.Installation(opts with { ExpectedExeSha256 = new string('0', 64) }).Last().Status == "FAIL", "an installed exe that differs from the package fails");
 
-        Check(Preflight.Clients(clients).Single().Status == "OWNER", "missing client folder is an owner step");
+        // An ordinary window is denied both files, and File.Exists reports that as absent.
+        string unread = Path.Combine(scratch, "unread", "PoeWin");
+        Directory.CreateDirectory(Path.Combine(unread, "state"));
+        var ordinary = Preflight.Run(opts with { InstallRoot = unread, Elevated = false }, Now);
+        var judged = ordinary.Where(f => f.Id.StartsWith("install.") || f.Id == "rooms.config").ToList();
+        Check(judged.Select(f => f.Id).SequenceEqual(["install.present", "rooms.config"]) && judged.All(f => f.Status == "SKIP" && f.Detail.Contains("Run as administrator")),
+            "without elevation the installation and the configuration are not judged, and the check says what it needs");
+        Check(ordinary.Single(f => f.Id == "rooms.port") is { Status: "SKIP" } unknown && unknown.Detail.Contains("no port was read"), "without elevation no other port is tested in the place of the configured one");
+        Check(ordinary.Where(f => f.Id.StartsWith("cert.")).All(f => f.Status == "SKIP" && f.Detail.Contains("was read")), "the certificate checks do not claim that there is no configuration");
+        Check(Preflight.Installation(opts with { InstallRoot = Path.Combine(scratch, "none"), Elevated = false }).Single().Status == "OWNER", "a machine without an installation is still recognised without elevation");
+        Operator();
+
+        Check(Preflight.Clients(clients).Single() is { Status: "OWNER" } none && none.Detail.Contains("Part E, step 3"), "missing client folder is an owner step, with the guide's step");
         var (family, rel, _) = Preflight.PinnedClients[0];
         string exe = Path.Combine(clients, rel.Replace('\\', Path.DirectorySeparatorChar));
         Directory.CreateDirectory(Path.GetDirectoryName(exe)!);
         File.WriteAllText(exe, "not the pinned build");
         var clientFindings = Preflight.Clients(clients).ToList();
         Check(clientFindings.Single(f => f.Id == "clients." + family).Status == "FAIL", "a client that is not the pinned build fails");
+        Check(clientFindings.All(f => f.Detail.Contains("Part E, step 3")), "each open or failed client finding names the guide's step");
         Check(clientFindings.Single(f => f.Id == "clients.codex").Status == "OWNER", "a client not yet unpacked is an owner step");
 
         var env = Preflight.EnvironmentNames(["PATH", "openai_api_key", "GOOGLE_CLOUD_PROJECT", "HTTPS_PROXY", "ANTHROPIC_BASE_URL"]);
@@ -383,6 +429,15 @@ internal static class SelfTests
             int port = ((IPEndPoint)busy.LocalEndpoint).Port;
             var used = Preflight.Port(port);
             Check(used.Status == "WARN" && !used.Detail.Contains(port.ToString()), "a port in use is reported without its number (Codex #185 finding)");
+            string Rooms(string? json)
+            {
+                string file = Path.Combine(root, "rooms", "pilot.json");
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                if (json is null) File.Delete(file); else File.WriteAllText(file, json);
+                return Preflight.Run(opts with { DefaultPort = port }, Now).Single(f => f.Id == "rooms.port").Status;
+            }
+            Check(Rooms("{\"Enabled\":true}") == "SKIP" && Rooms("{") == "SKIP" && Rooms("{\"Enabled\":false}") == "SKIP" && Rooms(null) == "WARN", "the default port is tested only without a pilot.json");
+            Check(Rooms($"{{\"Enabled\":true,\"Port\":{port}}}") == "WARN", "the port of a refused file is still tested");
         }
         finally { busy.Stop(); }
         var probe = new TcpListener(IPAddress.Loopback, 0);
@@ -394,6 +449,25 @@ internal static class SelfTests
 
         var all = Preflight.Run(opts, Now);
         Check(all.All(f => f.Status is "PASS" or "FAIL" or "WARN" or "OWNER" or "SKIP"), "the full preflight runs offline with known statuses");
+    }
+
+    // The guide never exports the operator's private key, so every way out is a new certificate.
+    static void Operator()
+    {
+        using var key = RSA.Create(2048);
+        System.Security.Cryptography.X509Certificates.X509Certificate2 Certificate(string usage)
+        {
+            var request = new System.Security.Cryptography.X509Certificates.CertificateRequest("CN=Poe Rooms operator", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            request.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension([new(usage)], false));
+            return request.CreateSelfSigned(Now.AddDays(-1), Now.AddDays(1));
+        }
+        using var good = Certificate("1.3.6.1.5.5.7.3.2");
+        using var server = Certificate("1.3.6.1.5.5.7.3.1");
+        using var bare = System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadCertificate(good.RawData);
+        Check(Preflight.Operator(good, Now).Status == "PASS", "a dated client certificate with its private key passes");
+        Finding[] bad = [Preflight.Operator(null, Now), Preflight.Operator(bare, Now), Preflight.Operator(server, Now), Preflight.Operator(good, Now.AddDays(2))];
+        Check(bad.All(f => f.Status == "FAIL" && !f.Detail.Contains(".pfx") && f.Detail.Contains("Create it again (Guide: C3)")),
+            "a certificate that is missing, has no private key, is no client certificate or is out of date is to be created again");
     }
 
     // ---- evidence ----------------------------------------------------------------------------

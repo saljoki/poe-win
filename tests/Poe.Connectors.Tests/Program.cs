@@ -700,6 +700,26 @@ static async Task RevokedGrantRevokedEntitlementExpiredAndInFlightRevocationBloc
     Assert(inFlightRes.Status == ConnectorStatus.Denied && inFlightRes.DiagnosticCode == "connector.grant_revoked_in_flight" && inFlightRes.UntrustedPayload is null,
         $"Expected in-flight revocation denial with null payload, got {inFlightRes}");
 
+    // Policy can take a while to answer. What ends the connector's own grant meanwhile still withholds the page.
+    foreach (var (ended, end) in new (string, Action<TestHarness, Guid>)[]
+    {
+        ("revoked", (late, id) => late.Gateway.RevokeGrant(late.Owner, id, "revoked_while_policy_answered")),
+        ("expired", (late, _) => late.Clock.Advance(TimeSpan.FromDays(1)))
+    })
+    {
+        var slow = new SlowPolicyEngine(CreateHarness().PolicyEngine);
+        var late = CreateHarness(customPolicyEngine: slow);
+        var (_, lateGrant) = ProvisionStandardGrant(late);
+        late.Transport.Behavior = new FixtureTransportBehavior(OnBeforeReturnAsync: (_, _) =>
+        {
+            slow.Meanwhile = () => end(late, lateGrant.GrantId);
+            return Task.CompletedTask;
+        });
+        var lateRes = await late.Gateway.QueryAsync(late.Owner, MakeQuery(late));
+        Assert(lateRes.Status == ConnectorStatus.Denied && lateRes.DiagnosticCode == "connector.grant_revoked_in_flight" && lateRes.UntrustedPayload is null &&
+            late.Transport.QueryCallCount == 1, $"Expected a grant {ended} while policy answered to release nothing, got {lateRes}");
+    }
+
     // 4) Clock-advanced grant expiry blocked (M4).
     h.Transport.Behavior = new FixtureTransportBehavior();
     var (g3Res, _) = h.Gateway.IssueGrant(h.Owner, new ConnectorGrantRequest(
@@ -1406,6 +1426,26 @@ sealed class DriftPolicyEngine(IPolicyEngine inner) : IPolicyEngine
     {
         var eval = inner.AuthorizeEgress(r);
         return eval with { GrantRevision = eval.GrantRevision + 1 };
+    }
+}
+
+// Something happens while the last policy answer is on its way, as when the host's decision log is busy.
+sealed class SlowPolicyEngine(IPolicyEngine inner) : IPolicyEngine
+{
+    public Action? Meanwhile { get; set; }
+    public PolicyProfile Profile => inner.Profile;
+    public string ActivePolicyVersion => inner.ActivePolicyVersion;
+    public PolicyEvaluation AuthorizeTurn(TurnAuthorizationRequest r) => inner.AuthorizeTurn(r);
+    public PolicyEvaluation AuthorizeTool(ToolAuthorizationRequest r) => inner.AuthorizeTool(r);
+    public PolicyEvaluation AuthorizeMemory(MemoryAuthorizationRequest r) => inner.AuthorizeMemory(r);
+    public PolicyEvaluation AuthorizeDelegation(DelegationAuthorizationRequest r) => inner.AuthorizeDelegation(r);
+    public PolicyEvaluation AuthorizeSession(SessionAuthorizationRequest r) => inner.AuthorizeSession(r);
+    public PolicyEvaluation AuthorizeExport(ExportAuthorizationRequest r) => inner.AuthorizeExport(r);
+    public PolicyEvaluation AuthorizeEgress(EgressAuthorizationRequest r)
+    {
+        var eval = inner.AuthorizeEgress(r);
+        Meanwhile?.Invoke();
+        return eval;
     }
 }
 

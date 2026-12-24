@@ -12,17 +12,19 @@ internal sealed class AlphaNativeSeat : IProviderAdapter, IAlphaSeatAccount
 {
     internal const string QualificationRequired = "seat.qualification_required";
 
-    readonly SeatActivation activation;
+    readonly AgentRegistration approved;
+    readonly ImmutableArray<string> acceptedRisks;
     readonly INativeSeat runtime;
     readonly NativeSeatAccount account;
     readonly bool qualified;
 
-    AlphaNativeSeat(SeatActivation activation, INativeSeat runtime, string directory, TimeProvider clock, bool qualified)
+    AlphaNativeSeat(AgentRegistration approved, SeatHoldKey key, ImmutableArray<string> acceptedRisks, INativeSeat runtime, string directory,
+        TimeProvider clock, bool qualified)
     {
-        if (runtime.AgentId != activation.Seat.AgentId || runtime.HoldKey != SeatHoldKey.For(activation) ||
-            runtime.Provider != runtime.HoldKey.Provider)
+        if (runtime.AgentId != approved.AgentId || runtime.HoldKey != key || runtime.Provider != key.Provider)
             throw new InvalidDataException("The Alpha runtime seat does not match its enrollment.");
-        this.activation = activation;
+        this.approved = approved;
+        this.acceptedRisks = acceptedRisks;
         this.runtime = runtime;
         this.qualified = qualified;
         account = new(runtime, directory, clock);
@@ -30,8 +32,18 @@ internal sealed class AlphaNativeSeat : IProviderAdapter, IAlphaSeatAccount
 
     public Guid AgentId => runtime.AgentId;
     public SeatHoldKey Key => runtime.HoldKey;
-    internal string DisplayName => runtime.Provider == NativeSeatProvider.Claude ? "Claude Code" : "Codex";
+    internal string DisplayName => Name(runtime.Provider);
     internal bool Qualified => qualified;
+
+    // A provider without a name of its own stops the host: it is never shown as another one.
+    internal static string Name(NativeSeatProvider provider) => provider switch
+    {
+        NativeSeatProvider.Claude => "Claude Code",
+        NativeSeatProvider.Codex => "Codex",
+        NativeSeatProvider.Antigravity => "Antigravity",
+        NativeSeatProvider.Grok => "Grok Build",
+        _ => throw new InvalidDataException("The Alpha seat's provider has no name.")
+    };
 
     internal static ImmutableArray<AlphaNativeSeat> Compose(IReadOnlyList<SeatActivation> activations,
         string data, TimeProvider clock, AlphaNativeFixture? fixture)
@@ -41,8 +53,7 @@ internal sealed class AlphaNativeSeat : IProviderAdapter, IAlphaSeatAccount
         if (fixture is null)
         {
             if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Alpha native seats require Windows.");
-            directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "PoeWin", "seat-holds");
-            if (!Path.IsPathFullyQualified(directory)) throw new InvalidDataException("Missing ProgramData for native seat holds.");
+            directory = SeatHoldEnrollment.Folder;
             RoomsPilot.CheckPrivate(new DirectoryInfo(directory));
             foreach (var activation in activations)
             {
@@ -58,15 +69,20 @@ internal sealed class AlphaNativeSeat : IProviderAdapter, IAlphaSeatAccount
         if (!Path.IsPathRooted(relative) && relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
             throw new InvalidDataException("The native seat holds must be outside the Rooms data directory.");
 
-        var seats = ImmutableArray.CreateBuilder<AlphaNativeSeat>(activations.Count);
+        var seats = ImmutableArray.CreateBuilder<AlphaNativeSeat>();
         foreach (var activation in activations)
         {
             var hold = SeatUsageHoldFile.Open(directory, SeatHoldKey.For(activation), clock);
             var runtime = fixture is null ? NativeSeats.Activated(activation, hold, clock) : fixture.CreateSeat(activation, hold, clock);
             // The two-seat production qualification is still pending. Only the offline broker is selectable.
-            seats.Add(new(activation, runtime, directory, clock, fixture?.Qualified == true));
+            seats.Add(new(NativeSeats.Registration(activation.Seat), hold.Key, activation.AcceptedRisks, runtime, directory, clock, fixture?.Qualified == true));
         }
-        return seats.MoveToImmutable();
+        foreach (var other in fixture?.Others ?? [])
+        {
+            var hold = SeatUsageHoldFile.Open(directory, other.Key, clock);
+            seats.Add(new(other.Approved, hold.Key, [], other.CreateSeat(hold, clock), directory, clock, fixture!.Qualified));
+        }
+        return seats.ToImmutable();
     }
 
     public Task<AgentRegistration> DiscoverAsync(CancellationToken ct) => runtime.DiscoverAsync(ct);
@@ -105,16 +121,20 @@ internal sealed class AlphaNativeSeat : IProviderAdapter, IAlphaSeatAccount
 
     internal AgentPolicyPin PolicyPin(AgentRegistration registration, long revision)
     {
-        var seat = activation.Seat;
-        if (registration.AgentId != seat.AgentId || registration.ProviderId != seat.ProviderId || registration.ModelId != seat.ModelId ||
-            registration.ExecutionProfile != "native." + seat.FamilyName || !registration.Capabilities.SequenceEqual([Capability.StructuredResponse]))
+        if (registration.AgentId != approved.AgentId || registration.ProviderId != approved.ProviderId || registration.ModelId != approved.ModelId ||
+            registration.ExecutionProfile != approved.ExecutionProfile || !registration.Capabilities.SequenceEqual([Capability.StructuredResponse]))
             throw new ContractException(ErrorCode.Denied);
         return new(registration.AgentId, registration.ProviderId, Key.Id, registration.ModelId, registration.ExecutionProfile,
             RoomTurnAuthority.Capabilities, revision, registration.Enabled, registration.PolicyStatus,
             qualified ? TermsAttestation.Permitted : TermsAttestation.Unverified, BillingMode.Subscription, false,
-            IsolationTier.ReadOnlyPilotSeat, false, activation.AcceptedRisks);
+            IsolationTier.ReadOnlyPilotSeat, false, acceptedRisks);
     }
 }
 
 internal sealed record AlphaNativeFixture(string HoldDirectory,
-    Func<SeatActivation, SeatUsageHoldFile, TimeProvider, INativeSeat> CreateSeat, bool Qualified = true);
+    Func<SeatActivation, SeatUsageHoldFile, TimeProvider, INativeSeat> CreateSeat, bool Qualified = true,
+    IReadOnlyList<AlphaStandInSeat>? Others = null);
+
+// A Grok or Antigravity stand-in beside the enrolled pair, for the offline checks only. Production composes no fixture, and
+// no configuration can name such a seat: a third native seat needs the owner's approval (#174).
+internal sealed record AlphaStandInSeat(AgentRegistration Approved, SeatHoldKey Key, Func<SeatUsageHoldFile, TimeProvider, INativeSeat> CreateSeat);

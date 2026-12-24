@@ -29,7 +29,8 @@ public sealed record GrokEnrollmentRecord(
     long? AdditionalUsageLimitCents,
     // Whether an API key (XAI_API_KEY or one in the CLI settings) is configured for the dedicated profile: must be false.
     bool ApiKeyConfigured,
-    // The installed client, as `grok --version` reports it, and the SHA-256 of its executable (see GrokClientPin).
+    // The reviewed client: the version and SHA-256 of the pin compiled in when the record was drafted. The installed file is
+    // not examined then. Every launch checks it against the pin (see GrokClientPin).
     string ClientVersion,
     string ClientSha256,
     // The approved independent reviews of the C28 policy and the C27 seat runtime that contain this provider: each must

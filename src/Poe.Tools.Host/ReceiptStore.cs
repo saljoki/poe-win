@@ -29,7 +29,7 @@ public sealed class SqliteReceiptStore : IDisposable
     public static SqliteReceiptStore Open(string path)
     {
         if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) throw new ContractException(ErrorCode.InvalidInput);
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false }.ToString());
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false, DefaultTimeout = 5 }.ToString());
         connection.Open();
         try
         {
@@ -84,6 +84,7 @@ public sealed class SqliteReceiptStore : IDisposable
         return SchemaObjects(memory);
     });
 
+    // SQLite keeps the text with the line endings of the checkout it was built from. They are not part of the schema.
     static string[] SchemaObjects(SqliteConnection connection)
     {
         using var list = Command(connection, "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name");
@@ -93,7 +94,7 @@ public sealed class SqliteReceiptStore : IDisposable
         {
             string name = reader.GetString(1);
             if (name.StartsWith("sqlite_", StringComparison.Ordinal)) continue;   // sqlite_sequence and automatic indexes
-            objects.Add(string.Join('\0', reader.GetString(0), name, reader.GetString(2), reader.IsDBNull(3) ? "" : reader.GetString(3)));
+            objects.Add(string.Join('\0', reader.GetString(0), name, reader.GetString(2), reader.IsDBNull(3) ? "" : reader.GetString(3).ReplaceLineEndings("\n")));
         }
         return [.. objects];
     }

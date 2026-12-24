@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" />
+    <ProjectReference Include="../Poe.GitHub.Identity/Poe.GitHub.Identity.csproj" />
+    <ProjectReference Include="../Poe.Tools.Mcp/Poe.Tools.Mcp.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Poe.GitHub.Identity.Tests" />
+  </ItemGroup>
+</Project>

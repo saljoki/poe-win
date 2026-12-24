@@ -47,5 +47,22 @@ try {
     try { Remove-PoeOwnedLiveStatus $tmp $tmp; throw 'Used a foreign status marker.' }
     catch { if ($_.Exception.Message -cne 'Invalid status directory.') { throw } }
     if ([IO.File]::ReadAllText($status) -cne 'foreign') { throw 'Removed unowned status.' }
+    # The Rooms seats record the same folder, so uninstall must also cope when an operator already deleted it.
+    Remove-PoeOwnedLiveStatus $tmp (Join-Path $tmp 'deleted')
+    # A folder that another account made in its place stops uninstall. The operator must learn which folder it is.
+    & {
+        [IO.File]::WriteAllText((Join-Path $tmp 'live-status-owned'),'PoeWin live status v1')
+        $script:grant='Read'; $script:owner='S-1-5-21-1-2-3-1009'
+        function Get-Acl {
+            [pscustomobject]@{AreAccessRulesProtected=$true} | Add-Member -PassThru ScriptMethod GetOwner { [pscustomobject]@{Value=$script:owner} } |
+                Add-Member -PassThru ScriptMethod GetAccessRules { ,@([pscustomobject]@{AccessControlType='Allow';IdentityReference=[pscustomobject]@{Value='S-1-5-32-545'};FileSystemRights=[Security.AccessControl.FileSystemRights]$script:grant}) }
+        }
+        foreach ($case in @(@('S-1-5-21-1-2-3-1009','Read','Unsafe status directory owner or inheritance: '),@('S-1-5-32-544','Write','Unsafe status directory grant: '))) {
+            $script:owner=$case[0]; $script:grant=$case[1]
+            try { Remove-PoeOwnedLiveStatus $tmp $tmp; throw 'Used an unsafe status directory.' }
+            catch { if ($_.Exception.Message -cne "$($case[2])$tmp") { throw } }
+        }
+        if (-not [IO.File]::Exists($status)) { throw 'Removed a status file from an unsafe directory.' }
+    }
     Write-Output 'PASS Live selects the active generation, refuses damaged active data and preserves unowned status'
 } finally { [IO.Directory]::Delete($tmp,$true) }

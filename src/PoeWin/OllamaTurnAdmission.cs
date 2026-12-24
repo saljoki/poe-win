@@ -17,7 +17,7 @@ internal sealed record OllamaAdmission(OllamaInstallation Installation, OllamaPe
     long GrantRevision, int Ceiling);
 
 // One instance per dispatch. The canonical engine request is checked against the stored C02 claim.
-internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolicyEngine policy, UsageLedger usage,
+internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, RecordedPolicyEngine policy, UsageLedger usage,
     string recordsDirectory, Caller coordinator, Guid approver, TurnRequest engineTurn,
     RuntimeCapabilityAdvertisement runtime, ImmutableArray<string> configuredCapabilities, bool enableSyntheticExercise, TimeProvider clock)
 {
@@ -81,17 +81,19 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolic
             var room = rooms.FindActiveTurnAsync(engineTurn.RoomId, consent.RoomVersion, turnId, agentId, requestSha256, default).GetAwaiter().GetResult();
             if (room?.ProjectId is not Guid project || room.Classification != Classification.NonSensitive ||
                 room.Mode != RoomMode.Roundtable || !room.AllowedProviderIds.Contains(pin.Agent.ProviderId)) return null;
-            var egress = policy.AuthorizeEgress(new(coordinator, project, room.RoomId, turnId, room.PolicyVersion, room.Classification,
+            PolicyEvaluation Egress() => policy.AuthorizeEgress(new(coordinator, project, room.RoomId, turnId, room.PolicyVersion, room.Classification,
                 policyPin, policyPin.ComputeIdentityDigest(), pin.Revision, configuredCapabilities, Destination,
                 FromProviderProcess: false, RuntimeAdvertisement: runtime));
+            var egress = Egress();
             // C02's one_host_slot and one_live_turn indexes bound this scheduler to one running room/turn.
             if (!egress.IsPermitted || egress.GrantIds.IsEmpty) return null;
-            var now = clock.GetUtcNow();
             var subject = Subject(enrollment, room, requestSha256, turnId, consent.OutputTokens, egress.GrantRevision);
-            if (!PolicyApprovals.Verify(consent.Decision, subject, now, approver, egress.GrantRevision).IsPermitted) return null;
+            if (!policy.VerifyApproval(coordinator, agentId, consent.Decision, subject, approver, egress.GrantRevision).IsPermitted) return null;
+            // Recording the approval can wait for the log, so ask again whether the grant it names still stands.
+            if (Egress() is not { IsPermitted: true } current || current.GrantRevision != egress.GrantRevision) return null;
             if (!pin.AcceptsPrompt(engineTurn, consent.OutputTokens, prompt.Render, prompt.ContainsCredential)) return null;
             var expiry = engineTurn.DeadlineUtc < consent.Decision.ExpiresUtc ? engineTurn.DeadlineUtc : consent.Decision.ExpiresUtc;
-            if (expiry <= now) return null;
+            if (expiry <= clock.GetUtcNow()) return null;
             var permit = new OllamaPermit(pin.EnrollmentId, pin.Revision, room.RoomId, turnId, agentId, pin.Agent.ProviderId,
                 requestSha256, room.Classification, consent.OutputTokens, expiry);
             // C30 counts input and output. The adapter enforces the pin's whole-context upper bound before reservation.

@@ -74,12 +74,12 @@ Each step stops at the first refusal. Codes are in section 4.
    - The process is created suspended inside a kill-on-close job: 16 processes, 1 GiB per process, 2 GiB per job.
    - Before resume, the runner attests job membership, the child's SID, the token rule, the image path and the job limits.
    - Output is bounded: 16 KiB per stream for the probe, and 128 KiB for the turn transcript, read by `NativeTranscript` as for the isolated seat. Stderr is drained and discarded.
-   - The whole tree is terminated after exit, deadline or cancellation, and the scratch is removed. If cleanup cannot be verified, the result is `Unknown`.
+   - The whole tree is terminated after exit, deadline or cancellation, and the scratch is removed. While something still holds an entry of it open, the removal is tried again for up to two seconds. If cleanup cannot be verified, the result is `Unknown`.
 5. **Result.**
    - `Success`: the answer, or the peer reply, is returned unchanged, and the engine attributes it to the agent.
    - `Failed`: a tool call in the transcript (`provider.tool_call`); an unverified client, including a session whose `system/init` reports an `apiKeySource` other than `none` (`provider.client_unverified`); malformed, oversized or missing output (`provider.failure`); or a runner fault after the process was resumed (`runtime.io_failed`), since the client may already have reached its provider. Before resume the same fault is `Denied` (`runtime.attestation_failed`).
    - `TimedOut` or `Cancelled`: after confirmed termination.
-   - `UsageLimited`: records the durable hold. `Unknown` and thrown faults leave the launch unended and hold the seat across restarts. Nothing is replayed.
+   - `UsageLimited`: records the durable hold. A cancelled or expired turn that reports a limit records it too, and still ends as `Cancelled` or `TimedOut`. `Unknown` and thrown faults leave the launch unended and hold the seat across restarts. Nothing is replayed.
 
 Turn deadlines are the room's, capped at 720 seconds (`RoomLimits.Pilot`). The prompt is capped at the context limit plus 2 KiB of framing.
 
@@ -503,6 +503,7 @@ The suites need no client, account or network. Only the Windows capture runs the
   - the exact stdin;
   - refusal of an unaudited digest, another SID, the elevated token, a swapped argument vector and a network path, with no process;
   - termination of a descendant on cancellation, and of one that outlives a normal exit;
+  - a usage limit that the client reports before it is cancelled, which must be returned;
   - the 20-second probe bound;
   - output past the bounds;
   - exactly one probe and one turn through a whole seat;
