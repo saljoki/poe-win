@@ -1316,6 +1316,7 @@ static void InRawStore(string path, Action<Action<string>> run)
 {
     using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
     db.Open();
+    db.CreateCollation("ELSEWHERE", string.CompareOrdinal);
     void Sql(string text)
     {
         using var command = db.CreateCommand();
@@ -1417,17 +1418,13 @@ static void OwedWipeOutlastsACrashARefusalAndAReader()
     foreach (string finish in new[] { "the next change", "the next sweep", "the next open" })
         InWipeDirectory((directory, path) =>
         {
-            using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
             var store = Open(directory);
             try
             {
                 store.GrantConsent(op);
                 PersonalNoteRecord a = store.CreateNote(op, MakeProposal(op, clock, "A", "Body")), b = store.CreateNote(op, MakeProposal(op, clock, "B", "Body"));
-                db.Open();
-                db.CreateCollation("ELSEWHERE", string.CompareOrdinal);
-                using var block = db.CreateCommand();
-                block.CommandText = "CREATE TABLE blocker(text TEXT); CREATE INDEX blocker_text ON blocker(text COLLATE ELSEWHERE)";
-                block.ExecuteNonQuery();
+                // Closed again before the store reopens: Windows refuses a file that something else holds.
+                InRawStore(path, sql => sql("CREATE TABLE blocker(text TEXT); CREATE INDEX blocker_text ON blocker(text COLLATE ELSEWHERE)"));
 
                 Assert(store.ForgottenTextErased, "Nothing is owed before a note is deleted");
                 store.DeleteNote(op, a.NoteId, a.Version);
@@ -1437,9 +1434,7 @@ static void OwedWipeOutlastsACrashARefusalAndAReader()
                 store = Open(directory);
                 Assert(!store.ForgottenTextErased, "And after a restart that is refused too");
 
-                block.CommandText = "DROP TABLE blocker";
-                block.ExecuteNonQuery();
-                db.Close();
+                InRawStore(path, sql => sql("DROP TABLE blocker"));
                 if (finish == "the next change") store.DeleteNote(op, b.NoteId, b.Version);
                 else if (finish == "the next sweep") Assert(store.Expire() == 0, "The sweep finds nothing to expire");
                 else { store.Dispose(); store = Open(directory); }
