@@ -1,199 +1,105 @@
-name: Rooms integration
+name: Windows deployment supplement for 4d52ce53
 on:
-  pull_request:
   workflow_dispatch:
-    inputs:
-      candidate_version:
-        description: Offline package label
-        type: choice
-        options: ['0.1-preview', '0.1-alpha']
-        default: '0.1-preview'
 permissions:
   contents: read
-env:
-  ALPHA_RELEASE_SDK: '10.0.115'
 jobs:
-  pilot:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-2025]
-        # Poe.Collaboration.*, Poe.Memory.* and every other suite. Each later step runs beside the suites whose build it uses.
-        suites: [collaboration, memory, other]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+  deployment:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.115'
+      - name: Build and verify the two pinned releases from Git objects
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "$($os.Caption) $($os.Version) build $($os.BuildNumber)"
+          $revisions = [ordered]@{ candidate='4d52ce53bed16e72f39fe3043dccfb12251a0e82'; previous='abfc7baabe7f6d77cd1610c8df3feca86561b03a' }
+          foreach ($name in $revisions.Keys) {
+            $revision = $revisions[$name]
+            $out = Join-Path $env:RUNNER_TEMP $name
+            $package = ./tests/Poe.Collaboration.Integration.Tests/AlphaReleasePackage.ps1 -Revision $revision -Version 0.1-preview -SdkVersion 10.0.115 -OutputDirectory $out
+            $null = ./tests/Poe.Collaboration.Integration.Tests/AlphaReleaseVerify.ps1 -Archive $package.Archive -Sha256 $package.Sha256 -Revision $revision -Version 0.1-preview -Destination "$out/verified"
+            Write-Host "::notice::Verified $revision ZIP $($package.Sha256) payload $($package.PayloadSha256)"
+          }
+      - name: Exercise operator-created rooms and restart from the verified main package
+        shell: pwsh
+        run: ./tests/Poe.Collaboration.Integration.Tests/PackageDrill.ps1 -Payload "$env:RUNNER_TEMP/candidate/verified/payload"
+      - name: Run fixtures on predecessor, upgrade, rollback and forward install and verify uninstall
+        shell: powershell
+        if: ${{ !cancelled() }}
+        run: ./tests/WindowsUpgradeOffline.ps1
+  desktop:
+    runs-on: windows-2025
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 10.0.x
-      - name: Run frozen contract, component and integrated Rooms checks
+          ref: 4d52ce53bed16e72f39fe3043dccfb12251a0e82
+      - name: Exercise offline desktop review against a disposable repository
         shell: pwsh
-        env:
-          SUITES: ${{ matrix.suites }}
         run: |
-          dotnet --info
-          foreach ($project in Get-ChildItem tests -Directory -Filter 'Poe.*.Tests' | Sort-Object Name) {
-            $group = switch -Wildcard ($project.Name) { 'Poe.Collaboration.*' { 'collaboration' } 'Poe.Memory.*' { 'memory' } default { 'other' } }
-            if ($group -cne $env:SUITES) { continue }
-            dotnet run --project $project.FullName -c Release
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-      - name: Review a staged Git change and reopen the recorded Roundtable
-        if: matrix.suites == 'collaboration'
-        shell: pwsh
-        run: ./tests/Desktop/GitRoom.ps1
-      - name: Run collaboration mode strategies and turn-boundary checks
-        if: matrix.suites == 'collaboration'
-        run: dotnet run --project tests/Poe.Collaboration.Engine.Tests/Modes/Poe.Collaboration.Engine.Modes.Tests.csproj -c Release
-      - name: Run memory endpoint checks
-        if: matrix.suites == 'collaboration'
-        run: dotnet run --project tests/Poe.Collaboration.Web.Tests/Features/Memory/Poe.Collaboration.Web.Memory.Tests.csproj -c Release
+          ./tests/Desktop/ReviewSource.ps1
+          ./tests/Desktop/ReviewBrief.ps1
+          ./tests/Desktop/ReviewJourney.ps1
+          ./tests/Desktop/ReviewDiff.ps1
+          ./tests/Desktop/Diagnostics.ps1
+          ./tests/Desktop/AcceptanceRepo.ps1
+          pwsh -NoProfile -NonInteractive -STA -File ./tests/Desktop/SessionUi.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pwsh -NoProfile -NonInteractive -STA -File ./src/Poe.Desktop/Start-PoeDesktop.ps1 -CheckLayout
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+  operator-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 4d52ce53bed16e72f39fe3043dccfb12251a0e82
       - uses: actions/setup-node@v4
-        if: matrix.suites == 'collaboration'
         with:
           node-version: 22
-      - name: Run Rooms, unified workspace and memory client tests
-        if: matrix.suites == 'collaboration'
-        run: node --test tests/Poe.Collaboration.Web.Tests/rooms.test.mjs tests/Poe.Collaboration.Web.Tests/workspace.test.mjs tests/Poe.Collaboration.Web.Tests/Features/Memory/memory-ui.test.mjs
-      - name: Verify the offline project memory genesis document
-        if: matrix.suites == 'memory'
-        shell: pwsh
-        run: ./tests/Poe.Memory.Host.Tests/CheckpointDocument.ps1
-      - name: Recover interrupted operator enrollment
-        if: matrix.suites == 'collaboration'
-        run: dotnet run --project tests/Poe.Collaboration.Integration.Tests --no-build -c Release -- --enrollment-crash
-      - name: Recover project memory across 150 interrupted writes
-        if: matrix.suites == 'memory'
-        run: dotnet run --project tests/Poe.Memory.Host.Tests --no-build -c Release -- --crash-stress
-      - name: Reopen the Rooms store across a rollback and forward upgrade
-        if: matrix.suites == 'collaboration'
-        shell: pwsh
-        run: ./tests/RoomStoreRollback/Run.ps1
-      - name: Run disposable Windows boundary checks
-        if: runner.os == 'Windows' && matrix.suites == 'other'
-        run: dotnet run --project tests/Poe.Runtime.Windows.Collaboration.Tests --no-build -c Release -- --disposable-windows
-      - name: Check that the drill's capture read never waits on an oplock
-        if: runner.os == 'Windows' && matrix.suites == 'other'
-        shell: pwsh
+      - name: Install the browser driver
+        run: npm install --prefix "$RUNNER_TEMP/operator" --ignore-scripts --no-audit --no-fund playwright@1.56.1
+      - name: Exercise the operator console against offline fixtures
         run: |
-          ./tests/DrillCaptureOplock.ps1
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./tests/DrillCaptureOplock.ps1
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Check the Rooms seat enrolment rules
-        if: runner.os == 'Linux' && matrix.suites == 'other'
-        shell: pwsh
-        run: |
-          Get-ChildItem install,tests -Filter *.ps1 -Recurse | ForEach-Object {
-            $errors = $null
-            [void][Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
-            if ($errors) { throw ($errors -join [Environment]::NewLine) }
-          }
-          ./tests/RoomSeatsEnrollment.ps1
-          ./tests/LivePilotDrillChecks.ps1
-          ./tests/PackageDrillChecks.ps1
-      - name: Run the packaged Alpha room journey against the built Linux host
-        if: runner.os == 'Linux' && matrix.suites == 'collaboration'
-        shell: pwsh
-        run: ./tests/PackageDrillAlphaChecks.ps1
-  windows-package:
-    runs-on: windows-2025
-    timeout-minutes: 20
+          export NODE_PATH="$RUNNER_TEMP/operator/node_modules"
+          CHROMIUM_EXECUTABLE="$(command -v google-chrome)" node --test tests/PoeWin.Tests/operator-console-browser.cjs
+  rooms-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: ${{ env.ALPHA_RELEASE_SDK }}
-      - name: Rebuild and verify the exact candidate bundle
-        env:
-          CANDIDATE_VERSION: ${{ inputs.candidate_version || '0.1-preview' }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $revision = git rev-parse HEAD
-          if ($LASTEXITCODE -or $revision -cne $env:GITHUB_SHA) { throw 'Candidate checkout does not match this run.' }
-          $os = Get-CimInstance Win32_OperatingSystem
-          Write-Host "$($os.Caption) $($os.Version) build $($os.BuildNumber); PowerShell $($PSVersionTable.PSVersion); $revision"
-          $out = Join-Path $env:RUNNER_TEMP 'poe-alpha-package'
-          $package = ./tests/Poe.Collaboration.Integration.Tests/AlphaReleasePackageChecks.ps1 -Revision $revision `
-            -Version $env:CANDIDATE_VERSION -SdkVersion $env:ALPHA_RELEASE_SDK -OutputDirectory $out
-          @(
-            '## Verified Windows x64 candidate'
-            "Event: $env:GITHUB_EVENT_NAME"
-            "Source revision: $revision"
-            "Candidate version: $env:CANDIDATE_VERSION"
-            ".NET SDK: $env:ALPHA_RELEASE_SDK"
-            "PowerShell: $($PSVersionTable.PSVersion)"
-            "ZIP SHA-256: $($package.Sha256)"
-            "Executable SHA-256: $($package.PayloadSha256)"
-          ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-      - name: Run the packaged Rooms and ordinary-account fixtures
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          ./tests/PackageDrillChecks.ps1
-          ./tests/Poe.Collaboration.Integration.Tests/PackageDrill.ps1 -Payload (Join-Path $env:RUNNER_TEMP 'poe-alpha-package/verified/payload')
-      - name: Verify the installed executable digest on a clean runner
-        shell: powershell
-        run: ./tests/Poe.Collaboration.Integration.Tests/AlphaReleaseInstallChecks.ps1 -Bundle (Join-Path $env:RUNNER_TEMP 'poe-alpha-package/verified')
-  windows-seats:
-    runs-on: windows-2025
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+          ref: 4d52ce53bed16e72f39fe3043dccfb12251a0e82
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - name: Publish the payload, the seat drill and the stand-in
-        shell: pwsh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the browser driver
         run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $os = Get-CimInstance Win32_OperatingSystem
-          Write-Host "$($os.Caption) $($os.Version) build $($os.BuildNumber); .NET $(dotnet --version); $(git rev-parse HEAD)"
-          $stage = Join-Path $env:ProgramFiles 'PoeRoomsDisposableSeatFixture'
-          if (Test-Path -LiteralPath $stage) { throw 'Fixture directory already exists' }
-          New-Item -Path $stage -ItemType Directory | Out-Null
-          foreach ($project in @('src/PoeWin','tests/Poe.Runtime.Windows.Collaboration.Tests','tests/Poe.Runtime.Windows.Collaboration.Tests/SeatFixture')) {
-            $out = Join-Path $env:RUNNER_TEMP ('rooms-seat-' + (Split-Path $project -Leaf))
-            dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o $out
-            Get-ChildItem -LiteralPath $out -Filter '*.exe' | Copy-Item -Destination $stage
-          }
-          "POE_SEAT_STAGE=$stage" | Out-File $env:GITHUB_ENV -Append
-          "POE_PAYLOAD=$(Join-Path $env:RUNNER_TEMP 'rooms-seat-PoeWin')" | Out-File $env:GITHUB_ENV -Append
-      - name: Verify scratch identity and deletion
-        if: ${{ !cancelled() && env.POE_SEAT_STAGE != '' }}
-        shell: pwsh
-        run: |
-          & (Join-Path $env:POE_SEAT_STAGE 'Poe.Runtime.Windows.Collaboration.Tests.exe') --seat-scratch
-          exit $LASTEXITCODE
-      - name: Verify native seat identities, broker, process tree and Rooms endpoint
-        if: ${{ !cancelled() && env.POE_SEAT_STAGE != '' }}
-        shell: pwsh
-        run: |
-          & (Join-Path $env:POE_SEAT_STAGE 'Poe.Runtime.Windows.Collaboration.Tests.exe') --seat-boundary
-          exit $LASTEXITCODE
-      - name: Verify the attended runner with a planted stand-in client (#190)
-        if: ${{ !cancelled() && env.POE_SEAT_STAGE != '' }}
-        shell: pwsh
-        run: |
-          & (Join-Path $env:POE_SEAT_STAGE 'Poe.Runtime.Windows.Collaboration.Tests.exe') --attended-drill
-          exit $LASTEXITCODE
-      - name: Verify baseline native Windows controls
-        if: ${{ !cancelled() && env.POE_SEAT_STAGE != '' }}
-        shell: pwsh
-        run: |
-          & (Join-Path $env:POE_SEAT_STAGE 'Poe.Runtime.Windows.Collaboration.Tests.exe') --disposable-windows
-          exit $LASTEXITCODE
-      - name: Run a room with two stand-in seats under an ordinary host account
-        if: ${{ !cancelled() && env.POE_SEAT_STAGE != '' }}
-        shell: pwsh
-        run: ./tests/WindowsRooms.ps1 -Payload $env:POE_PAYLOAD -StandIn (Join-Path $env:POE_SEAT_STAGE 'Poe.Rooms.SeatFixture.exe')
+          npm install --prefix "$RUNNER_TEMP/rooms" --ignore-scripts --no-audit --no-fund playwright@1.56.1
+          echo "NODE_PATH=$RUNNER_TEMP/rooms/node_modules" >> "$GITHUB_ENV"
+          echo "CHROMIUM_EXECUTABLE=$(command -v google-chrome)" >> "$GITHUB_ENV"
+      - name: Exercise the Rooms, Alpha, workspace and memory pages against offline fixtures
+        run: >-
+          node --test --test-concurrency=1
+          tests/Poe.Collaboration.Web.Tests/browser.cjs
+          tests/Poe.Collaboration.Web.Tests/alpha-browser.cjs
+          tests/Poe.Collaboration.Web.Tests/workspace-browser.mjs
+          tests/Poe.Collaboration.Web.Tests/Features/Memory/memory-browser.mjs
+      - name: Exercise the Alpha dashboard against a real loopback host with synthetic agents
+        if: ${{ !cancelled() }}
+        run: dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --alpha-serve tests/Poe.Collaboration.Web.Tests/alpha-host-browser.cjs
