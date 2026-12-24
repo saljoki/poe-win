@@ -411,8 +411,9 @@ internal static partial class Program
         {
             for (int i = 0; i < count; i++) Check(await service.StepAsync(Operator, room, None), $"turn {i + 1} is dispatched");
         }
+        AlphaRoomService? paused = null;
         AlphaRoomService Service(SqliteRoomStore db, Func<PeerWork, CancellationToken, Task<PeerOutcome>>? run = null,
-            Func<AlphaRoomCreate, PeerState, PeerSchedule?>? schedule = null) => new(db, new AllowAlpha(), (_, config) =>
+            Func<AlphaRoomCreate, PeerState, PeerSchedule?>? schedule = null) => paused = new(db, new AllowAlpha(), (_, config) =>
                 config.Participants.Select(p => new AlphaSeat(p.AgentId, run ?? ((work, _) => Task.FromResult(Reply(work))))), _ => false, clock, schedule);
 
         // before runs in the first host. Without a stop, only the next start can record anything.
@@ -491,6 +492,12 @@ internal static partial class Program
         {
             ("confirms the stop after the deadline", PeerReasons.Interrupted, (_, ct) => { clock.Advance(TimeSpan.FromHours(1)); return Task.FromCanceled<PeerOutcome>(ct); }),
             ("answers after the deadline", PeerReasons.LateSettlement, (work, _) => { clock.Advance(TimeSpan.FromHours(1)); return Task.FromResult(Reply(work)); }),
+            ("answers after the deadline, before the clock is set back,", PeerReasons.LateSettlement, (work, _) =>
+            {
+                clock.Advance(TimeSpan.FromHours(1));
+                clock.AfterNextRead = TimeSpan.FromHours(-1);
+                return Task.FromResult(Reply(work));
+            }),
             ("answers just before the deadline", PeerReasons.InterruptedLate, (work, _) => { clock.AfterNextRead = TimeSpan.FromHours(1); return Task.FromResult(Reply(work)); }),
         })
         {
@@ -506,6 +513,21 @@ internal static partial class Program
             }, PeerRoomState.Completed, PeerReasons.Deadline, adds: 0,
                 run: (work, ct) => { if (host is null) return Task.FromResult(Reply(work)); host.Cancel(); return run(work, ct); });
         }
+
+        // The operator paused the room during that turn. Their pause stands, also after the deadline.
+        await Ends("room that the operator paused during its last turn", async (service, room) =>
+        {
+            host = new();
+            await service.StepAsync(Operator, room, host.Token);
+            Check((await service.GetAsync(Operator, room, None)).Events[^1] is { Kind: PeerEventKind.Settled, Reason: PeerReasons.Interrupted },
+                "a turn that an operator's pause and the host stop both ended adds nothing after its settlement");
+        }, PeerRoomState.Paused, PeerReasons.Operator, adds: 0, run: async (work, ct) =>
+        {
+            await AlphaDo(paused!, await paused!.GetAsync(Operator, work.RoomId, None), AlphaRoomCommand.Pause);
+            host!.Cancel();
+            clock.Advance(TimeSpan.FromHours(1));
+            return await Task.FromCanceled<PeerOutcome>(ct.IsCancellationRequested ? ct : new(true));
+        });
 
         // A schedule that cannot read the room must not keep the host from stopping or starting.
         await Ends("room with an unreadable schedule", (service, room) => Finish(service, room, 2), PeerRoomState.Paused, PeerReasons.HostStopped,

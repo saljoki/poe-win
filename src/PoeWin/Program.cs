@@ -547,7 +547,7 @@ internal static class RoomsPilot
                 // The stop already failed and was logged at the deadline. The caller disposes the host, and with it the
                 // store, as soon as this returns: wait first until the provider's eventual result, its usage and any pause
                 // that belongs to it are recorded, also when the database refuses them for a while. Startup recovery handles
-                // a turn that outlasts the bound, and an Alpha room that such a result leaves Running.
+                // a turn that outlasts the bound.
                 using var bound = new CancellationTokenSource(settleBound ?? SettleBound);
                 if (!await rooms.FinishSettlingAsync(bound.Token))
                     Console.Error.WriteLine("Rooms scheduler did not settle its turn before exit.");

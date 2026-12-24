@@ -46,7 +46,7 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
    is attributed to role, seat name and a `Synthetic`/`Native` tag; engine prompts are marked "Room engine". The
    operator steers with a message to the room.
 5. **Pause / Resume / Cancel** as allowed. A paused, failed or cancelled room shows its reason, for example "the host
-   stopped; check the transcript before resuming". A seat on a usage hold is named. Resume is not offered while a seat
+   stopped; check the transcript before resuming". So does a room that ended at its deadline or budget. A seat on a usage hold is named. Resume is not offered while a seat
    is not ready, and there is no paid fallback.
    After a non-success turn settlement (`peer.turnUnknown`, `engine.recoveredUnknown`, `peer.usageLimited`,
    `peer.authRequired`, `provider.failure`, and the other policy or outcome refusals), the dashboard offers **only
@@ -56,7 +56,7 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
 6. **Outcome.** The synthesis and any disagreements appear above the conversation. Each disagreement names
    the participant who raised it. Finished rooms hide the steering box.
 7. **History.** The rail lists retained rooms, most recently updated first. After a host restart, a running room comes
-   back paused. Selecting it reopens its brief, transcript and outcome.
+   back paused, or completed if it was over. Selecting it reopens its brief, transcript and outcome.
 
 8. **Account holds.** Below the agents, the overview lists each enrolled native seat account and lets the owner release
    a verified usage or sign-in hold. See [Account holds](#account-holds).

@@ -400,10 +400,10 @@ public sealed class PeerCoordinator
         }
         // The host stop ended this turn without an answer, so the room is not finished and is paused. After its deadline it is
         // over instead, as it is for a stop between turns: a pause would leave only Cancel, because Resume is then refused.
-        void EndForHostStop()
+        void EndForHostStop(bool late = false)
         {
             if (schedule is null || !hostStopped || state.State != PeerRoomState.Running) return;
-            events.Add(clock.GetUtcNow() >= state.Room.Budget.DeadlineUtc
+            events.Add(late || clock.GetUtcNow() >= state.Room.Budget.DeadlineUtc
                 ? New(PeerEventKind.Stopped) with { Reason = PeerReasons.Deadline }
                 : New(PeerEventKind.Paused) with { Reason = PeerReasons.HostStopped });
         }
@@ -425,7 +425,7 @@ public sealed class PeerCoordinator
         {
             events.Add(Settled(TurnStatus.TimedOut, PeerReasons.LateSettlement));
             DropIntents(PeerReasons.LateSettlement);
-            EndForHostStop();
+            EndForHostStop(late);
         }
         // A pause, cancel or host stop reached this claim but the agent finished anyway (frozen Amendment 3, rooms-contract-v1-amendments.md §10 points 1-2):
         // the claim settles once as Cancelled, its answer, dissent and intents are discarded, and it is never run again.

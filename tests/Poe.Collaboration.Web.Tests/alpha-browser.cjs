@@ -478,6 +478,17 @@ const shots = process.env.ALPHA_SHOTS;
       assert.deepEqual(await s.page.locator('#actions button').allInnerTexts(), ['Resume', 'Cancel']);
       await shot(s.page, 'narrow-09-history-after-restart');
       await s.close();
+      // The host ends a room at its deadline, also while it stops. The page says so: it is no normal finish.
+      const [ended] = store.rooms.values();
+      for (const [reason, text] of [['peer.deadline', 'Completed: the room deadline was reached.'], ['peer.quiescent', '']]) {
+        ended.state = 'completed'; ended.reason = reason; ended.revision++;
+        s = await open(390, { store });
+        await s.page.locator('#room-list').getByText('Survives restart').click();
+        await s.page.locator('#room-state').getByText('Completed').waitFor();
+        assert.equal(await s.page.locator('#room-hold').textContent(), text);
+        assert.equal(await s.page.locator('#room-hold').isVisible(), text !== '');
+        await s.close();
+      }
       pass('history list and reopen after host restart');
     }
 
