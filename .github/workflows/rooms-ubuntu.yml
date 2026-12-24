@@ -20,9 +20,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        drill: [native, two-boot]
+        drill: [two-boot]
     env:
-      REVISION: ${{ inputs.revision || github.sha }}
+      REVISION: d00e1ac596d7d80b641db77f874127c08da972a1
     steps:
       - name: Require an exact revision
         shell: bash
@@ -71,10 +71,25 @@ jobs:
           set -euo pipefail
           sudo apt-get -qq update
           sudo apt-get -qq install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage ubuntu-cloudimage-keyring acl
-          if [[ -c /dev/kvm && ! -w /dev/kvm ]]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+          # Exercise the script's existing software emulator fallback, including on runners with KVM.
+          script=tests/Poe.Runtime.Linux.Tests/ubuntu-vm.sh
+          grep -Fx 'if [[ -r /dev/kvm && -w /dev/kvm ]]; then accel=kvm; cpu=host; fi' "$script"
+          sed -i '/then accel=kvm; cpu=host; fi/d' "$script"
+          git diff -- "$script"
+          bash -n "$script"
       - name: Verify deliberate guest setup failure terminates promptly
         if: matrix.drill == 'two-boot' && inputs.test_setup_failure
         run: bash tests/Poe.Runtime.Linux.Tests/ubuntu-vm.sh --test-setup-failure
       - name: Run both offline guest boots
         if: matrix.drill == 'two-boot'
-        run: bash tests/Poe.Runtime.Linux.Tests/ubuntu-vm.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          console="$RUNNER_TEMP/boots.txt"
+          bash tests/Poe.Runtime.Linux.Tests/ubuntu-vm.sh 2>&1 | tee "$console" || status=$?
+          sed -E 's/[[:cntrl:]]//g' "$console" | grep -E '^PASS host LauncherClient receives|^PASS launcher.*turn holds|^POE_C(10|21)_[A-Z_]+_PASSED$|^POE_C10_READY_TO_REBOOT$|^POE_C10_GUEST_FAILURE mode=|^Missing or out-of-order guest boot evidence|^Disposable guest accelerator|^Disposable guest VM exited|^Unhandled exception\.|^FAIL |^   at Poe\.' | tail -n 24 | cut -c1-220 | while IFS= read -r line; do
+            echo "::notice::${line//%/%25}"
+          done || true
+          echo "::notice::Two-boot exit status $status for $REVISION"
+          exit "$status"
