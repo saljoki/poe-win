@@ -291,7 +291,7 @@ Open a PR that sets `GrokClientPin.Pinned` to the candidate's `pinSource`, with 
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 447 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
+`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 457 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
 - the launch vector and environment, the handshake and setup refusals;
 - usage and stop reasons, permission and tool refusals, foreign sessions, Unknown after the prompt and cancellation;
 - the adapter gates and the usage-limit hold;

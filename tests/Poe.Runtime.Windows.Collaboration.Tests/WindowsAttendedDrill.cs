@@ -215,7 +215,29 @@ internal static class WindowsAttendedDrill
                 ", expected UsageLimited; until then the client " + (seen is null ? "never reported" : ran ? "was running" : "had not kept running"));
         }
 
-        // 3b. A descendant that outlives a normal exit is ended, and the answer is still read.
+        // 3b. A scratch that stays in use leaves the cleanup unproven. The turn then is Unknown, and the step and its code go to the drill alone.
+        using (var plant = new Plant(stage, fixture, "hold"))
+        {
+            var steps = new List<SeatCleanup>();
+            using var cts = new CancellationTokenSource();
+            var running = new WindowsAttendedRunner(ordinaryTokenOnly: false, steps.Add).TurnAsync(Launch(AttendedLaunchKind.Turn, plant.Executable, digest, sid, input), cts.Token);
+            var watch = Stopwatch.StartNew();
+            Report? seen = null;
+            while (seen is null && watch.Elapsed < TimeSpan.FromSeconds(60) && !running.IsCompleted)
+            {
+                await Task.Delay(100);
+                seen = plant.Reports.FirstOrDefault(r => r.Child != 0);
+            }
+            if (seen is null) throw new InvalidDataException("attended drill: the client never reported its scratch");
+            TurnResult result;
+            using (WindowsSeatDrill.HoldFolder(seen.Cwd)) { cts.Cancel(); result = await running; }
+            Require(result is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.cleanup_unverified", Answer: null } && steps is [{ Code: 32 }] &&
+                Exited(seen.Pid) && Exited(seen.Child) && Directory.Exists(seen.Cwd),
+                $"attended drill: a scratch that stays in use leaves the turn {result.Status} ({result.DiagnosticCode ?? "ok"}); reported: {string.Join("; ", steps.Select(s => $"{s.Step}, Win32 {s.Code}"))}");
+            Directory.Delete(seen.Cwd, true);
+        }
+
+        // 3c. A descendant that outlives a normal exit is ended, and the answer is still read.
         using (var plant = new Plant(stage, fixture, "orphan"))
         {
             var watch = Stopwatch.StartNew();

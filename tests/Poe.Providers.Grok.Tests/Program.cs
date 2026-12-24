@@ -200,12 +200,12 @@ foreach (var (session, status, code, what) in new (string, TurnStatus, string?, 
     Check(right == 50, $"an update right behind the answer that opens the session {what} ({right} of 50)");
 }
 // Before that answer there is no session, so no update can belong to it, also not one that names none.
-foreach (string call in new[] { "initialize", "session/new" })
+foreach (var (call, named) in new[] { ("initialize", false), ("initialize", true), ("session/new", false), ("session/new", true) })
 {
-    var none = Chunk("early"); none["params"]!.AsObject().Remove("sessionId");
+    var none = Chunk("early"); if (!named) none["params"]!.AsObject().Remove("sessionId");
     var early = await Run((m, _) => Task.FromResult<IEnumerable<string>?>([.. M(m) == call ? L(none) : [], .. M(m) switch {
         "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)), "session/prompt" => L(Chunk("ok"), End(m["id"]!)), _ => [] }]));
-    Check(early.Result is { Status: TurnStatus.Failed, DiagnosticCode: "grok.foreign-session" }, $"an update without a session before the answer to {call} fails the turn ({early.Result.DiagnosticCode ?? "ok"})");
+    Check(early.Result is { Status: TurnStatus.Failed, DiagnosticCode: "grok.foreign-session" }, $"an update {(named ? "for the coming session" : "that names no session")} before the answer to {call} fails the turn ({early.Result.DiagnosticCode ?? "ok"})");
 }
 // The room gets what the agent said to the prompt: nothing from before it, such as a notice at the start, and nothing from after its answer.
 foreach (var (text, expected) in new (string?, TurnResult)[] { ("ok", new(TurnStatus.Success, "ok", null, null, [])), (null, new(TurnStatus.Failed, null, null, "grok.empty-answer", [])) })
@@ -420,6 +420,35 @@ foreach (var (error, status, code) in new (string?, TurnStatus, string?)[] { ("Y
     Check(between.Result is { Status: TurnStatus.Cancelled, DiagnosticCode: null } && !between.Sent.Any(x => M(x) == "session/prompt"),
         $"a stop between the last setup answer and the prompt is Cancelled, and no prompt is sent ({between.Result.Status}, {between.Result.DiagnosticCode ?? "ok"})");
 }
+// The agent's answer to the prompt is in, and the stop comes just before the step that takes it up. The answer decides, as without a stop.
+foreach (var (reply, name, status, code) in new (Func<JsonNode, JsonObject>, string, TurnStatus, string?)[] {
+    (id => End(id), "end_turn", TurnStatus.Success, null), (id => End(id, "max_tokens"), "max_tokens", TurnStatus.Failed, "grok.turn-limit"),
+    (id => End(id, "cancelled"), "cancelled", TurnStatus.Unknown, "grok.cancelled-unrequested"), (id => Err(id, "internal"), "the error 'internal'", TurnStatus.Failed, "grok.turn-error") })
+{
+    using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    bool answered = false;
+    var host = new Steps { Before = () => { if (Volatile.Read(ref answered)) cancel.Cancel(); } };
+    var after = await Run(async (m, _) =>
+    {
+        if (M(m) != "session/prompt") return M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)), _ => [] };
+        await host.Idle(); Volatile.Write(ref answered, true);
+        return L(Chunk("ok"), reply(m["id"]!));
+    }, cancel.Token, host: host);
+    Check(cancel.IsCancellationRequested && after.Result.Status == status && after.Result.DiagnosticCode == code && !after.Sent.Any(x => M(x) == "session/cancel"),
+        $"a stop behind the answer {name} changes nothing ({after.Result.Status}, {after.Result.DiagnosticCode ?? "ok"})");
+}
+// An agent that goes while the prompt is written may have read it.
+{
+    var (gone, _) = await Run(Script(_ => []), sending: (line, _) => { if (line.Contains("\"session/prompt\"")) throw new IOException("the agent is gone"); });
+    Check(gone is { Status: TurnStatus.Unknown, DiagnosticCode: "grok.stream-closed" }, $"a prompt whose write was refused is Unknown ({gone.Status}, {gone.DiagnosticCode ?? "ok"})");
+}
+// The agent breaks the rules during the setup and carries on as if nothing had happened. It gets no prompt.
+foreach (var (broke, code) in new[] { (ToolCallUpdate(), GrokAcp.ToolCall), (FileRequest(), GrokAcp.ToolCall), (Chunk("injected", "another-session"), "grok.foreign-session") })
+{
+    var (end, sent) = await Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
+        "session/set_config_option" => L(broke, Ok(m["id"]!, new JsonObject { ["configOptions"] = Options(TestModel) })), "session/prompt" => L(Chunk("ok"), End(m["id"]!)), _ => [] }), autoModel: false);
+    Check(end.Status == TurnStatus.Failed && end.DiagnosticCode == code && !sent.Any(x => M(x) == "session/prompt"), $"{code} during the setup: the turn is Failed and no prompt is sent");
+}
 // The agent breaks the rules and ends the turn in one go, and has gone before this client reads any of it. It cannot be told any more, but what
 // it said counts. It was not asked to stop either, so its own `cancelled` confirms nothing.
 JsonObject FileRequest() => new() { ["jsonrpc"] = "2.0", ["id"] = 904, ["method"] = "fs/read_text_file", ["params"] = new JsonObject { ["path"] = "/etc/passwd" } };
@@ -489,12 +518,13 @@ foreach (var (call, shape, member) in new[] {
     int writes = 0;
     toAgent.Writing = _ => writes++;
     var session = new GrokAcp.Session(toAgent, fromAgent);
-    async Task<string> Outcome() { try { await session.Call("probe", new JsonObject(), default).WaitAsync(TimeSpan.FromSeconds(10)); return "answered"; } catch (Exception e) { return e.Message; } }
-    var before = Outcome();
+    async Task<string> Outcome(string method) { try { await session.Call(method, new JsonObject(), default).WaitAsync(TimeSpan.FromSeconds(10)); return "answered"; } catch (Exception e) { return e.Message; } }
+    var before = Outcome("probe");
     fromAgent.Feed("not json\n"u8.ToArray());
-    string during = await before, after = await Outcome();
+    string during = await before, after = await Outcome("session/prompt");
     await session.DisposeAsync();
-    Check(during == "grok.malformed" && after == "grok.malformed" && writes == 1, $"N4: a call after the agent's output has ended fails at once and is not sent ({during}, {after}, {writes} sent)");
+    Check(during == "grok.malformed" && after == "grok.malformed" && writes == 1 && !session.Prompted,
+        $"N4: a prompt after the agent's output has ended fails at once and is not sent, nor counted as sent ({during}, {after}, {writes} sent)");
     // The malformed line follows the last setup answer, so it is read before the prompt is sent or after it. Both end the turn at once.
     for (int i = 0; i < 20; i++)
     {

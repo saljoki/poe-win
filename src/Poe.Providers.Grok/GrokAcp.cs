@@ -80,8 +80,7 @@ public static class GrokAcp
                 ["sessionId"] = sessionId, ["configId"] = "model", ["value"] = new JsonObject { ["value"] = model } }, cancellation);
             if (selected.Error is { } selectError) return Classify(selectError, false);
             if (selected.Model != model) return Stop(TurnStatus.Failed, selected.Model is null ? "grok.setup.model-unverifiable" : "grok.setup.model-mismatch");
-            if (session.Violation is { } early) return Stop(TurnStatus.Failed, early);
-            // The stop may have come after the last answer. Nothing goes to the model then.
+            // The stop may have come after the last answer. Nothing goes to the model then, and nothing after a violation either (Call).
             cancellation.ThrowIfCancellationRequested();
 
             var pending = session.Call("session/prompt", new JsonObject {
