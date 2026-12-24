@@ -339,6 +339,7 @@ try
         !Pipeline.PlanTextSafe("\uFEFFplan") && !Pipeline.PlanTextSafe("ok\u202Eevil") && !Pipeline.PlanTextSafe("ok\U000E0041") &&
         !Pipeline.PlanTextSafe("a\u200Bb") && !Pipeline.PlanTextSafe("a\rb") && !Pipeline.PlanTextSafe("a\uE000") && !Pipeline.PlanTextSafe("a\uD800"),
         "plans with hidden, bidi or control characters are refused");
+    VisibleTextChecks.Run(Check);
     const string nullEntry = "{\"fixture:specs/pilot.md\":null}";
     File.WriteAllText(queuePath, nullEntry);
     try { Do("ready", sha); throw new Exception("Accepted null queue entry"); } catch (InvalidDataException) { }

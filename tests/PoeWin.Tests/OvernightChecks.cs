@@ -99,6 +99,7 @@ static class OvernightChecks
         FailedTargetIsolation(state,Check);
         RateLimitedAttempts(state,Check);
         PlanApproval(state,Check);
+        PlanText(state,Check);
         ProviderEnrollment(state,Check);
         CodexAuthorStopInPipeline(state,Check);
         AntigravityMalformedStartup(state,Check);
@@ -622,6 +623,23 @@ static class OvernightChecks
             "plan events are sent to Telegram without plan text");
     }
 
+    static void PlanText(string home,Action<bool,string> Check)
+    {
+        using var handler=new RepoService { SpecBody="---\npoe: ready\npoe-plan: required\n---\nReplace old with new." };
+        using var http=new HttpClient(handler);
+        foreach (var (name,text,shown) in new[] { ("hidden","Replace old\u3164with new",false), ("emoji","\u26A0\uFE0F 1\uFE0F\u20E3 Replace old with new",true) })
+        {
+            string state=Directory.CreateDirectory(Path.Combine(home,"plan-text-"+name)).FullName;
+            var pipeline=new Pipeline(state,Target,new GitHubRepository(http,Target),new Jobs { PlanReply=text });
+            string? refusal=null;
+            try { pipeline.Tick(); } catch (InvalidDataException e) { refusal=e.Message; }
+            var entry=new QueueStore(state).Read().Single().Value;
+            Check(shown ? refusal==null && entry.State=="awaiting_plan" && File.ReadAllText(Pipeline.PlanPath(state,entry.PlanSha!))==text
+                : refusal?.EndsWith("characters of visible text")==true && entry.State=="ready" && entry.PlanFailures==1 && entry.PlanSha==null,
+                shown ? "a plan with ordinary emoji reaches the operator" : "a plan with a character that shows nothing never reaches the operator");
+        }
+    }
+
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public static void NativeScheduledDrill()
     {
@@ -801,12 +819,12 @@ static class OvernightChecks
     {
         public string AuthorProvider {get;set;}="codex";
         public string ReviewerProvider {get;set;}="claude";
-        public int Tests, Reviews, Plans, Authors; public Action? ReviewAction; public ProviderStop? AuthorStop; public Func<Edit[]>? AuthorCall; public bool FailTest; public string Feedback="", PlanFeedback=""; public Edit[]? AuthorEdits; public bool BadVerdict;
+        public int Tests, Reviews, Plans, Authors; public Action? ReviewAction; public string? PlanReply; public ProviderStop? AuthorStop; public Func<Edit[]>? AuthorCall; public bool FailTest; public string Feedback="", PlanFeedback=""; public Edit[]? AuthorEdits; public bool BadVerdict;
         public string Plan(QueueEntry e,Snapshot s,string rejectedPlan,string? operatorNote)
         {
             PlanFeedback=rejectedPlan+"|"+operatorNote;
             if (s.Head!=Base || e.Spec!=Spec) throw new Exception("Wrong planner inputs");
-            return "Plan v"+(++Plans)+": replace old with new in src/result.txt";
+            return PlanReply ?? "Plan v"+(++Plans)+": replace old with new in src/result.txt";
         }
         public Edit[] Author(QueueEntry e,Snapshot s,string feedback)
         {

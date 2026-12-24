@@ -254,11 +254,9 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
         static string Closed(StringBuilder row) => row.Length > 0 && row[^1] == ' ' ? row.ToString(0, row.Length - 1) + "<U+0020>" : row.ToString();
     }
 
-    // Takes no space of its own, or is blank without being a space. The last blanks are the fillers of Hangul, Braille,
-    // hieroglyphs and music, which Unicode files under letters and symbols.
+    // Takes no space of its own, or is blank without being a space.
     static bool Unclear(Rune rune) => rune.Value != ' ' && Rune.GetUnicodeCategory(rune) is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark or
-        UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator or UnicodeCategory.SpaceSeparator or UnicodeCategory.Control ||
-        rune.Value is 0x115F or 0x1160 or 0x3164 or 0xFFA0 or 0x2800 or 0x13441 or 0x13442 or 0x1D159;
+        UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator or UnicodeCategory.SpaceSeparator or UnicodeCategory.Control || Pipeline.ShowsNothing(rune);
 
     // The rooms data folder admits only the host account, so the operator reads a message as the browser does: from the
     // running host, with the enrolled operator certificate.

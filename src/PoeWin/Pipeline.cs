@@ -161,21 +161,37 @@ public sealed class Pipeline(string state, Target target, IRepository remote, IO
     string PlanNotePath(QueueEntry e) => FeedbackPath(e) + ".note.txt";
     string Controls => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(state))!,"operator-controls");
     // Refuse text the console would show as blank or reorder: controls other than tab and
-    // newline, format/bidi/tag characters (including U+FEFF), private-use and invalid UTF-16.
+    // newline, format/bidi/tag characters (including U+FEFF), line and paragraph separators,
+    // private-use and invalid UTF-16, and characters that show nothing.
     public static bool PlanTextSafe(string plan)
     {
         if (plan.Contains('\uFFFD')) return false;
+        Rune before = default;
+        int next = 0;
         foreach (var rune in plan.EnumerateRunes())
         {
-            if (rune.Value is '\n' or '\t') continue;
+            next += rune.Utf16SequenceLength;
+            if (rune.Value is '\n' or '\t') { before = rune; continue; }
             if (rune.Value == 0xFFFD) return false;
             var c = Rune.GetUnicodeCategory(rune);
             if (c is System.Globalization.UnicodeCategory.Control or System.Globalization.UnicodeCategory.Format or
                 System.Globalization.UnicodeCategory.PrivateUse or System.Globalization.UnicodeCategory.Surrogate or
+                System.Globalization.UnicodeCategory.LineSeparator or System.Globalization.UnicodeCategory.ParagraphSeparator or
                 System.Globalization.UnicodeCategory.OtherNotAssigned) return false;
+            if (ShowsNothing(rune) && !(rune.Value is 0xFE0E or 0xFE0F && TakesSelector(before, next < plan.Length ? plan[next] : '\0'))) return false;
+            before = rune;
         }
         return true;
     }
+    // Takes no space or is blank, although Unicode files it under letters, marks or symbols: the fillers of Hangul, Braille,
+    // Khitan, hieroglyphs and music, two Khmer vowels, a joiner, and the selectors that pick a form of the character before.
+    internal static bool ShowsNothing(Rune rune) => rune.Value is 0x034F or 0x115F or 0x1160 or 0x17B4 or 0x17B5 or (>= 0x180B and <= 0x180D) or 0x180F or
+        0x2800 or 0x3164 or (>= 0xFE00 and <= 0xFE0F) or 0xFFA0 or 0x13441 or 0x13442 or 0x16FE4 or 0x1D159 or (>= 0xE0100 and <= 0xE01EF);
+    // U+FE0F shows the symbol before it as an emoji and U+FE0E shows it as text, and ordinary plans hold both. Unicode does not
+    // file the five characters named here as symbols. A digit, # or * takes a selector only as part of a keycap.
+    static bool TakesSelector(Rune before, char after) =>
+        !before.IsAscii ? Rune.IsSymbol(before) || before.Value is 0x203C or 0x2049 or 0x2139 or 0x3030 or 0x303D
+            : after == '\u20E3' && (Rune.IsDigit(before) || before.Value is '#' or '*');
     public static string PlanPath(string state, string sha) => Path.Combine(state,"plan-"+sha+".md");
     string PlanDigest(QueueEntry e, string plan) =>
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{target.Repository}/{e.Spec}/{e.SpecSha}\n{plan}")));
