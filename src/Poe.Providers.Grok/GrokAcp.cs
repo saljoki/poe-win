@@ -36,14 +36,15 @@ public static class GrokAcp
 
     static TurnResult Stop(TurnStatus status, string? code) => new(status, null, null, code, []);
 
-    // Classifies an error's message text into a fixed code, never echoing the text (it may hold account details).
+    // Classifies an error's text into a fixed code, never echoing it (it may hold account details). A limit comes first: its message can name the
+    // login as the way to buy more, and a hold too many costs less than one too few.
     internal static TurnResult Classify(string? message, bool afterPrompt)
     {
         string text = (message ?? "").ToLowerInvariant();
-        if (text.Contains("auth") || text.Contains("sign in") || text.Contains("login") || text.Contains("unauthorized"))
-            return Stop(TurnStatus.AuthRequired, "grok.auth");
         if (text.Contains("usage limit") || text.Contains("rate limit") || text.Contains("quota") || text.Contains("weekly") || text.Contains("credits"))
             return Stop(TurnStatus.UsageLimited, "grok.usage-limit");
+        if (text.Contains("auth") || text.Contains("sign in") || text.Contains("login") || text.Contains("unauthorized"))
+            return Stop(TurnStatus.AuthRequired, "grok.auth");
         return Stop(TurnStatus.Failed, afterPrompt ? "grok.turn-error" : "grok.setup-error");
     }
 
@@ -84,6 +85,7 @@ public static class GrokAcp
             var pending = session.Call("session/prompt", new JsonObject {
                 ["sessionId"] = sessionId, ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = prompt })
             }, cancellation);
+            Observe(pending);
             Reply? answer = null;
             bool stopped = false;
             try
@@ -122,17 +124,17 @@ public static class GrokAcp
     {
         string? reason = answer?.StopReason;
         var error = answer?.Error is { } message ? Classify(message, true) : null;
-        // If this client never asked, whether the agent acted is unknown.
-        bool unrequested = reason == "cancelled" && !confirmed, limited = error?.Status == TurnStatus.UsageLimited;
+        // over: the turn ended by itself.
+        bool limited = error?.Status == TurnStatus.UsageLimited, over = reason is "end_turn" or "max_tokens" or "max_turn_requests" or "refusal";
         // A tool or protocol violation outlives everything else. A usage limit must still hold the seat, so it leaves the turn Unknown like an
-        // agent that does not confirm the stop.
+        // answer that does not say that the agent has stopped.
         if (session.Violation is { } violation)
-            return Stop(confirmed || answer is not null && !stopped && !limited && !unrequested ? TurnStatus.Failed : TurnStatus.Unknown, violation);
+            return Stop(confirmed || !stopped && !limited && (over || error is not null) ? TurnStatus.Failed : TurnStatus.Unknown, violation);
         if (limited) return error!;
-        if (unrequested) return Stop(TurnStatus.Unknown, "grok.cancelled-unrequested");
+        // If this client never asked, whether the agent acted is unknown.
+        if (reason == "cancelled" && !confirmed) return Stop(TurnStatus.Unknown, "grok.cancelled-unrequested");
         // A turn that ended by itself while the request to stop was on its way is over just as well. Nothing else says that the agent has stopped.
-        if (stopped) return confirmed || reason is "end_turn" or "max_tokens" or "max_turn_requests" or "refusal"
-            ? Stop(TurnStatus.Cancelled, null) : Stop(TurnStatus.Unknown, "grok.cancel-unconfirmed");
+        if (stopped) return confirmed || over ? Stop(TurnStatus.Cancelled, null) : Stop(TurnStatus.Unknown, "grok.cancel-unconfirmed");
         if (error is not null) return error;
         string text = session.Answer.ToString();
         return reason switch {
@@ -162,6 +164,10 @@ public static class GrokAcp
         catch (ContractException e) { return Stop(TurnStatus.Failed, e.Code == ErrorCode.TooLarge ? "grok.answer-too-large" : "grok.answer-invalid"); }
     }
 
+    // For a task that the turn may give up on: its failure has been seen.
+    static void Observe(Task task) => task.ContinueWith(static t => t.Exception, CancellationToken.None,
+        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
     sealed class AcpStreamException(string code) : Exception(code) { public string Code { get; } = code; }
 
     // What a turn needs from an answer to one of its calls. Every answer is untrusted: a member of another type or shape is missing here, and
@@ -170,12 +176,18 @@ public static class GrokAcp
     {
         internal static Reply Decode(JsonObject message)
         {
-            if (message["error"] is JsonObject error) return new(error["message"]?.ToString() ?? "error");
+            // Exactly this integer: 1.0 is not one.
+            static int? Whole(JsonNode? node) => node is JsonValue number && number.GetValueKind() == JsonValueKind.Number && number.TryGetValue(out int exact) ? exact : null;
+            if (message["error"] is JsonObject error)
+            {
+                // The ACP crate for Rust calls every internal error the same and puts its text in data. It has one code for a used-up quota:
+                // https://docs.rs/agent-client-protocol/latest/agent_client_protocol/struct.Error.html
+                string said = Whole(error["code"]) == -32003 ? "quota" : error["message"]?.ToString() ?? "error";
+                return new(Classify(said, false).Status == TurnStatus.UsageLimited ? said : said + " " + error["data"]?.ToJsonString());
+            }
             var result = message["result"] as JsonObject;
             static string? Text(JsonNode? node) => node is JsonValue value && value.GetValueKind() == JsonValueKind.String ? value.GetValue<string>() : null;
-            // Exactly this integer: 1.0 is not one.
-            int? version = result?["protocolVersion"] is JsonValue number && number.GetValueKind() == JsonValueKind.Number && number.TryGetValue(out int exact) ? exact : null;
-            return new(null, version, Text(result?["sessionId"]), CurrentModel(result is null ? message["result"] : result["configOptions"]), Text(result?["stopReason"]));
+            return new(null, Whole(result?["protocolVersion"]), Text(result?["sessionId"]), CurrentModel(result is null ? message["result"] : result["configOptions"]), Text(result?["stopReason"]));
         }
     }
 
@@ -193,8 +205,12 @@ public static class GrokAcp
         readonly CancellationTokenSource stopReading = new();
         readonly Task reader;
         readonly Task? gone;
-        // Ends once every session/cancel so far has been written or could not be: null before the first, and as it was when the prompt was answered.
-        Task? requests, before;
+        // Ends once every session/cancel so far has been written or could not be: null before the first.
+        Task? requests;
+        // Whether the prompt had been sent, and requests, as the last read returned; as the read did that began the current line; and the
+        // requests of the line that answered the prompt. What the agent wrote before the client did something is no reply to that.
+        (bool Prompted, Task? Requests) atRead, atLine;
+        Task? before;
         // Set by the first that was written.
         readonly TaskCompletionSource asked = new(TaskCreationOptions.RunContinuationsAsynchronously);
         // Refusals that the agent has not taken yet.
@@ -211,8 +227,6 @@ public static class GrokAcp
         internal string? Violation;
         // Set just before the prompt is sent. From then on the model may have it.
         internal bool Prompted;
-        // Whether the client had begun to read the current line before that.
-        bool early;
         // Whether a call has no answer yet, among all that was read so far.
         internal bool Waiting { get { lock (waiting) return waiting.Count > 0; } }
         bool Answering { get { lock (waiting) return waiting.ContainsKey(prompting); } }
@@ -230,10 +244,10 @@ public static class GrokAcp
         static byte[] Line(JsonObject message) => Encoding.UTF8.GetBytes(message.ToJsonString() + "\n");
 
         // One message at a time, in order. admit runs once it is this message's turn, and may refuse it.
-        async Task Write(byte[] line, Action admit)
+        async Task Write(byte[] message, Action admit)
         {
             await writeGate.WaitAsync();
-            try { admit(); await output.WriteAsync(line); await output.FlushAsync(); }
+            try { admit(); await output.WriteAsync(message); await output.FlushAsync(); }
             catch (Exception e) when (e is IOException or ObjectDisposedException) { throw new AcpStreamException("grok.stream-closed"); }
             finally { writeGate.Release(); }
         }
@@ -242,6 +256,7 @@ public static class GrokAcp
         internal async Task<Reply> Call(string method, JsonObject parameters, CancellationToken stop)
         {
             var done = new TaskCompletionSource<Reply>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Observe(done.Task);
             int id = ++nextId;
             bool prompt = method == "session/prompt";
             void Allowed() { stop.ThrowIfCancellationRequested(); if ((ended ?? Violation) is { } code) throw new AcpStreamException(code); }
@@ -255,10 +270,10 @@ public static class GrokAcp
                     waiting[id] = done;
                 }
             }
-            byte[] line = Line(new() { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters });
+            byte[] call = Line(new() { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters });
             async Task Send()
             {
-                try { await Write(line, Admit); }
+                try { await Write(call, Admit); }
                 catch (Exception e) when (e is AcpStreamException or OperationCanceledException) { lock (waiting) waiting.Remove(id); done.TrySetException(e); }
             }
             // Known already, so it does not queue behind what the agent has not read yet.
@@ -281,10 +296,10 @@ public static class GrokAcp
 
         // An agent that has gone cannot be told anything, but what it had said still counts. So a failed write ends nothing here. A child of it may
         // still take the line, and that tells nobody.
-        async Task<bool> Tell(byte[] line)
+        async Task<bool> Tell(byte[] message)
         {
             void Here() { if (gone is { IsCompleted: true }) throw new AcpStreamException("grok.stream-closed"); }
-            try { await Write(line, Here); return true; } catch (AcpStreamException) { return false; }
+            try { await Write(message, Here); return true; } catch (AcpStreamException) { return false; }
         }
 
         internal void AskToStop()
@@ -349,7 +364,7 @@ public static class GrokAcp
         // lines before them along.
         async Task<string?> ReadLine()
         {
-            var line = new ArrayBufferWriter<byte>();
+            var bytes = new ArrayBufferWriter<byte>();
             while (true)
             {
                 if (next == filled)
@@ -359,18 +374,19 @@ public static class GrokAcp
                     Deliver();
                     next = filled = 0;
                     filled = await input.ReadAsync(buffer, stopReading.Token);
-                    if (filled == 0) return line.WrittenCount == 0 ? null : throw new AcpStreamException("grok.malformed");
+                    lock (waiting) atRead = (Prompted, requests);
+                    if (filled == 0) return bytes.WrittenCount == 0 ? null : throw new AcpStreamException("grok.malformed");
                 }
-                if (line.WrittenCount == 0) early = !Prompted;
+                if (bytes.WrittenCount == 0) atLine = atRead;
                 var part = buffer.AsMemory(next, filled - next);
                 int end = part.Span.IndexOf((byte)'\n');
                 if (end >= 0) part = part[..end];
-                if (line.WrittenCount + part.Length > MaxLineBytes) throw new AcpStreamException("grok.line-too-long");
-                line.Write(part.Span);
+                if (bytes.WrittenCount + part.Length > MaxLineBytes) throw new AcpStreamException("grok.line-too-long");
+                bytes.Write(part.Span);
                 next += part.Length;
                 if (end < 0) continue;
                 next++;
-                return Utf8.GetString(line.WrittenSpan).TrimEnd('\r');
+                return Utf8.GetString(bytes.WrittenSpan).TrimEnd('\r');
             }
         }
 
@@ -399,7 +415,7 @@ public static class GrokAcp
                 lock (waiting)
                 {
                     waiting.Remove(id, out done);
-                    if (id == prompting) before = requests;
+                    if (done is not null && id == prompting) before = atLine.Requests;
                     // Known before the next line is read: an update for the new session can be right behind.
                     if (done is not null && id == opening && reply.SessionId is { Length: > 0 and <= 256 } sessionId) SessionId = sessionId;
                 }
@@ -416,8 +432,8 @@ public static class GrokAcp
                 switch (update?["sessionUpdate"]?.ToString())
                 {
                     // Only text between the prompt and its answer is said to the room. A chunk does not name its prompt, so a notice that the
-                    // client had not begun to read when it sent the prompt passes for it.
-                    case "agent_message_chunk" when Answering && !early:
+                    // client had not read when it sent the prompt passes for it.
+                    case "agent_message_chunk" when Answering && atLine.Prompted:
                         if (update["content"] is JsonObject { } content && content["type"]?.ToString() == "text")
                         {
                             // Every UTF-16 unit costs at least one canonical byte, so more than MaxAnswerBytes units can never

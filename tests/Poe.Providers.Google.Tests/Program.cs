@@ -102,6 +102,8 @@ try
     Check(!reading.ToString().Contains("ya29") && !reading.ToString().Contains("AIza") && reading.Text == null && reading.Classify("") == "auth" &&
           typeof(AntigravityReading).GetProperties().Where(p => p.GetMethod!.IsPublic).All(p => p.Name is "Text" or "Finished" or "Initialized" or "Usage"),
         "the public reading has no member or ToString holding the CLI's error text; classification still sees it");
+    Check(AntigravityStream.ClassifyFailure("Usage limit reached. Please sign in to buy more") == "limit" && AntigravityStream.ClassifyFailure("UNAUTHENTICATED: RESOURCE_EXHAUSTED") == "limit" &&
+          AntigravityStream.ClassifyFailure("Authentication required") == "auth" && AntigravityStream.ClassifyFailure("internal") == "fail", "a limit that is named together with the sign-in is a limit");
     var earlyRun = Scenarios.For("credential-error-before-init-then-more", cwd);
     AntigravityStreamException? preSession = null;
     try { AntigravityStream.ReadAsync(new MemoryStream(earlyRun.Stdout), cwd, AntigravityInvocation.InitModels, AntigravityTranscript.MaxOutputBytes, default).GetAwaiter().GetResult(); }

@@ -145,6 +145,15 @@ Check(noSession.Result is { Status: TurnStatus.Failed, DiagnosticCode: "grok.set
 
 // ---- Usage and stop reasons ----
 var usage = await Run(Script(m => L(Err(m["id"]!, "You have reached your weekly usage limit. Buy Extra Usage Credits to continue."))));
+// The words for a limit come first: a client may name its login as the way to buy more. Rust's ACP crate puts the text of an internal error in data.
+foreach (var (message, data, status) in new (string, JsonNode?, TurnStatus)[] {
+    ("Weekly usage limit reached. Login to grok.com to buy credits", null, TurnStatus.UsageLimited), ("usage limit reached for the authorized account", null, TurnStatus.UsageLimited),
+    ("Please login to use your weekly credits", null, TurnStatus.UsageLimited), ("Please login", null, TurnStatus.AuthRequired), ("You reached your usage limit", "HALF", TurnStatus.UsageLimited), ("Internal error", "HALF", TurnStatus.Unknown), ("Internal error", "usage limit reached", TurnStatus.UsageLimited),
+    ("Internal error", new JsonObject { ["details"] = "not authorized", ["retry"] = 3 }, TurnStatus.AuthRequired), ("Internal error", new JsonObject { ["details"] = new JsonArray(1) }, TurnStatus.Failed) })
+{
+    var (told, _) = await Run(Script(m => { var error = Err(m["id"]!, message); error["error"]!["data"] = data?.DeepClone(); return L(error).Select(line => line.Replace("HALF", "\\ud800")); }));
+    Check(told.Status == status && told.Answer is null, $"the error '{message}' with the data {data?.ToJsonString() ?? "none"} is {status} ({told.Status})");
+}
 Check(usage.Result is { Status: TurnStatus.UsageLimited, DiagnosticCode: "grok.usage-limit" } && usage.Sent.Count(x => M(x) == "session/prompt") == 1,
     "a usage-limit stop is UsageLimited after one prompt, with no retry or other billing route");
 foreach (var (reason, status, code) in new[] { ("max_tokens", TurnStatus.Failed, "grok.turn-limit"), ("max_turn_requests", TurnStatus.Failed, "grok.turn-limit"),
@@ -696,11 +705,42 @@ foreach (var (call, shape, member) in new[] {
 }
 {
     // The agent cancelled the turn itself. That the client then asks it to stop, because of what comes behind, makes that no confirmation.
-    foreach (var (what, behind) in new (string, JsonObject)[] { ("a tool call", ToolCallUpdate()), ("a forbidden request", FileRequest()) })
+    foreach (var (what, together) in new (string, Func<JsonNode, JsonObject[]>)[] {
+        ("a tool call right behind it", id => [End(id, "cancelled"), ToolCallUpdate()]), ("a forbidden request right behind it", id => [End(id, "cancelled"), FileRequest()]),
+        ("a tool call right before it", id => [ToolCallUpdate(), End(id, "cancelled")]), ("a forbidden request right before it", id => [FileRequest(), End(id, "cancelled")]),
+        ("a tool call and a second answer behind it", id => [End(id, "cancelled"), ToolCallUpdate(), End(id)]) })
     {
-        var (alone, _) = await Run(Script(m => [string.Join("\n", L(End(m["id"]!, "cancelled"), behind.DeepClone().AsObject()))]));
-        Check(alone is { Status: TurnStatus.Unknown, DiagnosticCode: GrokAcp.ToolCall }, $"cancelled that nobody asked for, with {what} right behind it, is Unknown ({alone.Status}, {alone.DiagnosticCode})");
+        var (alone, _) = await Run(Script(m => [string.Join("\n", L(together(m["id"]!)))]));
+        Check(alone is { Status: TurnStatus.Unknown, DiagnosticCode: GrokAcp.ToolCall }, $"cancelled that nobody asked for, with {what}, is Unknown ({alone.Status}, {alone.DiagnosticCode})");
     }
+    // An answer that does not say that the turn is over does not release the seat either.
+    foreach (var (what, result) in new (string, JsonNode)[] { ("nothing", new JsonObject()), ("an unknown reason", new JsonObject { ["stopReason"] = "paused" }), ("no object", new JsonArray()) })
+    {
+        var (before, _) = await Run(Script(m => L(ToolCallUpdate(), Raw(m["id"]!, result.DeepClone()))));
+        var (after, _) = await Run((m, sent) => Task.FromResult<IEnumerable<string>?>(M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)), "session/prompt" => L(ToolCallUpdate()),
+            "session/cancel" => L(Raw(sent.First(x => M(x) == "session/prompt")["id"]!, result.DeepClone())), _ => [] }));
+        Check(before is { Status: TurnStatus.Unknown, DiagnosticCode: GrokAcp.ToolCall } && after is { Status: TurnStatus.Unknown, DiagnosticCode: GrokAcp.ToolCall },
+            $"an answer that gives {what} for the end of a turn with a tool call is Unknown, also as the reply to the request to stop ({before.Status}, {after.Status})");
+    }
+    // What comes with the last setup answer is seen before the prompt goes out.
+    int prompted = 0;
+    for (int i = 0; i < 50; i++)
+    {
+        var (_, sent) = await Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
+            "session/set_config_option" => [string.Join("\n", L([Ok(m["id"]!, new JsonObject { ["configOptions"] = Options(TestModel) }), .. Enumerable.Range(0, 20).Select(_ => Chunk("notice")), ToolCallUpdate()]))], _ => [] }), autoModel: false);
+        if (sent.Any(x => M(x) == "session/prompt")) prompted++;
+    }
+    Check(prompted == 0, $"no prompt is sent after a tool call that came with the last setup answer ({prompted} of 50)");
+    // Notices behind that answer, in a read of their own. Whether they still come before the prompt is open, but it is the same for all of them.
+    int torn = 0;
+    for (int i = 0; i < 300; i++)
+    {
+        var (result, _) = await Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
+            "session/set_config_option" => [.. L(Ok(m["id"]!, new JsonObject { ["configOptions"] = Options(TestModel) })), string.Join("\n", L([.. Enumerable.Range(0, 24).Select(_ => Chunk("n"))]))],
+            "session/prompt" => L(Chunk("ok"), End(m["id"]!)), _ => [] }), autoModel: false);
+        if (result.Answer?.Length is not (2 or 26)) torn++;
+    }
+    Check(torn == 0, $"notices that arrive in one read are all taken for the answer or none of them ({torn} of 300 torn)");
     // An id that cannot be written back ends the reading like any other line that is not valid.
     foreach (bool answers in new[] { true, false })
     {
@@ -709,6 +749,17 @@ foreach (var (call, shape, member) in new[] {
         Check(result is { Status: TurnStatus.Unknown, DiagnosticCode: GrokAcp.ToolCall } && took.Elapsed < TimeSpan.FromSeconds(3),
             $"a forbidden request whose id is not valid UTF-16 ends the turn at once as Unknown, {(answers ? "with an answer" : "with nothing")} behind it ({result.Status}, {took.Elapsed.TotalSeconds:0.0} s)");
     }
+}
+// A turn that gives up on an answer leaves no failed task behind.
+{
+    int unobserved = 0;
+    EventHandler<UnobservedTaskExceptionEventArgs> count = (_, _) => Interlocked.Increment(ref unobserved);
+    TaskScheduler.UnobservedTaskException += count;
+    await Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) == "initialize" ? L(ToolCallUpdate()) : []));
+    using (var stop = new CancellationTokenSource(100)) await Run(Script(_ => []), stop.Token);
+    for (int i = 0; i < 5; i++) { GC.Collect(); GC.WaitForPendingFinalizers(); await Task.Delay(20); }
+    TaskScheduler.UnobservedTaskException -= count;
+    Check(unobserved == 0, $"no failed task is left behind when the agent never answers ({unobserved})");
 }
 // The rules were broken before the setup failed for another reason. That comes first.
 {

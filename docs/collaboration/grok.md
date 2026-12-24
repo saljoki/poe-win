@@ -91,7 +91,7 @@ Before launch, `GrokLaunch.Prepare` checks three things in order:
 1. `initialize` with `protocolVersion` 1 and client capabilities that offer no file system and no terminal. Another protocol version is refused.
 2. `session/new` with the turn directory and **no MCP servers**. One fresh session per turn; its ID never leaves the transcript.
 3. **Model:** `session/new` must offer exactly one `model` config option. The client then selects the pinned model with `session/set_config_option` (`configId: "model"`), and the complete option list returned must report it as current. Otherwise the turn fails before any prompt is sent: `grok.setup.model-unverifiable` or `grok.setup.model-mismatch`. An earlier interactive `/model` observation is never relied on. [Session config options](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/15-agent-mode.md#session-config-options)
-4. `session/prompt` with the rendered room prompt as one text block. The answer is the concatenated `agent_message_chunk` text from `session/update` between the prompt and its answer. Text before or after that, such as a notice at the start, is dropped. So is a line that the client had begun to read when it sent the prompt. ACP does not say which prompt a chunk belongs to, so a notice that arrives later than that cannot be told from the answer.
+4. `session/prompt` with the rendered room prompt as one text block. The answer is the concatenated `agent_message_chunk` text from `session/update` between the prompt and its answer. Text before or after that, such as a notice at the start, is dropped. So is whatever the client had read when it sent the prompt, in whole or in part. ACP does not say which prompt a chunk belongs to, so a notice that arrives later than that cannot be told from the answer.
 
 | Event | Outcome |
 | --- | --- |
@@ -100,15 +100,15 @@ Before launch, `GrokLaunch.Prepare` checks three things in order:
 | An answer that is not valid UTF-16 | Failed `grok.answer-invalid` |
 | Streamed text past 16,384 UTF-16 units (which can never pass) | Buffering stops; the client sends `session/cancel` once; the turn fails `grok.answer-too-large` |
 | `max_tokens` / `max_turn_requests` / `refusal` | Failed (`grok.turn-limit`, `grok.refusal`) |
-| `cancelled` that this client did not ask for, or an unknown stop reason | Unknown |
+| `cancelled` that this client did not ask for, or an unknown stop reason | Unknown. After a tool or protocol violation too, with that row's code |
 | Any `session/request_permission` | Answered `reject_once` (or cancelled if none is offered), then `session/cancel`; the turn fails `provider.tool_call` |
 | Any `tool_call` update | The turn fails `provider.tool_call` and the client sends `session/cancel` at once |
 | `fs/*`, `terminal/*` or any other agent request | Refused with JSON-RPC `-32601`; the turn fails `provider.tool_call` |
 | An update for another session, or one before `session/new` is answered | Failed `grok.foreign-session`. An update right behind that answer already belongs to the session |
-| Auth or usage-limit errors | AuthRequired `grok.auth` / UsageLimited `grok.usage-limit`, classified without echoing the message; one prompt, no retry, no other billing route |
+| Auth or usage-limit errors | AuthRequired `grok.auth` / UsageLimited `grok.usage-limit`, classified by the error's message, its `data` and the ACP code `-32003` (quota exceeded), without echoing any of them. One that names both a limit and the sign-in is a limit. One prompt, no retry, no other billing route |
 | Malformed output, an over-long line, a repeated key or a string that is not valid UTF-16 in what this client reads, or end of stream | Before the prompt: Failed. After the prompt: Unknown. Either at once, also when it is in an answer to one of this client's own calls |
 | A `result` that is not an object, or a `protocolVersion` that is not exactly the integer 1 | `initialize` / `session/new`: Failed `grok.setup.protocol-version` / `grok.setup.session`. `session/prompt`: Unknown `grok.unknown-stop`. Never an exception |
-| An agent that has not stopped 5 s after a `session/cancel` for any row above | The turn ends Unknown with that row's code |
+| An agent that has not stopped 5 s after a `session/cancel` for any row above | The turn ends Unknown with that row's code. A host cancellation in that time starts the 5 s anew |
 | A usage limit that answers the prompt after a tool or protocol violation above | Unknown with that row's code, so that the seat is held, whether or not the host cancelled as well |
 | Host cancellation before the prompt | Cancelled, and no prompt is sent, also if the last setup answer is already in. Once the prompt is being written, the next row applies. The client first waits up to 2 s for the answer to its open setup call: if that names a usage limit, the turn is UsageLimited `grok.usage-limit` |
 | Host cancellation after the prompt | `session/cancel`. An agent that confirms it with `cancelled` (an object result, no error) is Cancelled. So is one whose turn had meanwhile ended by itself (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`); a late answer is dropped. An error that names a usage limit is UsageLimited `grok.usage-limit`, so that the adapter records the hold. Any other reply, or none within 5 s, is Unknown `grok.cancel-unconfirmed` |
@@ -116,8 +116,8 @@ Before launch, `GrokLaunch.Prepare` checks three things in order:
 | Host cancellation when the answer to the prompt had already been read | The answer decides, as without a cancellation |
 | Host cancellation, or end of stream, after a tool or protocol violation | The violation's code is kept: Failed if the stop was confirmed or came before the prompt, Unknown otherwise. Never Cancelled. A usage limit that answers a setup call is still UsageLimited |
 | A tool or protocol violation before the prompt is sent | No prompt is sent. The client waits at most 2 s for the answer to its open setup call. The turn is Failed with the violation's code, also when that answer would have been refused by itself. Only an answer that is an error decides instead, as above, so a usage limit still holds the seat |
-| A tool or protocol violation by an agent that has already gone, or that reads nothing more | The client reads on without waiting for the agent to take its refusals, of which at most 16 wait at a time. The rest of what the agent said decides as above. An answer to the prompt leaves the turn Failed. A usage limit leaves it Unknown |
-| `cancelled` while the client's request to stop is still on its way to the agent | It counts as asked for once the request has been written. The client waits up to 2 s for that. A request that came only after the `cancelled` was read does not count |
+| A tool or protocol violation by an agent that has already gone, or that reads nothing more | The client reads on without waiting for the agent to take its refusals, of which at most 16 wait at a time. The rest of what the agent said decides as above. An answer that says that the turn is over, or an error, leaves the turn Failed. A usage limit, or anything else, leaves it Unknown |
+| `cancelled` while the client's request to stop is still on its way to the agent | It counts as asked for once the request has been written. The client waits up to 2 s for that. A request that came only after the client had read the start of the `cancelled` does not count |
 
 ## Adapter (`GrokAdapter`)
 
@@ -292,7 +292,7 @@ Open a PR that sets `GrokClientPin.Pinned` to the candidate's `pinSource`, with 
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 485 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
+`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 503 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
 - the launch vector and environment, the handshake and setup refusals;
 - usage and stop reasons, permission and tool refusals, foreign sessions, Unknown after the prompt and cancellation;
 - the adapter gates and the usage-limit hold;
