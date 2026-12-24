@@ -360,8 +360,8 @@ exit 0
     }
     function Show-Holds([string]$Folder) { @(Get-ChildItem -Recurse -LiteralPath $Folder | ForEach-Object { "$([IO.Path]::GetRelativePath($Folder,$_.FullName))$(if (-not $_.PSIsContainer) { '='+[IO.File]::ReadAllText($_.FullName) })" } | Sort-Object) -join ',' }
     # Runs those statements and returns the refusal, if any.
-    function Enrol-Holds([string]$Root,[string]$To,[switch]$Move) {
-        try { & $moveScript $roomSeats $moveSteps $mover $Root $To -MoveSeatHolds:$Move 6>$null } catch { return $_.Exception.Message }
+    function Enrol-Holds([string]$Root,[string]$To,[switch]$Move,[string]$Image=$mover) {
+        try { & $moveScript $roomSeats $moveSteps $Image $Root $To -MoveSeatHolds:$Move 6>$null } catch { return $_.Exception.Message }
     }
     function Names([string]$Root) { @([IO.Directory]::GetDirectories("$Root/PoeWin") | ForEach-Object { [IO.Path]::GetFileName($_) -replace '(new|moved)-.*','$1' } | Sort-Object) -join ' ' }
     $stops=@(@(1..3 | ForEach-Object { ,@($moveSteps,$_) }) + @(3..6 | ForEach-Object { ,@($mover,$_) }) +
@@ -388,6 +388,12 @@ exit 0
         $copy="$root-$hostSid"; [IO.File]::WriteAllText("$copy/PoeWin/seat-holds/$clear",'held later')
         Check (-not (Enrol-Holds $copy $third -Move) -and [IO.File]::ReadAllText("$copy/PoeWin/seat-holds/$clear") -ceq 'held later') "usage holds: after a move that was interrupted at $names a later one takes the newest records"
     }
+    # A copy that fails after its first record, for example on a full disk, must not pass for a complete one.
+    $part=Join-Path $holdTmp 'part.ps1'; [IO.File]::WriteAllLines($part,[string[]]([IO.File]::ReadAllLines($mover)[0..3]+'exit 1'))
+    $root=New-Holds 'part'; $refusal=Enrol-Holds $root $hostSid -Move -Image $part
+    Check ($refusal -like '*(exit 1)*' -and (Names $root) -ceq 'seat-holds.new seat-holds.old' -and (Show-Holds "$root/PoeWin/seat-holds.old") -ceq "$records$someone" -and
+        @([IO.Directory]::GetFiles("$root/PoeWin",'*.hold.json','AllDirectories')).Count -eq 3) 'usage holds: a copy that fails part way is not named seat-holds.ready and leaves every original record'
+    Check (-not (Enrol-Holds $root $hostSid -Move) -and (Show-Holds "$root/PoeWin/seat-holds") -ceq "$records$hostSid") 'usage holds: the move after a copy that failed part way has every record'
     $states=@($states.Values | Sort-Object -Unique) -join ', '
     Check ($states -ceq 'seat-holds, seat-holds seat-holds.moved, seat-holds seat-holds.new, seat-holds.moved seat-holds.ready, seat-holds.new seat-holds.old, seat-holds.old seat-holds.ready') "usage holds: those are all the states of a move ($states)"
 } finally {
