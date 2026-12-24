@@ -93,7 +93,7 @@ Press Ctrl+C or Ctrl+Break in the host's window. Every profile stops in the same
 
 1. The host starts no new turn and cancels the turn in flight at once. It records that turn as Cancelled and pauses the room with `hostStopped`. A provider returning Unknown pauses it with `turnUnknown`, also when the host is stopping or a deadline has passed. That turn is recorded as Unknown with the provider's diagnostic, such as `runtime.cleanup_unverified`.
 2. It closes the dashboard's connections. A connection that is still open after five seconds is dropped.
-3. It pauses a room that is still running between turns. If the room is over, because its last turn is recorded or its time has run out, it completes the room instead. There is then nothing to resume.
+3. It pauses a room that is still running between turns. If the room is over, because its last turn is recorded or its time has run out, it completes the room instead. An Alpha room is also over if a turn failed and the discussion cannot go on. There is then nothing to resume.
 
 If the database is busy, the host tries to write a turn's outcome or a pause again until the time runs out. A refusal that cannot change ends the stop at once. The host has 30 seconds for all of this, the .NET default.
 
@@ -115,7 +115,7 @@ Closing the window, `Stop-Process`, signing out and restarting Windows end the p
 After an unclean stop, or after the process was ended at once, the next start does this:
 
 - A turn without an outcome is recorded as Unknown with `recoveredUnknown`, and its room is paused unless it was cancelled. In the Alpha profile this also [holds the agent's account](alpha-host.md#dashboard-contract).
-- In the two-seat pilot, a room that was still running between turns continues without being asked, and the time the host was down counts against its budget. In the Alpha profile that room is paused with `hostStopped`, or completed if its last turn is recorded or its deadline has passed.
+- In the two-seat pilot, a room that was still running between turns continues without being asked, and the time the host was down counts against its budget. In the Alpha profile that room is paused with `hostStopped`, or completed if it is over.
 
 ## Rollback
 

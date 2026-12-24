@@ -56,7 +56,7 @@ It holds no handle to the coordinator, the log or another agent. An agent can on
   - operator cancel.
 
   Stopping or cancelling cancels all queued work.
-- **Host stop and start (Alpha profile).** A host stop, and the start after a stop that recorded nothing, pause a running room with `peer.hostStopped`. If one of the stop criteria above is met already, they stop the room with that reason instead, as the next step would. A room with its synthesis is therefore completed, and it does not keep the host's only slot.
+- **Host stop and start (Alpha profile).** A host stop, and the start after a stop that recorded nothing, pause a running room with `peer.hostStopped`. If one of the stop criteria above is met already, they stop the room with that reason instead, as the next step would. A room with its synthesis is therefore completed, and it does not keep the host's only slot. A stop that ends a turn always pauses the room, also if the deadline passed or the work budget ran out during that turn.
 - **Pause, resume and cancel.**
   - A pause or cancel recorded while a claim is open marks that claim interrupted, durably (folded from the log), so a resume or restart cannot un-interrupt it.
   - Only a stop the coordinator itself confirmed (the adapter observed cancellation) returns the item to the queue, because it committed nothing. A host stop (the caller's token) is confirmed the same way.
