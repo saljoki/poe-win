@@ -156,7 +156,7 @@ This is a separate, owner-approved step. Offline success is not live acceptance.
 
 ## C07 read gateway
 
-The first live Rooms pilot grants zero external tools. The C07 assembly references `Poe.Contracts` v1 and provides an in-memory read gateway. It exposes no process, filesystem reader, listener, account, credential or effect executor. C11 can connect a synthetic `McpPeer` to a `ReadGateway` backed by `FixtureCatalog`. Run `dotnet run --project tests/Poe.Tools.Mcp.Tests -c Release` to exercise that configuration.
+The first live Rooms pilot grants zero external tools. The C07 assembly references `Poe.Contracts` v1 and provides an in-memory read gateway. It exposes no process, filesystem reader, listener, account, credential or effect executor. C11 can connect a synthetic `McpPeer` to a `ReadGateway` backed by `FixtureCatalog`. Run `dotnet run --project tests/Poe.Tools.Mcp.Tests -c Release` to exercise that configuration. A peer takes its tools through `IMcpTools`. `ToolHost` only ever makes one over a `ReadGateway`; the other implementation is the [GitHub front end](github-agent-identity.md#front-end-for-agents), which has no part in Rooms.
 
 | Tool | Argument | Data available |
 | --- | --- | --- |
@@ -167,9 +167,9 @@ The first live Rooms pilot grants zero external tools. The C07 assembly referenc
 
 ## MCP compatibility
 
-The peer supports initialize, the initialized notification, ping, tools/list, tools/call, optional request metadata, cursor-based discovery, correlated error replies and cancellation notifications. It negotiates 2025-11-25 or 2025-06-18; see [Client compatibility](#client-compatibility-c16-acceptance) for the rules, the official clients and the 2026-07-28 probe. Unknown notifications have no response. Both the cancellation notification and the cancelled request finish silently. Cancellation ends only the matching waiter. Other waiters can still collect the original read.
+The peer supports initialize, the initialized notification, ping, tools/list, tools/call, optional request metadata, cursor-based discovery, correlated error replies and cancellation notifications. It negotiates 2025-11-25 or 2025-06-18; see [Client compatibility](#client-compatibility-c16-acceptance) for the rules, the official clients and the 2026-07-28 probe. Unknown notifications have no response. Both the cancellation notification and the cancelled request finish silently. Cancellation ends only the matching waiter. Other waiters can still collect the original read. What it means for a write is in the [GitHub front end's limits](github-agent-identity.md#front-end-for-agents). An `id` that is not valid text is refused as an invalid request, with a null `id` in the answer.
 
-Frames are limited to 8 KiB. The gateway accepts exactly one named nonempty string, at most **256 UTF-8 bytes** with no control characters. The tool schema documents the byte limit because JSON Schema's maxLength counts characters. Metadata and notification content grant no authority. The output ceiling of 4 KiB includes the truncation notice. Returned text is untrusted data. Audits include actor, room, an allowlisted tool name or a fixed placeholder, and an outcome code.
+The rest of this section is about the read gateway. Frames are limited to 8 KiB. The gateway accepts exactly one named nonempty string, at most **256 UTF-8 bytes** with no control characters. The tool schema documents the byte limit because JSON Schema's maxLength counts characters. Metadata and notification content grant no authority. The output ceiling of 4 KiB includes the truncation notice. Returned text is untrusted data. Audits include actor, room, an allowlisted tool name or a fixed placeholder, and an outcome code.
 
 ## Authorization, budget and replay
 

@@ -8,7 +8,8 @@ namespace Poe.GitHub.Identity;
 // encodes a secret on purpose is out of its reach, as for the other credential scans in this repository.
 internal static class TextRules
 {
-    internal const int MaxTitle = 256, MaxText = 32 * 1024, MaxInbound = 16 * 1024;
+    // What one agent may write, another can read whole, with the marker that Mark puts under it.
+    internal const int MaxTitle = 256, MaxText = 32 * 1024, MaxInbound = MaxText + 64;
     const string MarkerName = "poe-gh-op";
     internal const string Withheld = "[withheld: credential-like text]";
 
@@ -49,15 +50,17 @@ internal static class TextRules
     }
 
     // Untrusted text for a reader: bounded, printable, and withheld altogether when it looks like it holds a credential.
-    public static string Inbound(string? text)
+    // Sets cut when the reader does not get all of it, and otherwise leaves it alone.
+    public static string Inbound(string? text, ref bool cut)
     {
         if (string.IsNullOrEmpty(text)) return "";
         if (LooksSecret(text)) return Withheld;
         var clean = new StringBuilder(Math.Min(text.Length, MaxInbound));
         foreach (var rune in text.EnumerateRunes())
         {
-            if (clean.Length + rune.Utf16SequenceLength > MaxInbound) break;
-            if (!Hidden(rune)) clean.Append(rune.ToString());
+            if (Hidden(rune)) continue;
+            if (clean.Length + rune.Utf16SequenceLength > MaxInbound) { cut = true; break; }
+            clean.Append(rune.ToString());
         }
         return clean.ToString();
     }

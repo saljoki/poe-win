@@ -266,8 +266,9 @@ internal sealed class GitHubApi(HttpMessageHandler transport, TimeSpan timeout, 
         int status = (int)response.StatusCode;
         if (status is 403 or 429 && await HoldAsync(response, status, cancellation).ConfigureAwait(false) is { } until)
         {
-            held[agent.AgentId] = until;
-            return new(Codes.RateLimited, retryAfterUtc: until);
+            // Another request of the agent's may have been told to wait longer. That still stands.
+            var later = held.AddOrUpdate(agent.AgentId, until, (_, before) => before > until ? before : until);
+            return new(Codes.RateLimited, retryAfterUtc: later);
         }
         if (status == 401) OnUnauthorised(agent.AgentId);
         return status switch

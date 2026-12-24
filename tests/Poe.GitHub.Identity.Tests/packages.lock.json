@@ -56,6 +56,20 @@
           "Microsoft.Data.Sqlite": "[10.0.15, )",
           "Poe.Contracts": "[1.0.0, )"
         }
+      },
+      "poe.github.identity.mcp": {
+        "type": "Project",
+        "dependencies": {
+          "Poe.Contracts": "[1.0.0, )",
+          "Poe.GitHub.Identity": "[1.0.0, )",
+          "Poe.Tools.Mcp": "[1.0.0, )"
+        }
+      },
+      "poe.tools.mcp": {
+        "type": "Project",
+        "dependencies": {
+          "Poe.Contracts": "[1.0.0, )"
+        }
       }
     }
   }

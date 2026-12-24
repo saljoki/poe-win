@@ -6,12 +6,24 @@ using Poe.Contracts;
 namespace Poe.GitHub.Identity;
 
 public sealed record PullRequestView(int Number, bool Open, bool Draft, bool Merged, DateTimeOffset CreatedUtc, DateTimeOffset? MergedUtc,
-    string HeadBranch, string HeadSha, string BaseBranch, long? AuthorId, Guid? AuthorAgentId, string UntrustedTitle, string UntrustedBody);
+    string HeadBranch, string HeadSha, string BaseBranch, long? AuthorId, Guid? AuthorAgentId, string UntrustedTitle, string UntrustedBody)
+{
+    // GitHub has more of the title, the body or a branch name than is given here.
+    public bool TextCut { get; init; }
+}
 public sealed record ReviewView(long Id, long? ReviewerId, Guid? ReviewerAgentId, string State, string? CommitSha, bool OnCurrentHead,
-    DateTimeOffset SubmittedUtc, string UntrustedBody);
+    DateTimeOffset SubmittedUtc, string UntrustedBody)
+{
+    public bool TextCut { get; init; }
+}
 public sealed record PullReviews(int Number, string HeadSha, ImmutableArray<ReviewView> Reviews);
 // Complete is false when GitHub has more checks than one page shows, so nobody reads a partial list as a pass.
 public sealed record PullStatus(int Number, string HeadSha, bool Open, bool Draft, bool Merged, int Checks, int Passed, int Failed, int Pending, bool Complete);
+// PullRequest is the one assigned, or the one opened under the assignment. Null when there is none yet.
+public sealed record AssignedWork(Assignment Assignment, int? PullRequest, BotCommitIdentity CommitAs);
+
+// Marks a transport that cannot reach GitHub. It is internal, so that only the tests can write one.
+internal interface IOfflineTransport;
 
 // Performs a short, fixed list of GitHub actions for enrolled agents, each under its own app, and hands out no credential.
 // The host authenticates the Caller before calling, as for the other modules here; a Caller is an identity, not a proof.
@@ -51,8 +63,11 @@ public sealed class GitHubIdentityBroker : IDisposable
         options.Validate();
         if (!GitHubApi.Acceptable(transport))
             throw new ArgumentException("The transport must not follow redirects, keep cookies or add credentials.", nameof(transport));
-        return new(options, IdentityStore.Open(storePath, clock.GetUtcNow()), keys, transport, clock);
+        return new(options, IdentityStore.Open(storePath, clock.GetUtcNow()), keys, transport, clock) { Offline = transport is IOfflineTransport };
     }
+
+    // True only for a marked stand-in. Any other transport may reach GitHub, whatever it looks like.
+    public bool Offline { get; private init; }
 
     // The transport for live use: no redirects, cookies or ambient credentials.
     public static HttpMessageHandler CreateLiveTransport() => GitHubApi.LiveHandler();
@@ -166,13 +181,22 @@ public sealed class GitHubIdentityBroker : IDisposable
 
     // Looks on GitHub for a write whose result was lost. It only reads.
     public Task<BrokerResult<OperationReceipt>> ReconcileAsync(Caller agent, string operationId, CancellationToken cancellation = default) =>
+        LookAsync(agent, null, operationId, cancellation);
+
+    // The same, for the writes of one assignment only.
+    public Task<BrokerResult<OperationReceipt>> ReconcileAsync(Caller agent, Guid assignmentId, string operationId, CancellationToken cancellation = default) =>
+        LookAsync(agent, assignmentId, operationId, cancellation);
+
+    Task<BrokerResult<OperationReceipt>> LookAsync(Caller agent, Guid? assignmentId, string operationId, CancellationToken cancellation) =>
         AsAgent<OperationReceipt>("reconcile", agent, null, async enrolment =>
         {
             var gate = Writer(enrolment.AgentId);
             await gate.WaitAsync(cancellation).ConfigureAwait(false);
             try
             {
-                if (operationId is null || store!.Get(operationId) is not { } op || op.AgentId != enrolment.AgentId) throw new Refusal(Codes.OperationUnknownId);
+                NotRevoked(enrolment.AgentId);
+                if (operationId is null || store!.Get(operationId) is not { } op || op.AgentId != enrolment.AgentId ||
+                    assignmentId is { } only && op.AssignmentId != only) throw new Refusal(Codes.OperationUnknownId);
                 return await SettledAsync(enrolment, op, cancellation).ConfigureAwait(false);
             }
             finally { gate.Release(); }
@@ -189,14 +213,24 @@ public sealed class GitHubIdentityBroker : IDisposable
 
     // ---- Agents: reads, always of the enrolled repository ----
 
+    // What the agent was given to do, for as long as it may do it. Only the store is read.
+    public Task<BrokerResult<AssignedWork>> ReadAssignmentAsync(Caller agent, Guid assignmentId, string approvalDigest, CancellationToken cancellation = default) =>
+        AsAgent("read_assignment", agent, null, enrolment =>
+        {
+            var assignment = Given(enrolment, assignmentId, approvalDigest);
+            store!.Live(assignmentId, enrolment.AgentId, Now);
+            return Task.FromResult(Done(new AssignedWork(assignment, assignment.PullRequest ?? store.PullOf(assignmentId), BotCommitIdentity.For(enrolment))));
+        }, cancellation);
+
     public Task<BrokerResult<PullRequestView>> ReadPullRequestAsync(Caller agent, int number, CancellationToken cancellation = default) =>
         AsAgent("read_pull", agent, PullTarget(number), async enrolment =>
         {
             var token = await tokens!.AcquireAsync(enrolment, PermissionSet.Of("pull_requests:read"), cancellation).ConfigureAwait(false);
             var pull = await api!.PullAsync(enrolment, token, Positive(number), cancellation).ConfigureAwait(false);
+            bool cut = false;
             return Done(new PullRequestView(pull.Number, pull.Open, pull.Draft, pull.MergedUtc is not null, pull.CreatedUtc, pull.MergedUtc,
-                TextRules.Inbound(pull.HeadBranch), pull.HeadSha, TextRules.Inbound(pull.BaseBranch), pull.Author?.Id, AgentOf(pull.Author, store!.Bots()),
-                TextRules.Inbound(pull.Title), TextRules.Inbound(pull.Body)));
+                TextRules.Inbound(pull.HeadBranch, ref cut), pull.HeadSha, TextRules.Inbound(pull.BaseBranch, ref cut), pull.Author?.Id,
+                AgentOf(pull.Author, store!.Bots()), TextRules.Inbound(pull.Title, ref cut), TextRules.Inbound(pull.Body, ref cut)) { TextCut = cut });
         }, cancellation);
 
     public Task<BrokerResult<PullReviews>> ReadReviewsAsync(Caller agent, int number, CancellationToken cancellation = default) =>
@@ -206,8 +240,12 @@ public sealed class GitHubIdentityBroker : IDisposable
             var pull = await api!.PullAsync(enrolment, token, Positive(number), cancellation).ConfigureAwait(false);
             var bots = store!.Bots();
             var reviews = await api.ReviewsAsync(enrolment, token, number, cancellation).ConfigureAwait(false);
-            ReviewView View(Review r) => new(r.Id, r.Author?.Id, AgentOf(r.Author, bots), TextRules.Inbound(r.State), r.Commit,
-                r.Commit == pull.HeadSha, r.SubmittedUtc!.Value, TextRules.Inbound(r.Body));
+            ReviewView View(Review r)
+            {
+                bool cut = false;
+                return new(r.Id, r.Author?.Id, AgentOf(r.Author, bots), TextRules.Inbound(r.State, ref cut), r.Commit,
+                    r.Commit == pull.HeadSha, r.SubmittedUtc!.Value, TextRules.Inbound(r.Body, ref cut)) { TextCut = cut };
+            }
             return Done(new PullReviews(number, pull.HeadSha, [.. reviews.Where(r => r.SubmittedUtc is not null).Select(View)]));
         }, cancellation);
 
@@ -244,32 +282,31 @@ public sealed class GitHubIdentityBroker : IDisposable
             await gate.WaitAsync(cancellation).ConfigureAwait(false);
             try
             {
-                if (store!.Find(wanted) is not { } found) throw new Refusal(Codes.AssignmentUnknown);
-                if (found.Assignment.AgentId != enrolment.AgentId) throw new Refusal(Codes.WrongAgent);
-                if (!Digest.Same(approvalDigest, found.Assignment.Digest)) throw new Refusal(Codes.ApprovalMismatch);
-                var operation = describe(found.Assignment, enrolment);
+                NotRevoked(enrolment.AgentId);
+                var assignment = Given(enrolment, wanted, approvalDigest);
+                var operation = describe(assignment, enrolment);
                 string id = operation.Id(wanted);
 
                 // The same request again is answered from the record, or by looking on GitHub. Neither writes anything, so
                 // neither needs the assignment to be live still.
-                var earlier = store.Get(id);
+                var earlier = store!.Get(id);
                 if (earlier is not null && earlier.State != OperationState.NotPerformed)
-                    return await SettledAsync(enrolment, earlier, cancellation).ConfigureAwait(false);
+                    return await SettledAsync(enrolment, earlier, cancellation).ConfigureAwait(false) with { Repeated = true };
 
                 store.Live(wanted, enrolment.AgentId, Now);
-                store.Free(found.Assignment, operation);
+                store.Free(assignment, operation);
                 var token = await tokens!.AcquireAsync(enrolment, Operation.Needs(operation.Kind), cancellation).ConfigureAwait(false);
                 // Look once more for an attempt that was given up: it may have arrived late.
                 foreach (var attempt in store.GivenUp(enrolment.AgentId, operation))
                     if (await FindAsync(enrolment, token, attempt, cancellation).ConfigureAwait(false) is { } late)
                     {
                         var settled = await CheckHeadAsync(enrolment, Settle(attempt, late), token).ConfigureAwait(false);
-                        return attempt.Id == id ? Answer(settled) : throw new Refusal(Codes.OperationConflict);
+                        return attempt.Id == id ? Answer(settled) with { Repeated = true } : throw new Refusal(Codes.OperationConflict);
                     }
                 int? builds = await CheckAsync(enrolment, token, operation, cancellation).ConfigureAwait(false);
                 cancellation.ThrowIfCancellationRequested();
 
-                store.Begin(id, found.Assignment, operation, builds, Now);
+                store.Begin(id, assignment, operation, builds, Now);
                 // From here the caller can no longer cancel: stopping halfway would leave a result nobody knows.
                 try { return await SendAsync(enrolment, token, id, operation).ConfigureAwait(false); }
                 catch (Exception)
@@ -281,6 +318,15 @@ public sealed class GitHubIdentityBroker : IDisposable
             }
             finally { gate.Release(); }
         }, cancellation);
+
+    // The assignment, if it is this agent's and exactly what the owner approved.
+    Assignment Given(Enrolment agent, Guid assignmentId, string? approvalDigest)
+    {
+        if (store!.Find(assignmentId) is not { } found) throw new Refusal(Codes.AssignmentUnknown);
+        if (found.Assignment.AgentId != agent.AgentId) throw new Refusal(Codes.WrongAgent);
+        if (!Digest.Same(approvalDigest, found.Assignment.Digest)) throw new Refusal(Codes.ApprovalMismatch);
+        return found.Assignment;
+    }
 
     // What must be true on GitHub before the write. For a review, returns how many build assignments the answer covers, so
     // that one given in the meantime is noticed.
@@ -354,8 +400,16 @@ public sealed class GitHubIdentityBroker : IDisposable
         return Answer(await CheckHeadAsync(agent, Settle(store!.Get(id)!, effect), token).ConfigureAwait(false));
     }
 
-    // An operation already on record: its result, or for one without a result, what GitHub shows.
+    // An operation already on record, unless the agent was revoked while GitHub was asked. What was found stays recorded.
     async Task<BrokerResult<OperationReceipt>> SettledAsync(Enrolment agent, StoredOperation op, CancellationToken cancellation)
+    {
+        var answer = await FoundAsync(agent, op, cancellation).ConfigureAwait(false);
+        NotRevoked(agent.AgentId);
+        return answer;
+    }
+
+    // Its result, or for an operation without one, what GitHub shows.
+    async Task<BrokerResult<OperationReceipt>> FoundAsync(Enrolment agent, StoredOperation op, CancellationToken cancellation)
     {
         if (op.State == OperationState.Done) return Answer(await CheckHeadAsync(agent, op, null).ConfigureAwait(false));
         if (op.State is not (OperationState.Intended or OperationState.Unknown)) return Answer(op);
@@ -476,6 +530,13 @@ public sealed class GitHubIdentityBroker : IDisposable
             OperationState.Intended or OperationState.Unknown => new(BrokerStatus.Unknown, Codes.OperationUnknown, receipt, retryAfter),
             _ => new(BrokerStatus.Refused, op.Code, receipt, retryAfter)
         };
+    }
+
+    // Asked again after each wait: for the agent's turn and for GitHub. An agent enrolled again meanwhile may go on: its old writes are still
+    // its own, and a new one needs an assignment for the new enrolment.
+    void NotRevoked(Guid agent)
+    {
+        if (store!.Current(agent) is not { Revoked: false }) throw new Refusal(Codes.Revoked);
     }
 
     SemaphoreSlim Writer(Guid agent) => writers.GetOrAdd(agent, _ => new(1, 1));
