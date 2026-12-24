@@ -132,6 +132,11 @@ internal static partial class TransportChecks
                 bool linked = false;
                 try { TransportCursor.Open(link, ChatChannel.Telegram, "rooms-telegram").Dispose(); } catch (IOException) { linked = true; }
                 check(linked, "Transport/cursor: a linked cursor file is refused");
+                string absent = Path.Combine(dir, "absent.cursor"), dangling = Path.Combine(dir, "dangling.cursor");
+                File.CreateSymbolicLink(dangling, absent);
+                linked = false;
+                try { TransportCursor.Open(dangling, ChatChannel.Telegram, "rooms-telegram").Dispose(); } catch (IOException) { linked = true; }
+                check(linked && !File.Exists(absent), "Transport/cursor: a link to a missing file is refused and creates nothing");
                 string linkedDir = Path.Combine(dir, "linked-dir");
                 Directory.CreateSymbolicLink(linkedDir, dir);
                 linked = false;

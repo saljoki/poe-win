@@ -276,6 +276,16 @@ internal static partial class TransportChecks
                     check(Refused(() => TransportCursor.Delete(outside)), lane + ": a cursor that a transport still holds is not removed");
                 File.SetAttributes(outside, FileAttributes.ReadOnly);
                 check(TransportCursor.Delete(outside) && !File.Exists(outside), lane + ": a read-only cursor is removed");
+                // Opening, as if the folder had become a link after the first checks. A junction needs no privilege.
+                string junction = Path.Combine(dir, "junction");
+                using (var made = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/d", "/c", "mklink", "/J", junction, state]) { UseShellExecute = false, RedirectStandardOutput = true })!)
+                { made.StandardOutput.ReadToEnd(); made.WaitForExit(); }
+                File.WriteAllBytes(inside, []);
+                check(Directory.Exists(junction) && Refused(() => TransportCursor.OpenHeld(Path.Combine(junction, "telegram.cursor")).Dispose()) && new FileInfo(inside).Length == 0,
+                    lane + ": a cursor reached through a linked folder is not opened or changed");
+                using (TransportCursor.OpenHeld(inside))
+                    check(Refused(() => TransportCursor.OpenHeld(inside).Dispose()), lane + ": a cursor opened by its handle is held by one transport");
+                Directory.Delete(junction);
             }
         }
         finally { Directory.Delete(dir, true); }
