@@ -27,6 +27,8 @@ public sealed class RecordedPolicyEngine(IPolicyEngine inner, SqlitePolicyDecisi
     public PolicyEvaluation AuthorizeExport(ExportAuthorizationRequest request) => Record(PolicyDecisionKind.Export,
         request?.Caller, request?.StoredOrigin?.RoomId, request?.StoredOrigin?.TurnId, request?.AgentPin?.AgentId, () => inner.AuthorizeExport(request!));
     public PolicyEvaluation AuthorizeEgress(EgressAuthorizationRequest request) => AuthorizeEgress(request, null);
+    // recorded must be this engine's own earlier answer to the same question about the same turn, or a permission could go
+    // unrecorded. The same holds for VerifyApproval.
     public PolicyEvaluation AuthorizeEgress(EgressAuthorizationRequest request, PolicyEvaluation? recorded) => Record(PolicyDecisionKind.Egress,
         request?.Caller, request?.RoomId, request?.TurnId, request?.AgentPin?.AgentId, () => inner.AuthorizeEgress(request!), recorded);
 
