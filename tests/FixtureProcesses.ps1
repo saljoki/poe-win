@@ -10,3 +10,13 @@ function Get-FixtureProcesses([string]$Executable,[string]$RunId) {
     })
     if ($child.Count -eq 1) { [pscustomobject]@{Parent=$fixture[0].ProcessId; Child=$child[0].ProcessId} }
 }
+
+# RunStore appends to the ledger before rendering the dashboard and releasing
+# supervisor.lock. Wait for this invocation to finish before reading or starting
+# another task. Scheduler timestamps have only second precision.
+function Test-FixtureTaskComplete([string]$Name, [datetime]$Since) {
+    $task = Get-ScheduledTask -TaskName $Name -TaskPath '\'
+    if ($task.State -ne 'Ready') { return $false }
+    $info = Get-ScheduledTaskInfo -TaskName $Name -TaskPath '\'
+    return $info.LastRunTime -ge $Since.AddSeconds(-1) -and $info.LastTaskResult -eq 0
+}

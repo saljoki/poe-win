@@ -23,6 +23,30 @@ foreach ($result in @(0,1)) {
 }
 Write-Output 'PASS sampled scheduler transitions preserve genuine task completion and failure'
 
+# A completed ledger entry may already be visible while recovery still owns the supervisor lock.
+& {
+    . (Join-Path $PSScriptRoot FixtureProcesses.ps1)
+    $since = [datetime]::new(2026,1,1,12,0,0,500)
+    $task = @{ State='Running' }
+    $info = @{ LastRunTime=$since.Date.AddHours(12); LastTaskResult=0 }
+    function Get-ScheduledTask($TaskName,$TaskPath) { $task }
+    function Get-ScheduledTaskInfo($TaskName,$TaskPath) { $info }
+    foreach ($taskState in 'Running','Queued','Disabled') {
+        $task.State = $taskState
+        if (Test-FixtureTaskComplete PoeWin-Recover $since) { throw "Accepted $taskState recovery" }
+    }
+    $task.State = 'Ready'
+    if (!(Test-FixtureTaskComplete PoeWin-Recover $since)) { throw 'Did not accept current recovery with a whole-second start time' }
+    foreach ($result in 1,0x41301,0x41303) {
+        $info.LastTaskResult = $result
+        if (Test-FixtureTaskComplete PoeWin-Recover $since) { throw "Accepted unsuccessful recovery result $result" }
+    }
+    $info.LastTaskResult = 0
+    $info.LastRunTime = $since.AddMinutes(-5)
+    if (Test-FixtureTaskComplete PoeWin-Recover $since) { throw 'Accepted recovery from a previous boot' }
+}
+Write-Output 'PASS release proof waits for this boot and a completed successful task'
+
 function New-ScheduledTaskAction($Execute,$Argument) { @{Execute=$Execute;Argument=$Argument} }
 function New-ScheduledTaskPrincipal($UserId,$LogonType,$RunLevel) { $UserId }
 function New-ScheduledTaskSettingsSet([switch]$StartWhenAvailable,$MultipleInstances,$ExecutionTimeLimit) { $MultipleInstances }
