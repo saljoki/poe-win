@@ -20,7 +20,7 @@ public sealed partial class RoomService
     // Keep the exact result (including the generated message ID) until storage acknowledges.
     // An I/O error may arrive on either side of the commit.
     readonly Dictionary<Guid,Completion> pendingCompletions = [];
-    // Rooms whose turn has an outcome while the pause it calls for may still be missing, with the room's version at the outcome.
+    // Rooms whose turn has an outcome while the pause or completion it calls for may still be missing, with the room's version at the outcome.
     readonly Dictionary<Guid,long> unpaused = [];
 
     async Task RetryPending(Guid roomId)
@@ -47,9 +47,9 @@ public sealed partial class RoomService
 
     /// <summary>
     /// Amendment 4: on a host stop, write every turn outcome that the store has refused so far, whatever its room's state,
-    /// and pause that room if it is Running. A pause that the store refused after the outcome is written too, unless the
-    /// operator has started the room again. Call after dispatching has stopped and before pausing the other rooms.
-    /// Throws if the store refuses again; what is missing is then kept for the next call.
+    /// and pause that room if it is Running, or complete it if that was its last turn. A pause or completion that the store
+    /// refused after the outcome is written too, unless the operator has started the room again. Call after dispatching has
+    /// stopped and before pausing the other rooms. Throws if the store refuses again; what is missing is then kept for the next call.
     /// </summary>
     public async Task SettlePendingAsync(Caller caller,CancellationToken cancellation)
     {
@@ -98,6 +98,8 @@ public sealed partial class RoomService
         bool broadcast;
         internal int Successes;
         internal string? PendingStop;
+        internal int Regular => 2*room.Limits.MaxRounds;
+        internal int Slots => Math.Min(Regular+1,room.Limits.MaxTurns);
         internal readonly List<TurnSummary> BroadcastHistory=[];
 
         internal void Observe(RoomEvent item)
@@ -135,7 +137,7 @@ public sealed partial class RoomService
                     if (outcome.Status==TurnStatus.Success)
                     {
                         if (++Successes>room.Limits.MaxTurns) throw new ContractException(ErrorCode.Unavailable);
-                        if (Successes<=2*room.Limits.MaxRounds && broadcast && !outcome.Disagreements.IsEmpty)
+                        if (Successes<=Regular && broadcast && !outcome.Disagreements.IsEmpty)
                             BroadcastHistory.Add(outcome);
                     }
                     // A stopped old claim may settle after a pause/start. Its stop
@@ -149,6 +151,30 @@ public sealed partial class RoomService
         }
     }
 
+    async Task<Schedule> ReadSchedule(Room room,CancellationToken ct)
+    {
+        var schedule=new Schedule(room);
+        await foreach (var item in History(room,ct)) schedule.Observe(item);
+        return schedule;
+    }
+
+    // Why a Running room with no open turn gets no other turn, or null if it does. The next step and a host stop both ask
+    // this, so that a stop never pauses a room that is over.
+    string? Due(Room room,Schedule schedule,DateTimeOffset now)
+    {
+        if (room.Mode!=RoomMode.Roundtable || room.Classification!=Classification.NonSensitive || room.PolicyVersion!=policyVersion)
+            return RoomReasons.PolicyDenied;
+        if (!schedule.RunningSince.HasValue) return RoomReasons.InternalError;
+        if (now>=schedule.RunningSince.Value+schedule.Remaining && schedule.PendingStop is not (RoomReasons.HostStopped or RoomReasons.TurnUnknown))
+            return RoomReasons.RoomDeadline;
+        // A crash can fall between settling the turn and recording its pause. Never
+        // redispatch that failed slot until a later explicit operator start exists.
+        if (schedule.PendingStop is {} reason) return reason;
+        // The same crash after the last slot leaves a room that is finished.
+        if (schedule.Successes<schedule.Slots) return null;
+        return schedule.Successes>schedule.Regular?RoomReasons.SynthesisRecorded:RoomReasons.TurnPlanFinished;
+    }
+
     async Task<ActiveTurn?> Prepare(Guid roomId,CancellationToken ct,bool mayAppendGuide=true)
     {
         if (activeTurns.Count>=maxConcurrentRooms || activeTurns.ContainsKey(roomId)) return null;
@@ -159,29 +185,15 @@ public sealed partial class RoomService
             return null;
         var room=await store.GetAsync(roomId,ct);
         if (room.State!=RoomState.Running) return null;
-        if (room.Mode!=RoomMode.Roundtable || room.Classification!=Classification.NonSensitive || room.PolicyVersion!=policyVersion)
-        { await SystemChange(room,RoomReasons.PolicyDenied,ct); return null; }
-        var schedule=new Schedule(room);
-        await foreach (var item in History(room,ct)) schedule.Observe(item);
-        if (!schedule.RunningSince.HasValue) { await SystemChange(room,RoomReasons.InternalError,ct); return null; }
+        var schedule=await ReadSchedule(room,ct);
         if (schedule.OpenTurn.HasValue) return null; // Startup recovery owns abandoned dispatches.
-        var deadline=schedule.RunningSince.Value+schedule.Remaining;
         var now=clock.GetUtcNow();
-        if (now>=deadline && schedule.PendingStop is not (RoomReasons.HostStopped or RoomReasons.TurnUnknown)) { await SystemChange(room,RoomReasons.RoomDeadline,ct); return null; }
-        // A crash can fall between settling the turn and recording its pause. Never
-        // redispatch that failed slot until a later explicit operator start exists.
-        if (schedule.PendingStop is {} reason)
+        if (Due(room,schedule,now) is {} reason)
         { await SystemChange(room,reason,ct); return null; }
+        var deadline=schedule.RunningSince!.Value+schedule.Remaining;
         int slot=schedule.Successes;
-        int regular=2*room.Limits.MaxRounds;
-        int slots=Math.Min(regular+1,room.Limits.MaxTurns);
-        if (slot>=slots)
-        {
-            await SystemChange(room,slot>regular?RoomReasons.SynthesisRecorded:RoomReasons.TurnPlanFinished,ct);
-            return null;
-        }
         var seat=room.Participants[slot%2];
-        var purpose=slot==regular?TurnPurpose.Synthesis:slot<2?TurnPurpose.InitialAssessment:TurnPurpose.PeerReply;
+        var purpose=slot==schedule.Regular?TurnPurpose.Synthesis:slot<2?TurnPurpose.InitialAssessment:TurnPurpose.PeerReply;
         ContextSnapshot context;
         try { context=await Roundtable.Context(History(room,ct),seat.AgentId,schedule.FirstStart,purpose,room.Limits.ContextBytes); }
         catch (ContractException e) when (e.Code==ErrorCode.TooLarge)
@@ -194,7 +206,7 @@ public sealed partial class RoomService
         request.Validate();
         var claim=await store.ClaimAsync(request,room.Version,ct);
         if (claim.Disposition!=ClaimDisposition.Acquired) return null;
-        var turn=new ActiveTurn(room,request,deadline,slot+1==slots,schedule.BroadcastHistory,new CancellationTokenSource());
+        var turn=new ActiveTurn(room,request,deadline,slot+1==schedule.Slots,schedule.BroadcastHistory,new CancellationTokenSource());
         activeTurns.Add(roomId,turn);
         return turn;
     }
@@ -287,7 +299,8 @@ public sealed partial class RoomService
 
     /// <summary>
     /// Amendment 4: on a clean host stop, pause a Running room that has no turn in flight, so the host's downtime uses
-    /// none of its budget. Call after dispatching has stopped. Returns whether a state change was recorded.
+    /// none of its budget. A room that would get no other turn gets the change of state that the next step would record.
+    /// Call after dispatching has stopped. Returns whether a state change was recorded.
     /// </summary>
     public async Task<bool> PauseForHostStopAsync(Caller caller,Guid roomId,CancellationToken cancellation)
     {
@@ -308,16 +321,10 @@ public sealed partial class RoomService
     {
         var room=await store.GetAsync(roomId,cancellation);
         if (room.State!=RoomState.Running) return false;
-        var schedule=new Schedule(room);
-        await foreach (var item in History(room,cancellation)) schedule.Observe(item);
-        if (!schedule.RunningSince.HasValue || schedule.OpenTurn.HasValue) return false; // Startup recovery owns these.
+        var schedule=await ReadSchedule(room,cancellation);
+        if (schedule.OpenTurn.HasValue) return false; // Startup recovery owns abandoned dispatches.
         if (schedule.LatestStart>settled) return false;
-        // Follow Prepare's order: a lost pause keeps its own reason, and a spent budget completes the room.
-        var deadline=schedule.RunningSince.Value+schedule.Remaining;
-        string reason=schedule.PendingStop is RoomReasons.HostStopped or RoomReasons.TurnUnknown ? schedule.PendingStop
-            : clock.GetUtcNow()>=deadline ? RoomReasons.RoomDeadline
-            : schedule.PendingStop ?? RoomReasons.HostStopped;
-        await SystemChange(room,reason,cancellation);
+        await SystemChange(room,Due(room,schedule,clock.GetUtcNow())??RoomReasons.HostStopped,cancellation);
         return true;
     }
 

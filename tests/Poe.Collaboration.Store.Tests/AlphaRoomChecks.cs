@@ -15,6 +15,7 @@ internal static partial class Program
         await AlphaHoldReleases();
         await AlphaLateAndConfirmedStops();
         await AlphaRefusedSettlements();
+        await AlphaStopsOfFinishedRooms();
         await AlphaCommandBoundaries();
         await VerifyAlphaGuards();
     }
@@ -385,6 +386,125 @@ internal static partial class Program
             }
         }
         finally { dir.Delete(true); }
+    }
+
+    sealed class AlphaClock : TimeProvider
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => now;
+        internal void Advance(TimeSpan by) => now += by;
+    }
+
+    // A room whose work is done ends at the next step. The host can stop, or end, before that step. The room then ends at the
+    // stop or at the next start. It is not paused: the operator could only cancel it once its deadline has passed.
+    static async Task AlphaStopsOfFinishedRooms()
+    {
+        var clock = new AlphaClock();
+        const int turns = 4;
+        async Task Finish(AlphaRoomService service, Guid room, int count = turns)
+        {
+            for (int i = 0; i < count; i++) Check(await service.StepAsync(Operator, room, None), $"turn {i + 1} is dispatched");
+        }
+        AlphaRoomService Service(SqliteRoomStore db, Func<PeerWork, CancellationToken, Task<PeerOutcome>>? run = null,
+            Func<AlphaRoomCreate, PeerState, PeerSchedule?>? schedule = null) => new(db, new AllowAlpha(), (_, config) =>
+                config.Participants.Select(p => new AlphaSeat(p.AgentId, run ?? ((work, _) => Task.FromResult(Reply(work))))), _ => false, clock, schedule);
+
+        // before runs in the first host. Without a stop, only the next start can record anything.
+        async Task Ends(string row, Func<AlphaRoomService, Guid, Task> before, PeerRoomState state, string reason, int adds = 1,
+            Func<PeerWork, CancellationToken, Task<PeerOutcome>>? run = null, Func<AlphaRoomCreate, PeerState, PeerSchedule?>? schedule = null)
+        {
+            foreach (bool stops in new[] { true, false })
+            {
+                var dir = FixtureDirectory.Create();
+                try
+                {
+                    var input = AlphaInput(2);
+                    string name = $"{row}, {(stops ? "host stop" : "next start after the process ended")}";
+                    int length;
+                    using (var db = new SqliteRoomStore(dir.FullName, clock))
+                    {
+                        var service = Service(db, run, schedule);
+                        await AlphaStart(service, input);
+                        await before(service, input.RoomId);
+                        length = (await service.GetAsync(Operator, input.RoomId, None)).Events.Length;
+                        if (stops) { await service.PauseForHostStopAsync(None); await service.PauseForHostStopAsync(None); }
+                    }
+                    using (var db = new SqliteRoomStore(dir.FullName, clock))
+                    {
+                        var service = Service(db, (_, _) => throw new InvalidOperationException("unexpected dispatch"), schedule);
+                        await service.RecoverAsync(None);
+                        var room = await service.GetAsync(Operator, input.RoomId, None);
+                        Check(room.State.State == state && room.State.StateReason == reason && room.State.OpenClaim is null &&
+                            room.Events.Length == length + adds, $"{name}: the room is {state} with {reason}, recorded once ({room.State.State}, {room.State.StateReason}, {room.Events.Length - length})");
+                        if (room.State.State != PeerRoomState.Completed) continue;
+                        Check(!await service.StepAsync(Operator, input.RoomId, None) &&
+                            (await AlphaStart(service, AlphaInput(2))).State.State == PeerRoomState.Running, $"{name}: another room can start");
+                    }
+                }
+                finally { dir.Delete(true); }
+            }
+        }
+
+        await Ends("finished room", (service, room) => Finish(service, room), PeerRoomState.Completed, PeerReasons.Quiescent);
+        await Ends("room without its synthesis", (service, room) => Finish(service, room, turns - 1), PeerRoomState.Paused, PeerReasons.HostStopped);
+        await Ends("finished room past its deadline", async (service, room) => { await Finish(service, room); clock.Advance(TimeSpan.FromHours(1)); },
+            PeerRoomState.Completed, PeerReasons.Deadline);
+        await Ends("unfinished room past its deadline", async (service, room) => { await Finish(service, room, 1); clock.Advance(TimeSpan.FromHours(1)); },
+            PeerRoomState.Completed, PeerReasons.Deadline);
+        // The last turn failed. The next step would end the room, because no work is left.
+        await Ends("room whose last turn failed", (service, room) => Finish(service, room), PeerRoomState.Completed, PeerReasons.Quiescent,
+            run: (work, _) => Task.FromResult(work.Item.Kind == PeerWorkKind.Synthesis ? new(TurnStatus.Failed, null, [], [], "provider.stop") : Reply(work)));
+
+        // Every attempt that the budget allows was stopped, and its item is queued again.
+        CancellationTokenSource? host = null;
+        await Ends("room with a spent work budget", async (service, room) =>
+        {
+            for (int i = 0; i < AlphaInput(2).Budget.MaxWorkItems; i++)
+            {
+                host = new();
+                await service.StepAsync(Operator, room, host.Token);
+                await AlphaDo(service, await service.GetAsync(Operator, room, None), AlphaRoomCommand.Resume);
+            }
+        }, PeerRoomState.Completed, PeerReasons.Budget, run: (_, ct) => { host!.Cancel(); return Task.FromCanceled<PeerOutcome>(ct); });
+
+        // The host stops during the synthesis, and the agent answers all the same. That answer is discarded, so the room is not finished.
+        await Ends("room whose synthesis came after the stop", async (service, room) =>
+        {
+            await Finish(service, room, turns - 1);
+            host = new();
+            await service.StepAsync(Operator, room, host.Token);
+            var late = await service.GetAsync(Operator, room, None);
+            Check(late.Events[^2..].Select(e => (e.Kind, e.Status, e.Reason)).SequenceEqual([(PeerEventKind.Settled, TurnStatus.Cancelled, PeerReasons.InterruptedLate),
+                (PeerEventKind.Paused, null, PeerReasons.HostStopped)]), "an answer that comes after the host stop is discarded, and the room is paused with it");
+        }, PeerRoomState.Paused, PeerReasons.HostStopped, adds: 0,
+            run: (work, _) => { if (work.Item.Kind == PeerWorkKind.Synthesis) host!.Cancel(); return Task.FromResult(Reply(work)); });
+
+        // A schedule that cannot read the room must not keep the host from stopping or starting.
+        await Ends("room with an unreadable schedule", (service, room) => Finish(service, room, 2), PeerRoomState.Paused, PeerReasons.HostStopped,
+            schedule: (_, _) => throw new IndexOutOfRangeException("fixed fixture"));
+
+        // What the operator did after the last turn stands.
+        foreach (var command in new[] { AlphaRoomCommand.Pause, AlphaRoomCommand.Cancel })
+            await Ends($"finished room with an operator {command}", async (service, room) =>
+            {
+                await Finish(service, room);
+                await AlphaDo(service, await service.GetAsync(Operator, room, None), command);
+            }, command == AlphaRoomCommand.Pause ? PeerRoomState.Paused : PeerRoomState.Cancelled, PeerReasons.Operator, adds: 0);
+        var folder = FixtureDirectory.Create();
+        try
+        {
+            using var db = new SqliteRoomStore(folder.FullName, clock);
+            var service = Service(db);
+            var input = AlphaInput(2);
+            await AlphaStart(service, input);
+            await Finish(service, input.RoomId);
+            var seen = await service.GetAsync(Operator, input.RoomId, None);
+            await service.PauseForHostStopAsync(None);
+            foreach (var command in new[] { AlphaRoomCommand.Pause, AlphaRoomCommand.Cancel })
+                Refuses(() => AlphaDo(service, seen, command).GetAwaiter().GetResult(), ErrorCode.StaleVersion, $"an operator {command} that comes just after the stop of a finished room is refused");
+            Check((await service.GetAsync(Operator, input.RoomId, None)).State is { State: PeerRoomState.Completed, StateReason: PeerReasons.Quiescent }, "that room stays completed");
+        }
+        finally { folder.Delete(true); }
     }
 
     static async Task AlphaCommandBoundaries()

@@ -47,7 +47,7 @@ public sealed class AlphaRoomService : IAlphaRoomService
                 await store.AttachAlphaAsync(ct);
                 attached = true;
             }
-            await store.AlphaRecoverAsync(clock.GetUtcNow(), ct);
+            await store.AlphaRecoverAsync(schedule, clock.GetUtcNow(), ct);
             Volatile.Write(ref recovered, true);
         }
         finally { operations.Release(); }
@@ -178,6 +178,7 @@ public sealed class AlphaRoomService : IAlphaRoomService
 
     // The host calls this after waiting for its pump to settle the in-flight turn. A settlement that the store refused is
     // written first. A claim that is still open after that is refused with InvalidState and left to the next recovery.
+    // A running room is paused, or completed if the next step would have done that.
     public async Task PauseForHostStopAsync(CancellationToken ct)
     {
         await RecoverAsync(ct);
@@ -185,7 +186,7 @@ public sealed class AlphaRoomService : IAlphaRoomService
         try
         {
             if (bound is { } room) await room.Coordinator.SettlePendingAsync(ct);
-            await store.AlphaPauseForHostStopAsync(clock.GetUtcNow(), ct);
+            await store.AlphaPauseForHostStopAsync(schedule, clock.GetUtcNow(), ct);
         }
         finally { operations.Release(); }
     }
@@ -215,7 +216,7 @@ public sealed class AlphaRoomService : IAlphaRoomService
                 // Recovery never calls the binder. Resolve live host bindings only for a running room.
                 if (room.State.OpenClaim.HasValue)
                 {
-                    await store.AlphaRecoverAsync(clock.GetUtcNow(), ct);
+                    await store.AlphaRecoverAsync(schedule, clock.GetUtcNow(), ct);
                     return false;
                 }
                 var agents = bindAgents(owner, room.Room).ToArray();

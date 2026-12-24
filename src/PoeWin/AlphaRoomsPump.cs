@@ -47,8 +47,9 @@ internal sealed class AlphaRoomsPump(AlphaRooms host, Caller owner, ILogger<Alph
 
     protected override Task SettlePendingAsync(CancellationToken ct) => host.SettlePendingAsync(ct);
 
-    // This writes a refused outcome too. One transaction then pauses the only room that can be active, so the budget's token
-    // cannot tear it: a late pause is rolled back, and the next start records it. The token also bounds the wait for an
-    // operator command that holds the service. A claim without an outcome is a final refusal, left to startup recovery.
+    // This writes a refused outcome too. One transaction then pauses or completes the only room that can be active, so the
+    // budget's token cannot tear it: a late write is rolled back, and the next start makes up for it. The token also bounds
+    // the wait for an operator command that holds the service. A claim without an outcome is a final refusal, left to
+    // startup recovery.
     protected override Task PauseRunningRoomsAsync(CancellationToken budget) => host.PauseForHostStopAsync(budget);
 }

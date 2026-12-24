@@ -124,15 +124,38 @@ public sealed class PeerCoordinator
         finally { gate.Release(); }
     }
 
-    internal static ImmutableArray<PeerEvent> RecoveryEvents(PeerState state, DateTimeOffset now, bool pauseBetweenClaims)
+    // What a running room without an open claim does next: it is over, for that reason, or it dispatches the queued item or
+    // the scheduled slot. The next step, a host stop and a start all ask this, so that none of them pauses a room that is over.
+    static (string? Over, PeerItemView? Queued, PeerSchedule? Slot) Next(PeerState state, DateTimeOffset now, Func<PeerState, PeerSchedule?>? schedule)
+    {
+        var budget = state.Room.Budget;
+        if (now >= budget.DeadlineUtc) return (PeerReasons.Deadline, null, null);
+        // Strict FIFO by enqueue order. Opening enqueues every first assessment before any peer work can exist, so all
+        // assessments are dispatched first; their context stays empty until the last one settles.
+        var queued = state.Items.Where(v => v.State == PeerItemState.Queued).OrderBy(v => v.EnqueuedAt).FirstOrDefault();
+        if (queued is not null) return (state.Dispatched >= budget.MaxWorkItems ? PeerReasons.Budget : null, queued, null);
+        var slot = state.Dispatched < budget.MaxWorkItems && state.Enqueued < budget.MaxWorkItems ? schedule?.Invoke(state) : null;
+        return (slot is null ? PeerReasons.Quiescent : null, null, slot);
+    }
+
+    // What a host that stops or starts records for a room that nobody is working on any more.
+    internal static ImmutableArray<PeerEvent> RecoveryEvents(PeerState state, DateTimeOffset now, Func<PeerState, PeerSchedule?>? schedule)
     {
         var recovery = ImmutableArray.CreateBuilder<PeerEvent>();
         if (state.OpenClaim is { } orphan)
+        {
             recovery.Add(new(0, PeerEventKind.Settled, now, ItemId: orphan, ClaimToken: state.OpenToken,
                 Status: TurnStatus.Unknown, Reason: PeerReasons.RecoveredUnknown));
-        if (state.State == PeerRoomState.Running && (state.OpenClaim.HasValue || pauseBetweenClaims))
-            recovery.Add(new(0, PeerEventKind.Paused, now,
-                Reason: state.OpenClaim.HasValue ? PeerReasons.TurnUnknown : PeerReasons.HostStopped));
+            if (state.State == PeerRoomState.Running) recovery.Add(new(0, PeerEventKind.Paused, now, Reason: PeerReasons.TurnUnknown));
+        }
+        else if (state.State == PeerRoomState.Running)
+        {
+            string? over = null;
+            // A schedule that cannot read this room must not keep the host from stopping or starting. The room is then paused.
+            try { over = Next(state, now, schedule).Over; }
+            catch (Exception e) when (e is not OutOfMemoryException) { }
+            recovery.Add(new(0, over is null ? PeerEventKind.Paused : PeerEventKind.Stopped, now, Reason: over ?? PeerReasons.HostStopped));
+        }
         return recovery.ToImmutable();
     }
 
@@ -150,36 +173,29 @@ public sealed class PeerCoordinator
             // claim orphaned in a paused or cancelled room is settled too; only a running room is paused by it.
             if (state.OpenClaim.HasValue)
             {
-                await log.AppendAsync(roomId, state.Version, RecoveryEvents(state, clock.GetUtcNow(), false), cancellation);
+                await log.AppendAsync(roomId, state.Version, RecoveryEvents(state, clock.GetUtcNow(), schedule), cancellation);
                 return false;
             }
             if (state.State != PeerRoomState.Running) return false;
-            var now = clock.GetUtcNow();
-            var budget = state.Room.Budget;
-            string? stopReason = now >= budget.DeadlineUtc ? PeerReasons.Deadline : null;
-            // Strict FIFO by enqueue order. Opening enqueues every first assessment before any peer work can exist, so all
-            // assessments are dispatched first; their context stays empty until the last one settles.
-            var next = state.Items.Where(v => v.State == PeerItemState.Queued).OrderBy(v => v.EnqueuedAt).FirstOrDefault();
+            var (over, next, slot) = Next(state, clock.GetUtcNow(), schedule);
+            if (over is not null)
+            {
+                await log.AppendAsync(roomId, state.Version, [New(PeerEventKind.Stopped) with { Reason = over }], cancellation);
+                return false;
+            }
             var pending = ImmutableArray.CreateBuilder<PeerEvent>();
-            if (stopReason is null && next is null && schedule is not null &&
-                state.Dispatched < budget.MaxWorkItems && state.Enqueued < budget.MaxWorkItems && schedule(state) is { } slot)
+            if (slot is not null)
             {
                 var scheduled = Schedule(state, slot);
                 pending.Add(New(PeerEventKind.Enqueued) with { Item = scheduled });
                 next = new(scheduled, PeerItemState.Queued, null, null, [], state.Version + 1, 0);
-            }
-            stopReason ??= next is null ? PeerReasons.Quiescent : state.Dispatched >= budget.MaxWorkItems ? PeerReasons.Budget : null;
-            if (stopReason is not null)
-            {
-                await log.AppendAsync(roomId, state.Version, [New(PeerEventKind.Stopped) with { Reason = stopReason }], cancellation);
-                return false;
             }
             item = next!.Item;
             token = Derive(item.ItemId, "claim", next.Claims + 1);
             var effective = Effective(roomId, item);
             pending.Add(New(PeerEventKind.Claimed) with { ItemId = item.ItemId, ClaimToken = token });
             var claimed = await log.AppendAsync(roomId, state.Version, pending.ToImmutable(), cancellation);
-            work = new(roomId, item, state.Room.Brief, state.AssessmentPhase ? [] : state.Notes(item.To), budget.DeadlineUtc, effective,
+            work = new(roomId, item, state.Room.Brief, state.AssessmentPhase ? [] : state.Notes(item.To), state.Room.Budget.DeadlineUtc, effective,
                 token, claimed, state.OperatorNotes);
             stop = new CancellationTokenSource();
             active = (roomId, item.ItemId, stop);
@@ -382,6 +398,12 @@ public sealed class PeerCoordinator
             if (outcome.Status == TurnStatus.Success && !outcome.Intents.IsEmpty)
                 events.Add(New(PeerEventKind.Suppressed) with { ItemId = item.ItemId, Reason = reason });
         }
+        // The host stop ended this turn without an answer, so the room is not finished.
+        void PauseForHostStop()
+        {
+            if (schedule is not null && hostStopped && state.State == PeerRoomState.Running)
+                events.Add(New(PeerEventKind.Paused) with { Reason = PeerReasons.HostStopped });
+        }
         if (outcome.Status == TurnStatus.Unknown)
         {
             // Unknown is never rewritten, not by a cancel, a pause or the deadline.
@@ -393,8 +415,7 @@ public sealed class PeerCoordinator
         else if (confirmedStop)
         {
             events.Add(Settled(TurnStatus.Cancelled, PeerReasons.Interrupted));
-            if (schedule is not null && hostStopped && state.State == PeerRoomState.Running)
-                events.Add(New(PeerEventKind.Paused) with { Reason = PeerReasons.HostStopped });
+            PauseForHostStop();
         }
         // The authoritative deadline passed during the turn: the late answer and its intents are discarded.
         else if (late) { events.Add(Settled(TurnStatus.TimedOut, PeerReasons.LateSettlement)); DropIntents(PeerReasons.LateSettlement); }
@@ -405,6 +426,7 @@ public sealed class PeerCoordinator
         {
             events.Add(Settled(TurnStatus.Cancelled, PeerReasons.InterruptedLate));
             DropIntents(PeerReasons.InterruptedLate);
+            PauseForHostStop();
         }
         else
         {

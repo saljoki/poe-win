@@ -12,11 +12,15 @@ internal static class LateSettlementChecks
 
     internal enum Situation { HostStop, OperatorPause, OperatorCancel, TurnDeadline, RoomDeadline }
 
-    static async Task<Guid> Started(Fixture d)
+    static async Task<Room> Draft(Fixture d,RoomLimits limits)
     {
         var room=await d.Service.CreateRoomAsync(d.Operator,new(Guid.NewGuid(),null,"Late settlement",RoomMode.Roundtable,
-            [new(d.A,"author"),new(d.B,"critic")],RoomLimits.Pilot,Classification.NonSensitive),default);
-        room=await d.Service.PostMessageAsync(d.Operator,room.RoomId,new(room.Version,Guid.NewGuid(),[],MessageKind.Question,null,"Brief"),default);
+            [new(d.A,"author"),new(d.B,"critic")],limits,Classification.NonSensitive),default);
+        return await d.Service.PostMessageAsync(d.Operator,room.RoomId,new(room.Version,Guid.NewGuid(),[],MessageKind.Question,null,"Brief"),default);
+    }
+    static async Task<Guid> Started(Fixture d,RoomLimits? limits=null)
+    {
+        var room=await Draft(d,limits??RoomLimits.Pilot);
         room=await d.Service.CommandAsync(d.Operator,room.RoomId,RoomAction.Start,new(room.Version,Guid.NewGuid()),default);
         return room.RoomId;
     }
@@ -210,6 +214,150 @@ internal static class LateSettlementChecks
             await d.Step(r);
             await d.SettlePending();
             check((await d.Service.GetRoomAsync(d.Operator,r,default)).State==RoomState.Running,"a turn whose outcome and room are both written leaves nothing to settle");
+        }
+    }
+
+    // The last turn's outcome is stored, and the change of state that ends the room is not. A host stop ends the room then,
+    // as the next step would. The operator is not asked to resume a room that has its synthesis.
+    internal static async Task RunFinished(Action<bool,string> check)
+    {
+        var synthesis=RoomLimits.Pilot with {MaxRounds=1};
+        (string Plan,RoomLimits Limits,int Turns,string Reason)[] plans=[
+            ("synthesis",synthesis,3,RoomReasons.SynthesisRecorded),
+            ("turn plan without a synthesis",synthesis with {MaxTurns=2},2,RoomReasons.TurnPlanFinished)];
+        static async Task<bool> Throws(Func<Task> action) { try { await action(); return false; } catch (IOException) { return true; } }
+        async Task<(Fixture Driver,Guid Room)> Finished((string Plan,RoomLimits Limits,int Turns,string Reason) plan,bool outcomeRefused=false)
+        {
+            var d=new Fixture(); var r=await Started(d,plan.Limits);
+            for (int i=1;i<plan.Turns;i++) await d.Step(r);
+            if (outcomeRefused) d.FailCompletions=2; else d.LoseNextTransition=true;
+            bool refused=await Throws(()=>d.Step(r));
+            check(refused && d.Calls.Count==plan.Turns && (await History(d,r)).Count(e=>e.Kind==EventKind.TurnCompleted)==plan.Turns-(outcomeRefused?1:0) &&
+                (await d.Service.GetRoomAsync(d.Operator,r,default)).State==RoomState.Running,
+                $"{plan.Plan}: the store refused {(outcomeRefused?"the last outcome":"the end of the room after the last outcome")}");
+            return (d,r);
+        }
+        async Task Ends(Fixture d,Guid r,string reason,int turns,int before,string name)
+        {
+            var h=await History(d,r);
+            d.Reopen(recover:true);
+            bool idle=!await d.HostStop(r) && !await d.Step(r);
+            check(h.Length==before+1 && h[^1] is {Kind:EventKind.StateChanged,State:RoomState.Completed} end && end.Reason==reason &&
+                idle && d.Calls.Count==turns && (await History(d,r)).Length==h.Length,name);
+        }
+
+        foreach (var plan in plans)
+        {
+            foreach (var stop in new[]{"the settling","the pause","both"})
+            {
+                var (d,r)=await Finished(plan);
+                int before=(await History(d,r)).Length;
+                if (stop!="the pause") await d.SettlePending();
+                if (stop!="the settling") await d.HostStop(r);
+                await Ends(d,r,plan.Reason,plan.Turns,before,$"{plan.Plan}: {stop} of a host stop ends the finished room with {plan.Reason}, once, and the next start adds nothing");
+            }
+            {
+                var (d,r)=await Finished(plan,outcomeRefused:true);
+                await d.SettlePending();
+                var h=await History(d,r);
+                check(h.Count(e=>e.Turn is {Status:TurnStatus.Success})==plan.Turns,$"{plan.Plan}: a host stop writes the last outcome");
+                await Ends(d,r,plan.Reason,plan.Turns,h.Length-1,$"{plan.Plan}: a host stop that has to write the last outcome also ends the room with {plan.Reason}");
+            }
+            // The process ended before the room did, and the next host stops before its first step.
+            {
+                var (d,r)=await Finished(plan);
+                int before=(await History(d,r)).Length;
+                d.Reopen(recover:true);
+                await d.SettlePending(); await d.HostStop(r);
+                await Ends(d,r,plan.Reason,plan.Turns,before,$"{plan.Plan}: a stop of the next host, before its first step, ends the finished room with {plan.Reason}");
+            }
+        }
+
+        // Refused again at the stop: reported, and written by the next attempt.
+        {
+            var (d,r)=await Finished(plans[0]);
+            int before=(await History(d,r)).Length;
+            d.LoseNextTransition=true;
+            bool again=await Throws(d.SettlePending);
+            await d.SettlePending();
+            check(again,"the end of a finished room that the store refuses again at the stop is reported");
+            await Ends(d,r,RoomReasons.SynthesisRecorded,3,before,"the end of a finished room that is refused again is written by the next attempt");
+        }
+
+        // What the operator did in the meantime stands. A room that was started again is over all the same.
+        foreach (var actions in new RoomAction[][]{[RoomAction.Pause],[RoomAction.Cancel],[RoomAction.Pause,RoomAction.Start]})
+        {
+            var (d,r)=await Finished(plans[0]);
+            foreach (var action in actions) await Act(d,r,action);
+            int before=(await History(d,r)).Length;
+            await d.SettlePending(); await d.HostStop(r);
+            string name=$"a host stop after an operator {string.Join(" and ",actions)} in a finished room";
+            if (actions.Length==1) check((await History(d,r)).Length==before,name+" records nothing");
+            else await Ends(d,r,RoomReasons.SynthesisRecorded,3,before,name+" ends it");
+        }
+
+        // One slot is left: the room is paused, and Start dispatches that slot.
+        {
+            var d=new Fixture(); var r=await Started(d,synthesis);
+            await d.Step(r); await d.Step(r); await d.HostStop(r);
+            var h=await History(d,r);
+            await Act(d,r,RoomAction.Start); await d.Step(r);
+            check(h[^1] is {State:RoomState.Paused,Reason:RoomReasons.HostStopped} && d.Calls.Count==3 && d.Calls[^1].Purpose==TurnPurpose.Synthesis &&
+                (await d.Service.GetRoomAsync(d.Operator,r,default)).State==RoomState.Completed,"a host stop before the synthesis pauses the room, and Start goes on with the synthesis");
+        }
+
+        // A claim that this host does not run is left to startup recovery, also when the room's time is up.
+        {
+            var d=new Fixture(); var r=await Started(d);
+            d.FailCompletions=2;
+            await Throws(()=>d.Step(r));
+            d.Reopen(); d.Advance(TimeSpan.FromHours(2));
+            int before=(await History(d,r)).Length;
+            bool idle=!await d.Step(r) && !await d.HostStop(r);
+            check(idle && (await History(d,r)).Length==before,"neither the next step nor a host stop changes a room with an open claim that this host does not run");
+        }
+
+        // A room that the next step would not dispatch gets the same change of state from a host stop.
+        async Task<(Fixture,Guid)> Lost(TurnStatus status,bool host=false)
+        {
+            var d=new Fixture(); var r=await Started(d);
+            using var signal=new CancellationTokenSource();
+            d.Reply=(_,_)=>{ if (host) signal.Cancel(); return Task.FromResult(new TurnResult(status,status==TurnStatus.Success?"late":null,null,null,[])); };
+            d.LoseNextTransition=true;
+            await Throws(()=>d.Step(r,signal.Token));
+            return (d,r);
+        }
+        async Task<(Fixture,Guid)> Changed(Func<Room,Room> change,bool finished=false)
+        {
+            Fixture d; Guid r;
+            if (finished) (d,r)=await Finished(plans[0]); else { d=new Fixture(); r=await Started(d); }
+            d.SetHeader(r,change);
+            return (d,r);
+        }
+        async Task<(Fixture,Guid)> Expired(Task<(Fixture,Guid)> room) { var (d,r)=await room; d.Advance(TimeSpan.FromHours(2)); return (d,r); }
+        foreach (var (row,make,state,reason) in new (string,Func<Task<(Fixture,Guid)>>,RoomState,string)[]{
+            ("another policy version",()=>Changed(r=>r with {PolicyVersion="different"}),RoomState.Paused,RoomReasons.PolicyDenied),
+            ("another mode",()=>Changed(r=>r with {Mode=RoomMode.Debate}),RoomState.Paused,RoomReasons.PolicyDenied),
+            ("another classification",()=>Changed(r=>r with {Classification=Classification.Restricted}),RoomState.Paused,RoomReasons.PolicyDenied),
+            ("a finished plan under another policy version",()=>Changed(r=>r with {PolicyVersion="different"},finished:true),RoomState.Paused,RoomReasons.PolicyDenied),
+            ("no recorded start",async ()=>{ var d=new Fixture(); var room=await Draft(d,RoomLimits.Pilot); d.SetHeader(room.RoomId,r=>r with {State=RoomState.Running}); return (d,room.RoomId); },RoomState.Failed,RoomReasons.InternalError),
+            ("a spent budget",()=>Expired(Changed(r=>r)),RoomState.Completed,RoomReasons.RoomDeadline),
+            ("a finished plan and a budget spent since",()=>Expired(Finished(plans[0])!),RoomState.Completed,RoomReasons.RoomDeadline),
+            ("a lost usage pause",()=>Lost(TurnStatus.UsageLimited),RoomState.Paused,RoomReasons.UsageLimited),
+            ("a lost usage pause and a spent budget",()=>Expired(Lost(TurnStatus.UsageLimited)),RoomState.Completed,RoomReasons.RoomDeadline),
+            ("a lost turnUnknown pause and a spent budget",()=>Expired(Lost(TurnStatus.Unknown)),RoomState.Paused,RoomReasons.TurnUnknown),
+            ("a lost hostStopped pause and a spent budget",()=>Expired(Lost(TurnStatus.Success,host:true)),RoomState.Paused,RoomReasons.HostStopped)})
+        {
+            async Task<RoomEvent[]> After(Func<Fixture,Guid,Task> act)
+            {
+                var (d,r)=await make();
+                int before=(await History(d,r)).Length;
+                await act(d,r);
+                return [..(await History(d,r))[before..]];
+            }
+            var step=await After((d,r)=>d.Step(r)); var stop=await After((d,r)=>d.HostStop(r));
+            check(step is [{Kind:EventKind.StateChanged} a] && stop is [{Kind:EventKind.StateChanged} b] && (a.State,a.Reason)==(state,reason) && (b.State,b.Reason)==(state,reason),
+                $"{row}: the next step and a host stop both record {state}/{reason}");
         }
     }
 

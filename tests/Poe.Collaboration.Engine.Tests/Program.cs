@@ -499,5 +499,6 @@ await HistoryChecks.Run(Check);
 await LateSettlementChecks.RunPinned(Check);
 await LateSettlementChecks.RunUnknown(Check);
 await LateSettlementChecks.RunRefused(Check);
+await LateSettlementChecks.RunFinished(Check);
 await PeerChecks.Run(Check);
 Console.WriteLine($"{checks} engine assertions passed.");

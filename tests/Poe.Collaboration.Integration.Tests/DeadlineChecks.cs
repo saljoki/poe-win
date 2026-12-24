@@ -77,6 +77,7 @@ internal static class DeadlineChecks
         await RefusedRoom(busyOnce: true);
         await RefusedOutcome(RoomAction.Pause);
         await RefusedOutcome(RoomAction.Cancel);
+        await FinishedRoom();
         await UnownedClaim();
         await UnownedClaim(RoomAction.Pause);
         await UnownedClaim(RoomAction.Cancel);
@@ -449,6 +450,43 @@ internal static class DeadlineChecks
                 events.Single(e => e.Kind == EventKind.TurnCompleted).Turn is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.cleanup_unverified" } turn && turn.Usage == new TokenUsage(3, 1) &&
                 (await store.GetAsync(roomId, default)).State == (action == RoomAction.Pause ? RoomState.Paused : RoomState.Cancelled) &&
                 (await store.RecoverIncompleteAsync(default)).IsEmpty, $"{label}: the outcome, its diagnostic and its usage are written, and the stop is clean");
+        }
+        finally { Directory.Delete(data, true); }
+    }
+
+    // The scheduler has run the last turn, and the store refuses the change of state that completes the room, also in the
+    // first attempt of the stop. The room is over: the stop completes it, and there is nothing to resume.
+    static async Task FinishedRoom()
+    {
+        const string label = "host stop after the last turn of a room that the store would not complete";
+        var actor = new Caller(Guid.NewGuid());
+        string data = Integration.PrivateDirectory();
+        try
+        {
+            using var store = new SqliteRoomStore(data);
+            bool refusing = true;
+            var proxy = StoreProxy.Over(store, (name, args) => refusing && name == nameof(IRoomStore.AppendAsync) &&
+                ((ImmutableArray<EventWrite>)args[3]!).Any(e => e is StateWrite { State: RoomState.Paused or RoomState.Completed }) ? throw new ContractException(ErrorCode.Unavailable) : null);
+            var (roomId, engine) = await BetweenTurns(proxy, actor, TimeProvider.System, []);
+            var log = new StopLog();
+            using var pump = new RoomsPilot.PilotPump(proxy, engine, actor, log, store);
+            await pump.StartAsync(default);
+            await log.PassFailed.Task.WaitAsync(Bound);
+            var done = await Events(store, roomId);
+            Check(done.Count(e => e.Turn?.Status == TurnStatus.Success) == RoomLimits.Pilot.MaxTurns && (await store.GetAsync(roomId, default)).State == RoomState.Running,
+                $"{label}: every turn is written and the room is still Running");
+            var stopping = pump.StopAsync(default);
+            await Task.WhenAny(log.Retried.Task, stopping).WaitAsync(Bound);
+            refusing = false;
+            await stopping.WaitAsync(Bound);
+            var events = await Events(store, roomId);
+            Check(log is { Unclean: 0, Retries: >= 1 } && events.Length == done.Length + 1 && events[^1] is { State: RoomState.Completed, Reason: RoomReasons.SynthesisRecorded },
+                $"{label}: the room is Completed/synthesisRecorded, not paused, and the stop is clean ({events[^1].State}/{events[^1].Reason})");
+            var seats = new List<Counting>();
+            using var next = new RoomsPilot.PilotPump(store, Engine(store, actor, TimeProvider.System, seats), actor, log);
+            await next.StartAsync(default);
+            await next.StopAsync(default).WaitAsync(Bound);
+            Check((await Events(store, roomId)).Length == events.Length && seats.All(s => s.Calls == 0), $"{label}: the next host adds nothing to it");
         }
         finally { Directory.Delete(data, true); }
     }

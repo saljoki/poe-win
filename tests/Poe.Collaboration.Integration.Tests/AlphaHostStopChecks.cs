@@ -26,6 +26,7 @@ internal static partial class AlphaHostChecks
         await CheckStopDuringStartupAsync(server, peer);
         await CheckRefusedStopPauseAsync(server, peer);
         await CheckLateStopPauseAsync(server, peer);
+        await CheckStopOfAFinishedRoomAsync(server, peer);
         await CheckStopPastTheBudgetAsync(server, peer);
         await CheckStopPastTheBudgetAsync(server, peer, held: true);
         await CheckRefusedOutcomeAsync(server, peer);
@@ -160,6 +161,26 @@ internal static partial class AlphaHostChecks
         try { await stopping.WaitAsync(StopBound); } catch (ContractException e) { refused = e; }
         Check(refused is null && fixture.Log is { Retries: >= 1, Unclean: 0 } && PausedByHost(await fixture.RoomAsync()),
             "alpha host stop while another writer briefly holds the database: the pause is retried and lands, and the stop is clean");
+    }
+
+    // The scheduler stops as soon as the last turn is written, before the step that ends the room.
+    static async Task CheckStopOfAFinishedRoomAsync(X509Certificate2 server, X509Certificate2 peer)
+    {
+        await using var fixture = new StopFixture { Result = Task.FromResult(new TurnResult(TurnStatus.Success, "A fixture answer.", new(3, 1), null, [])) };
+        await fixture.StartRoomAsync(server, peer, new StandInServer());
+        var owner = fixture.App.Services.GetRequiredService<Caller>();
+        var rooms = fixture.App.Services.GetRequiredService<AlphaRooms>().Rooms;
+        var room = await fixture.RoomAsync();
+        int turns = 2 * room.Room.Participants.Length + 1;
+        for (int i = 0; i < turns; i++) Check(await rooms.StepAsync(owner, room.Room.RoomId, default), $"alpha host stop after the last turn: turn {i + 1} runs");
+        var done = await fixture.RoomAsync();
+        fixture.App.Lifetime.StopApplication();
+        string outcome = await OutcomeAsync(fixture.RunAsync());
+        room = await fixture.RoomAsync();
+        Check(done.State.State == PeerRoomState.Running && done.State.Items[^1] is { Item.Kind: PeerWorkKind.Synthesis, Status: TurnStatus.Success } &&
+            outcome == "0" && fixture.Log.Unclean == 0 && fixture.Turns == turns && room.Events.Length == done.Events.Length + 1 &&
+            room.State is { State: PeerRoomState.Completed, StateReason: PeerReasons.Quiescent },
+            $"alpha host stop after the last turn: the room is completed, not paused, and the host exits 0 ({outcome}, {room.State.State}, {room.State.StateReason})");
     }
 
     // The Alpha pause is one transaction and carries the budget's token, so after the deadline it is rolled back, not written late.
