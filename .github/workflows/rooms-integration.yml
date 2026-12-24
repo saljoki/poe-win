@@ -18,8 +18,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-2025]
-        # collaboration: the Poe.Collaboration.* suites and the steps that use their builds. other: every other suite and step.
-        suites: [collaboration, other]
+        # Poe.Collaboration.*, Poe.Memory.* and every other suite. Each later step runs beside the suites whose build it uses.
+        suites: [collaboration, memory, other]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -37,7 +37,8 @@ jobs:
         run: |
           dotnet --info
           foreach ($project in Get-ChildItem tests -Directory -Filter 'Poe.*.Tests' | Sort-Object Name) {
-            if (($project.Name -like 'Poe.Collaboration.*') -ne ($env:SUITES -ceq 'collaboration')) { continue }
+            $group = switch -Wildcard ($project.Name) { 'Poe.Collaboration.*' { 'collaboration' } 'Poe.Memory.*' { 'memory' } default { 'other' } }
+            if ($group -cne $env:SUITES) { continue }
             dotnet run --project $project.FullName -c Release
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
@@ -59,14 +60,14 @@ jobs:
         if: matrix.suites == 'collaboration'
         run: node --test tests/Poe.Collaboration.Web.Tests/rooms.test.mjs tests/Poe.Collaboration.Web.Tests/workspace.test.mjs tests/Poe.Collaboration.Web.Tests/Features/Memory/memory-ui.test.mjs
       - name: Verify the offline project memory genesis document
-        if: matrix.suites == 'other'
+        if: matrix.suites == 'memory'
         shell: pwsh
         run: ./tests/Poe.Memory.Host.Tests/CheckpointDocument.ps1
       - name: Recover interrupted operator enrollment
         if: matrix.suites == 'collaboration'
         run: dotnet run --project tests/Poe.Collaboration.Integration.Tests --no-build -c Release -- --enrollment-crash
       - name: Recover project memory across 150 interrupted writes
-        if: matrix.suites == 'other'
+        if: matrix.suites == 'memory'
         run: dotnet run --project tests/Poe.Memory.Host.Tests --no-build -c Release -- --crash-stress
       - name: Reopen the Rooms store across a rollback and forward upgrade
         if: matrix.suites == 'collaboration'
