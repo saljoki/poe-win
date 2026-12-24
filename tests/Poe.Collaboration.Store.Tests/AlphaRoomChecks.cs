@@ -366,6 +366,23 @@ internal static partial class Program
                 await service.GetHoldAsync(input.AccountIds[0], None) == TurnStatus.Unknown,
                 "a refused Unknown is written as Unknown in a room cancelled meanwhile, and holds the account");
             Check((await AlphaDo(service, waiting, AlphaRoomCommand.Start)).State.State == PeerRoomState.Running, "the slot is free once the refused outcome is written");
+
+            // A limit or a sign-in failure that came before the operator's pause holds the account.
+            var next = other;
+            foreach (var status in new[] { TurnStatus.UsageLimited, TurnStatus.AuthRequired })
+            {
+                result = _ => new(status, null, [], [], "provider.stop");
+                await Refused(service, next.RoomId, None);
+                await AlphaDo(service, await service.GetAsync(Operator, next.RoomId, None), AlphaRoomCommand.Pause);
+                await service.SettlePendingAsync(None);
+                var limited = await service.GetAsync(Operator, next.RoomId, None);
+                Check(limited.State is { State: PeerRoomState.Paused, StateReason: PeerReasons.Operator, OpenClaim: null } &&
+                    limited.Events[^1] is { Kind: PeerEventKind.Settled, Reason: "provider.stop" } settled && settled.Status == status &&
+                    await service.GetHoldAsync(next.AccountIds[0], None) == status, $"a refused {status} is written as itself after an operator pause, and holds the account");
+                await AlphaDo(service, limited, AlphaRoomCommand.Cancel);
+                next = AlphaInput(2);
+                await AlphaStart(service, next);
+            }
         }
         finally { dir.Delete(true); }
     }

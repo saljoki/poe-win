@@ -20,6 +20,8 @@ public sealed partial class RoomService
     // Keep the exact result (including the generated message ID) until storage acknowledges.
     // An I/O error may arrive on either side of the commit.
     readonly Dictionary<Guid,Completion> pendingCompletions = [];
+    // Rooms whose turn has an outcome while the pause it calls for may still be missing, with the room's version at the outcome.
+    readonly Dictionary<Guid,long> unpaused = [];
 
     async Task RetryPending(Guid roomId)
     {
@@ -39,13 +41,15 @@ public sealed partial class RoomService
         catch (Exception error) when (error is IOException or ContractException {Code:ErrorCode.Unavailable})
         { ack=await Write(); }
         pendingCompletions.Remove(completion.RoomId);
+        unpaused[completion.RoomId]=ack.Version;
         return ack;
     }
 
     /// <summary>
     /// Amendment 4: on a host stop, write every turn outcome that the store has refused so far, whatever its room's state,
-    /// and pause that room if it is Running. Call after dispatching has stopped and before pausing the other rooms.
-    /// Throws if an outcome is refused again; it is then kept for the next call.
+    /// and pause that room if it is Running. A pause that the store refused after the outcome is written too, unless the
+    /// operator has started the room again. Call after dispatching has stopped and before pausing the other rooms.
+    /// Throws if the store refuses again; what is missing is then kept for the next call.
     /// </summary>
     public async Task SettlePendingAsync(Caller caller,CancellationToken cancellation)
     {
@@ -53,10 +57,11 @@ public sealed partial class RoomService
         await gate.WaitAsync(cancellation);
         try
         {
-            foreach (var completion in pendingCompletions.Values.ToArray())
+            foreach (var completion in pendingCompletions.Values.ToArray()) await PersistCompletion(completion);
+            foreach (var (roomId,settled) in unpaused.ToArray())
             {
-                await PersistCompletion(completion);
-                await PauseRunning(completion.RoomId,CancellationToken.None);
+                await PauseRunning(roomId,CancellationToken.None,settled);
+                unpaused.Remove(roomId);
             }
         }
         finally { gate.Release(); }
@@ -298,13 +303,15 @@ public sealed partial class RoomService
         finally { gate.Release(); }
     }
 
-    async Task<bool> PauseRunning(Guid roomId,CancellationToken cancellation)
+    // With settled, only a room that nobody has started again since that version.
+    async Task<bool> PauseRunning(Guid roomId,CancellationToken cancellation,long settled=long.MaxValue)
     {
         var room=await store.GetAsync(roomId,cancellation);
         if (room.State!=RoomState.Running) return false;
         var schedule=new Schedule(room);
         await foreach (var item in History(room,cancellation)) schedule.Observe(item);
         if (!schedule.RunningSince.HasValue || schedule.OpenTurn.HasValue) return false; // Startup recovery owns these.
+        if (schedule.LatestStart>settled) return false;
         // Follow Prepare's order: a lost pause keeps its own reason, and a spent budget completes the room.
         var deadline=schedule.RunningSince.Value+schedule.Remaining;
         string reason=schedule.PendingStop is RoomReasons.HostStopped or RoomReasons.TurnUnknown ? schedule.PendingStop
@@ -365,6 +372,7 @@ public sealed partial class RoomService
                         reason=turn.Request.Purpose==TurnPurpose.Synthesis?RoomReasons.SynthesisRecorded:RoomReasons.TurnPlanFinished;
                     if (reason!=null) await SystemChange(room,reason,CancellationToken.None);
                 }
+                unpaused.Remove(roomId);
             }
             finally { gate.Release(); }
         }

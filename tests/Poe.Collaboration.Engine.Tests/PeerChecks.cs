@@ -80,7 +80,9 @@ internal sealed class GrantPolicy : IPeerPolicy
     { Dispatches.Add((agentId, item, effective)); OnDispatch?.Invoke(agentId); return !DenyDispatch.Contains(agentId); }
     // Runs inside AuthorizeDispatch, after the claim and before the agent is called.
     internal Action<Guid>? OnDispatch;
-    public bool AuthorizeDelegation(Guid roomId, Guid delegator, Guid delegatee, ImmutableArray<string> delegated) => !VetoDelegation;
+    internal Exception? DelegationFault;
+    public bool AuthorizeDelegation(Guid roomId, Guid delegator, Guid delegatee, ImmutableArray<string> delegated) =>
+        DelegationFault is { } fault ? throw fault : !VetoDelegation;
 }
 
 internal sealed class ScriptedAgent(Guid id, Func<PeerWork, CancellationToken, Task<PeerOutcome>> reply) : IPeerAgent
@@ -278,6 +280,50 @@ internal static class PeerChecks
         bool none = await final.Settled() is [];
         await final.H.Coordinator.StepAsync(final.H.Room.RoomId, default);
         check(none && await final.Settled() is [{ Status: TurnStatus.Unknown, Reason: PeerReasons.RecoveredUnknown }], "peer: a settlement that the log refuses for good is dropped and recovered as Unknown");
+
+        // The coordinator's own fault while it plans the intents is no refusal by the log. The next step recovers the claim,
+        // and another room goes on.
+        foreach (var (row, intent) in new[] { ("credential screen", Ask(ScreenDown, B)), ("delegation policy", Delegate(B, "Read it.", "tools.read")) })
+        {
+            var h = new Harness();
+            h.Policy.DelegationFault = new InvalidOperationException("fixed fixture");
+            h.Script(A, w => w.RoomId == h.Room.RoomId ? Answer("the answer", default, intent) : Answer("ack"));
+            var other = h.Room with { RoomId = Guid.Parse("00000000-0000-4000-8000-000000000200") };
+            await h.Coordinator.OpenAsync(h.Room, default);
+            await h.Coordinator.OpenAsync(other, default);
+            async Task<string> Step(Guid room)
+            {
+                try { return (await h.Coordinator.StepAsync(room, default)).ToString(); }
+                catch (Exception e) when (e is ContractException or InvalidOperationException) { return e.GetType().Name; }
+            }
+            string first = await Step(h.Room.RoomId), second = await Step(h.Room.RoomId), next = await Step(other.RoomId);
+            var state = await h.Coordinator.ReadAsync(h.Room.RoomId, default);
+            check(first != "True" && second == "False" && state is { State: PeerRoomState.Paused, StateReason: PeerReasons.TurnUnknown, OpenClaim: null } &&
+                (await h.Events()).Single(e => e.Kind == PeerEventKind.Settled) is { Status: TurnStatus.Unknown, Reason: PeerReasons.RecoveredUnknown } &&
+                h.Calls.Count(c => c.Agent == A) == 2, $"peer: a {row} that fails on an intent leaves the claim to the next step, which recovers it as Unknown ({first}, {second})");
+            check(next == "True", $"peer: a {row} that failed on an intent does not hold up another room ({next})");
+        }
+
+        // A limit or a sign-in failure is no answer. If it came first, it is recorded as itself, so that the account is held.
+        foreach (var status in new[] { TurnStatus.UsageLimited, TurnStatus.AuthRequired })
+            foreach (var (row, command, kept) in new (string, Func<Harness, CancellationTokenSource, Task>, PeerRoomState)[]
+            {
+                ("a host stop", (_, host) => host.CancelAsync(), PeerRoomState.Running),
+                ("an operator pause", (h, _) => h.Coordinator.PauseAsync(h.Room.RoomId, default), PeerRoomState.Paused),
+                ("an operator pause and resume", async (h, _) => { await h.Coordinator.PauseAsync(h.Room.RoomId, default); await h.Coordinator.ResumeAsync(h.Room.RoomId, default); }, PeerRoomState.Running),
+                ("an operator cancel", (h, _) => h.Coordinator.CancelAsync(h.Room.RoomId, default), PeerRoomState.Cancelled),
+            })
+                foreach (bool cameFirst in new[] { true, false })
+                {
+                    string label = $"{status} that came {(cameFirst ? "before" : "after")} {row}";
+                    var limit = await Refused(label, _ => Reply(new(status, null, [], [], "provider.stop")), cameFirst ? null : (h, host) => command(h, host).GetAwaiter().GetResult());
+                    if (cameFirst) await command(limit.H, limit.Host);
+                    await limit.H.Coordinator.SettlePendingAsync(default);
+                    var expect = kept == PeerRoomState.Cancelled ? (TurnStatus.Cancelled, PeerReasons.Operator) :
+                        cameFirst ? (status, "provider.stop") : (TurnStatus.Cancelled, PeerReasons.InterruptedLate);
+                    check(await limit.Settled() is [{ Status: { } written } settled] && (written, settled.Reason) == expect &&
+                        (await limit.H.Coordinator.ReadAsync(limit.H.Room.RoomId, default)).State == kept, $"peer: a refused {label} is written as {expect.Item1}/{expect.Item2}");
+                }
     }
 
     // Every string the log holds, so a test can prove that an agent's exception text never reaches it.

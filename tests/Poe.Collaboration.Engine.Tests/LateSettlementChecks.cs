@@ -154,6 +154,63 @@ internal static class LateSettlementChecks
             check(code==ErrorCode.Conflict && (await History(d,r)).Length==before.Length && before.Count(e=>e.Turn is {Status:TurnStatus.Unknown,Usage:null})==1,
                 "a refused outcome never overwrites a recovery's record");
         }
+
+        // The outcome lands and the store refuses the pause that follows from it. That pause is owed until it lands too.
+        async Task<bool> Throws(Func<Task> action) { try { await action(); return false; } catch (IOException) { return true; } }
+        async Task<(Fixture Driver,Guid Room)> Unpaused(string where)
+        {
+            var d=new Fixture(); var r=await Started(d);
+            using var host=new CancellationTokenSource();
+            d.Reply=(_,_)=>{ host.Cancel(); return Task.FromResult(new TurnResult(TurnStatus.Unknown,null,Usage,Cleanup,[])); };
+            bool inTurn=where=="in the turn";
+            if (inTurn) d.LoseNextTransition=true; else d.FailCompletions=2;
+            bool refused=await Throws(()=>d.Step(r,host.Token));
+            if (!inTurn)
+            {
+                d.LoseNextTransition=true;
+                refused&=await Throws(where=="at the next step"?()=>d.Step(r):d.SettlePending);
+            }
+            check(refused && (await History(d,r)).Count(e=>e.Kind==EventKind.TurnCompleted)==1 && (await d.Service.GetRoomAsync(d.Operator,r,default)).State==RoomState.Running,
+                $"the store took the outcome and refused its pause {where}");
+            return (d,r);
+        }
+        foreach (var where in new[]{"in the turn","at the next step","at the host stop"})
+        {
+            var (d,r)=await Unpaused(where);
+            d.LoseNextTransition=true;
+            bool again=await Throws(d.SettlePending);
+            await d.SettlePending();
+            var h=await History(d,r);
+            await d.SettlePending();
+            check(again && h[^1] is {Kind:EventKind.StateChanged,State:RoomState.Paused,Reason:RoomReasons.TurnUnknown} && (await History(d,r)).Length==h.Length,
+                $"a pause refused {where} is reported, retried and written once");
+        }
+        // What the operator did in the meantime stands.
+        foreach (var actions in new RoomAction[][]{[RoomAction.Pause],[RoomAction.Cancel],[RoomAction.Pause,RoomAction.Start]})
+        {
+            var (d,r)=await Unpaused("in the turn");
+            foreach (var action in actions) await Act(d,r,action);
+            int before=(await History(d,r)).Length;
+            await d.SettlePending();
+            check((await History(d,r)).Length==before,$"a pause that was refused is not written over an operator {string.Join(" and ",actions)}");
+        }
+        // The room's time ran out in the meantime, and the next step completed it.
+        {
+            var (d,r)=await Unpaused("in the turn");
+            await Act(d,r,RoomAction.Pause); await Act(d,r,RoomAction.Start);
+            d.Advance(TimeSpan.FromHours(2)); await d.Step(r);
+            int before=(await History(d,r)).Length;
+            await d.SettlePending();
+            check((await d.Service.GetRoomAsync(d.Operator,r,default)).State==RoomState.Completed && (await History(d,r)).Length==before,"a pause that was refused is not written over a completed room");
+        }
+        // A turn that ended well owes no pause.
+        {
+            var d=new Fixture(); var r=await Started(d);
+            d.Reply=(_,_)=>Task.FromResult(new TurnResult(TurnStatus.Success,"answer",Usage,null,[]));
+            await d.Step(r);
+            await d.SettlePending();
+            check((await d.Service.GetRoomAsync(d.Operator,r,default)).State==RoomState.Running,"a turn whose outcome and room are both written leaves nothing to settle");
+        }
     }
 
     internal static async Task RunUnknown(Action<bool,string> check)

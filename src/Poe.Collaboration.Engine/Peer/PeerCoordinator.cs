@@ -24,9 +24,9 @@ public sealed class PeerCoordinator
 
     // A finished turn whose settlement the log has not acknowledged. It keeps what the turn did, not the events: every
     // attempt reads the log again and decides from it. A command recorded meanwhile therefore counts, and a claim that
-    // already has an outcome, this one or a recovery's, is left alone. Late says whether the turn itself ran past the
-    // room's deadline, so waiting for the log cannot make it late.
-    sealed record Settlement(Guid RoomId, WorkItem Item, Guid Token, PeerOutcome Outcome, bool ConfirmedStop, bool Late, CancellationToken Host);
+    // already has an outcome, this one or a recovery's, is left alone. Late and Interrupted say what had reached the turn
+    // when it ended: the room's deadline, and a pause, cancel or host stop. Waiting for the log cannot change them.
+    sealed record Settlement(Guid RoomId, WorkItem Item, Guid Token, PeerOutcome Outcome, bool ConfirmedStop, bool Late, bool Interrupted, CancellationToken Host);
     Settlement? unsettled;
 
     public PeerCoordinator(IPeerLog log, IPeerPolicy policy, IEnumerable<IPeerAgent> agents, Func<string, bool> containsCredential, TimeProvider? clock = null)
@@ -194,7 +194,8 @@ public sealed class PeerCoordinator
             // Whether the host stopped this turn is decided here, at the settlement boundary, whatever the adapter returned.
             try
             {
-                unsettled = new(roomId, item, token, outcome, confirmedStop, clock.GetUtcNow() >= work.DeadlineUtc, cancellation);
+                unsettled = new(roomId, item, token, outcome, confirmedStop, clock.GetUtcNow() >= work.DeadlineUtc,
+                    stop.IsCancellationRequested || cancellation.IsCancellationRequested, cancellation);
                 if (!await WriteUnsettled()) throw new ContractException(ErrorCode.Unavailable);
             }
             finally { gate.Release(); }
@@ -366,7 +367,7 @@ public sealed class PeerCoordinator
 
     async Task<bool> Settle(Settlement pending)
     {
-        var (roomId, item, token, outcome, confirmedStop, late, host) = pending;
+        var (roomId, item, token, outcome, confirmedStop, late, interrupted, host) = pending;
         var state = await Load(roomId, CancellationToken.None);
         // Decided after the state read, at the commit decision: a host stop that arrives while settlement is reading the log
         // still prevents a known result from being published.
@@ -398,7 +399,8 @@ public sealed class PeerCoordinator
         else if (late) { events.Add(Settled(TurnStatus.TimedOut, PeerReasons.LateSettlement)); DropIntents(PeerReasons.LateSettlement); }
         // A pause, cancel or host stop reached this claim but the agent finished anyway (frozen Amendment 3, rooms-contract-v1-amendments.md §10 points 1-2):
         // the claim settles once as Cancelled, its answer, dissent and intents are discarded, and it is never run again.
-        else if (state.OpenClaimInterrupted || hostStopped)
+        // A limit or a sign-in failure that came first is no answer. It is recorded as itself, so that the account is held.
+        else if ((state.OpenClaimInterrupted || hostStopped) && (interrupted || outcome.Status is not (TurnStatus.UsageLimited or TurnStatus.AuthRequired)))
         {
             events.Add(Settled(TurnStatus.Cancelled, PeerReasons.InterruptedLate));
             DropIntents(PeerReasons.InterruptedLate);
@@ -410,7 +412,11 @@ public sealed class PeerCoordinator
                 Disagreements = outcome.Status == TurnStatus.Success ? outcome.Disagreements : [] });
             if (schedule is null)
             {
-                if (outcome.Status == TurnStatus.Success) Plan(state, item, outcome.Intents, events);
+                if (outcome.Status == TurnStatus.Success)
+                {
+                    // A fault of the screen or the policy is no refusal by the log: the next step recovers the claim as Unknown.
+                    try { Plan(state, item, outcome.Intents, events); } catch { unsettled = null; throw; }
+                }
             }
             else
             {
