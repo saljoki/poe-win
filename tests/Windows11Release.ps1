@@ -46,8 +46,12 @@ if ($Phase -eq 'Prepare') {
     & $installer -Payload $PreviousPayload
     $before=[IO.File]::ReadAllText("$state\version")
     $sid=[IO.File]::ReadAllText("$state\worker.sid")
+    $previousStart=Get-Date
     Start-ScheduledTask PoeWin-Fixture
-    Wait-Until { @(Rows | Where-Object {$_.job -eq 'build' -and $_.status -eq 'ok'}).Count -eq 1 -and (Get-ScheduledTask PoeWin-Fixture).State -ne 'Running' } 'Previous payload failed its fixture' | Out-Null
+    Wait-Until {
+        (Test-FixtureTaskComplete PoeWin-Fixture $previousStart) -and
+        @(Rows | Where-Object {$_.job -eq 'build' -and $_.status -eq 'ok'}).Count -eq 1
+    } 'Previous payload failed its fixture' | Out-Null
     $history=(Get-FileHash "$state\ledger.jsonl").Hash
     & $installer -Payload $Payload
     $after=[IO.File]::ReadAllText("$state\version")
@@ -83,7 +87,7 @@ if ($rows.Count -ne 1) { throw 'Expected exactly one fixture from the sign-out t
     Write-Output "Sign out before $trigger and sign back in after the fixture completes. Then run ArmReboot."
     return
 }
-$data=Get-Content -Raw -LiteralPath $proof | ConvertFrom-Json
+$data=[IO.File]::ReadAllText($proof) | ConvertFrom-Json
 if ($Phase -eq 'ArmReboot') {
     if (-not $RestartDisposableVM -or $data.stage -ne 'armed') { throw 'ArmReboot requires an armed VM and explicit -RestartDisposableVM.' }
     $id=[IO.File]::ReadAllText("$state\release-signout-run")
@@ -116,6 +120,7 @@ if ($Phase -eq 'ArmReboot') {
 }
 if ($data.stage -ne 'reboot-armed' -or ([DateTimeOffset]$os.LastBootUpTime) -le [DateTimeOffset]$data.bootBefore) { throw 'A new Windows boot is required.' }
 Wait-Until {
+    if (!(Test-FixtureTaskComplete PoeWin-Recover $os.LastBootUpTime)) { return $false }
     $rows=@(Rows | Where-Object id -eq $data.interruptedId)
     $rows.Count -eq 1 -and $rows[0].status -eq 'fail' -and $rows[0].summary -like '*interrupted*'
 } 'Startup did not recover the interrupted run exactly once' | Out-Null
@@ -123,6 +128,7 @@ Wait-Until {
 $begin=[DateTimeOffset]::UtcNow
 Start-ScheduledTask PoeWin-Fixture
 $data.postBootId=Wait-Until {
+    if (!(Test-FixtureTaskComplete PoeWin-Fixture $begin.LocalDateTime)) { return $false }
     $rows=@(Rows | Where-Object { [DateTimeOffset]$_.started -ge $begin -and $_.repo -eq 'fixture' -and $_.status -eq 'ok' })
     if ($rows.Count -eq 1) { $rows[0].id }
 } 'New post-boot fixture did not complete'

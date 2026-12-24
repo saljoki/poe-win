@@ -24,6 +24,7 @@ function Begin-Fixture([int]$Seconds) {
     [IO.File]::WriteAllText((Join-Path $state 'duration'),[string]$Seconds)
     $ledger=Join-Path $state 'ledger.jsonl'
     $previous=[IO.FileInfo]::new($ledger).Length
+    $started = Get-Date
     Start-ScheduledTask 'PoeWin-Fixture'
     $id = Wait-For {
         if ([IO.FileInfo]::new($ledger).Length -gt $previous) {
@@ -47,7 +48,7 @@ function Begin-Fixture([int]$Seconds) {
         if ($ended -and $ended.status -eq 'fail') { throw "Fixture $id failed before readiness: $($ended.summary)" }
         Get-FixtureProcesses $exe $id
     } "Restricted fixture did not start child for $id"
-    return @{ Id=$id; Pids=@($fixture.Parent,$fixture.Child) }
+    return @{ Id=$id; Started=$started; Pids=@($fixture.Parent,$fixture.Child) }
 }
 function Assert-End($Run,[string]$Status,[string]$Reason) {
     Wait-For {
@@ -77,6 +78,8 @@ try {
     $errorRow=[IO.File]::ReadAllText($diagnostic) | ConvertFrom-Json
     if (@($errorRow.PSObject.Properties.Name | Sort-Object) -join ',' -ne 'code,method') {throw 'Unexpected diagnostic fields'}
     $run = Begin-Fixture 3
+    # Exercise the release drill's completion check against a real task before reading the result.
+    Wait-For { Test-FixtureTaskComplete PoeWin-Fixture $run.Started } 'Scheduled fixture did not complete successfully' | Out-Null
     Assert-End $run 'ok' 'passed access checks'
     if ([IO.File]::Exists($diagnostic)) {throw 'Successful supervision retained a stale error'}
     Write-Output 'PASS successful supervision clears the previous fixture diagnostic'

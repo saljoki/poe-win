@@ -10,13 +10,16 @@ Use a disposable Windows 11 Pro x64 machine with the x64 .NET 10 SDK. From the c
 
 ```powershell
 dotnet run --project tests/PoeWin.Tests -c Release
-dotnet publish src/PoeWin -c Release -r win-x64 -o out
+dotnet publish src/PoeWin -c Release -r win-x64 -p:NuGetLockFilePath=obj/pilot.packages.lock.json -o out
+dotnet publish tests/PoeWin.Tests -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:NuGetLockFilePath=obj/stubs.packages.lock.json -o out/stubs
 ```
 
-In an elevated, 64-bit Windows PowerShell window, run the lifecycle drill on a clean VM. It registers real scheduled tasks and a local worker, exercises them with an offline fixture, and removes the tasks and worker. It retains the ledger and dashboard for inspection.
+The second publish builds the offline test helper in `out/stubs`. Only the supervisor is installed. The Windows restore files stay under `obj` to preserve the checked-in package locks.
+
+From the checkout in an elevated, 64-bit Windows PowerShell window, run the lifecycle drill on a clean VM. It registers real scheduled tasks and a local worker, exercises them with an offline fixture, and removes the tasks and worker. It retains the ledger and dashboard for inspection.
 
 ```powershell
-.\tests\WindowsPilot.ps1 -Payload .\out
+.\tests\WindowsPilot.ps1 -Payload .\out -StubPayload .\out\stubs
 ```
 
 ### Run the drills in Windows Sandbox
