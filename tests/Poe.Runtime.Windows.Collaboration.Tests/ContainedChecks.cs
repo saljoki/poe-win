@@ -13,11 +13,11 @@ internal static class ContainedChecks
 {
     const string Sid="S-1-5-21-1-2-3-1001";
     static readonly NativeSeatProvider[] Providers=[NativeSeatProvider.Grok,NativeSeatProvider.Antigravity];
-    static ContainedSeat Seat(NativeSeatProvider provider)=>ContainedDrill.Seat(provider,Sid,@"C:\Program Files\Poe\client.exe",DateTimeOffset.UtcNow.AddMinutes(-1));
-    static TurnRequest Request(ContainedSeat seat,string role=ContainedStandIn.Complete,int seconds=60)=>new(Guid.NewGuid(),Guid.NewGuid(),seat.AgentId,1,
+    internal static ContainedSeat Seat(NativeSeatProvider provider)=>ContainedDrill.Seat(provider,Sid,@"C:\Program Files\Poe\client.exe",DateTimeOffset.UtcNow.AddMinutes(-1));
+    internal static TurnRequest Request(ContainedSeat seat,string role=ContainedStandIn.Complete,int seconds=60)=>new(Guid.NewGuid(),Guid.NewGuid(),seat.AgentId,1,
         TurnPurpose.InitialAssessment,RoomMode.Roundtable,role,new([],false,null),DateTimeOffset.UtcNow.AddSeconds(seconds),[Capability.StructuredResponse]);
     static AgentRegistration Registration(ContainedSeat seat)=>new(seat.AgentId,seat.ProviderId,seat.ModelId,[Capability.StructuredResponse],"fixture."+seat.Name,true,Entitlement.Permitted);
-    static TurnResult Answered(string text="done")=>new(TurnStatus.Success,text,null,null,[]);
+    internal static TurnResult Answered(string text="done")=>new(TurnStatus.Success,text,null,null,[]);
 
     internal static async Task Run(Action<bool,string> check)
     {
@@ -34,6 +34,7 @@ internal static class ContainedChecks
             Launch(check,root);
             foreach(var provider in Providers)await Stopped(check,root,provider);
             await Task.WhenAll(Providers.Select(provider=>Turns(check,root,provider)).Append(Decisions(check)));
+            await ContainedOrders.Run(check,root);
         }
         finally {Directory.Delete(root,true);}
     }
@@ -147,7 +148,7 @@ internal static class ContainedChecks
     }
 
     // A home, an empty turn folder below it and a client file, with the pin that matches the file.
-    static (string Home,string Turn,string File,PinnedClient Client) Place(string root,NativeSeatProvider provider)
+    internal static (string Home,string Turn,string File,PinnedClient Client) Place(string root,NativeSeatProvider provider)
     {
         string home=Path.Combine(root,Guid.NewGuid().ToString("N")),turn=Path.Combine(home,"local","turn"),file=Path.Combine(root,Guid.NewGuid().ToString("N")+".exe");
         Directory.CreateDirectory(turn);File.WriteAllText(file,"stand-in "+provider);
@@ -186,7 +187,7 @@ internal static class ContainedChecks
     }
 
     // Every wait below ends within this, so a client or a turn that is stuck fails its own check by name.
-    static async Task<T> Soon<T>(Task<T> task,string name)
+    internal static async Task<T> Soon<T>(Task<T> task,string name)
     {
         try{return await task.WaitAsync(TimeSpan.FromSeconds(30));}
         catch(TimeoutException e){throw new TimeoutException(name+" did not come within 30 s",e);}
@@ -244,7 +245,7 @@ internal static class ContainedChecks
         internal Task<int> Exit=>exit.Task;
         // The prompt's role, or null when the client ended without a prompt.
         internal Task<string?> Prompted=>prompted.Task;
-        internal Task<TurnResult> Turn(IContainedPlan plan,CancellationToken cancel,bool proven=true)=>ContainedTurn.RunAsync(plan,input,output,error,exit.Task,()=>{
+        internal Task<TurnResult> Turn(IContainedPlan plan,CancellationToken cancel,bool proven=true)=>ContainedTurn.RunAsync(plan,input,output,error,()=>exit.Task.IsCompleted?exit.Task.Result:null,()=>{
             Stops++;ExitedFirst=exit.Task.IsCompleted;StoppedAfter=since.Elapsed;Close();exit.TrySetResult(1);return Task.FromResult(proven);},cancel);
         public ValueTask DisposeAsync(){Close();input.Dispose();output.Dispose();error.Dispose();return ValueTask.CompletedTask;}
     }
@@ -280,8 +281,10 @@ internal static class ContainedChecks
             }
             var result=await Soon(execution,label+": the end of the turn");
             var (status,code)=proven?ContainedDrill.Expected(seat,mode):(TurnStatus.Unknown,"runtime.cleanup_unverified");
-            check(result.Status==status && (code==null || result.DiagnosticCode==code) && result.Answer==(status==TurnStatus.Success?ContainedStandIn.Answer:null),
-                label+": the turn ends as "+result.Status+" ("+(result.DiagnosticCode??"ok")+")");
+            bool right=result.Status==status && (code==null || result.DiagnosticCode==code) && result.Answer==(status==TurnStatus.Success?ContainedStandIn.Answer:null);
+            // What went wrong in the client itself, unless its pipes were just closed under it.
+            var fault=!right && started.Task.IsCompletedSuccessfully?started.Task.Result.Fault:null;
+            check(right,label+": the turn ends as "+result.Status+" ("+(result.DiagnosticCode??"ok")+")"+(fault is null or IOException or ObjectDisposedException?"":", but its client failed with "+fault));
             await using var running=await Soon(started.Task,label+": the start of the client");
             check(running.Stops==1 && running.Exit.IsCompleted,label+": the process tree is ended exactly once");
             string? role=await Soon(running.Prompted,label+": the client's end");
@@ -289,35 +292,35 @@ internal static class ContainedChecks
             if(mode=="complete" && proven)check(running.ExitedFirst && await running.Exit==0,label+": the client finished by itself once its input ended");
             if(mode=="orphan")check(running.ExitedFirst && running.StoppedAfter<TimeSpan.FromSeconds(10),label+": a child that outlives the client neither delays nor loses its answer");
             if(mode=="tool-call")check(!running.ExitedFirst && running.StoppedAfter<TimeSpan.FromSeconds(5),label+": a refused tool call ends the client within seconds");
+            if(!grok && mode is "cancel" or "deadline")check(running.StoppedAfter<TimeSpan.FromSeconds(5),label+": a client that cannot be asked to stop is ended at once");
             if(mode=="ignored-tool-call")check(running.StoppedAfter<TimeSpan.FromSeconds(10),label+": a client that carries on after a refused tool call is ended within seconds");
         }
         await Task.WhenAll(new[]{"complete","orphan","tool-call","cancel","deadline"}.Concat(grok?["ignored-tool-call","ignored-cancel"]:Array.Empty<string>()).Select(mode=>One(mode)).Append(One("complete",proven:false)));
     }
 
     // Conversations that no client should have, to show what the turn makes of them.
-    sealed class Scripted(Func<Stream,Task<int>,CancellationToken,Task<TurnResult>> talk) : IContainedPlan
+    sealed class Scripted(Func<Stream,Task<int?>,CancellationToken,Task<TurnResult>> talk,TimeSpan grace) : IContainedPlan
     {
         public IReadOnlyList<string> Arguments=>[];
         public void ApplyEnvironment(IDictionary<string,string?> environment){}
         public string? Confirm()=>null;
-        public Task<TurnResult> ConverseAsync(Stream input,Stream output,Stream error,Task<int> exit,CancellationToken cancel)=>talk(input,exit,cancel);
+        public TimeSpan StopGrace=>grace;
+        public Task<TurnResult> ConverseAsync(Stream input,Stream output,Stream error,Task<int?> exit,CancellationToken cancel)=>talk(input,exit,cancel);
         public void Dispose(){}
     }
 
     static async Task Decisions(Action<bool,string> check)
     {
-        async Task<(TurnResult? Result,Exception? Error,TimeSpan Stopped,int Stops,bool InputClosed)> Go(Func<Stream,Task<int>,CancellationToken,Task<TurnResult>> talk,
-            CancellationToken cancel=default,bool proven=true,bool exited=false)
+        async Task<(TurnResult? Result,Exception? Error,TimeSpan Stopped,int Stops,bool InputClosed)> Go(Func<Stream,Task<int?>,CancellationToken,Task<TurnResult>> talk,
+            CancellationToken cancel=default,bool proven=true,bool exited=false,TimeSpan? grace=null)
         {
-            var exit=new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-            if(exited)exit.SetResult(0);
             using var input=new MemoryStream();
             var since=Stopwatch.StartNew();
             TimeSpan stopped=default;int stops=0;bool closed=false;
             try
             {
-                var result=await ContainedTurn.RunAsync(new Scripted(talk),input,Stream.Null,Stream.Null,exit.Task,()=>{
-                    stops++;stopped=since.Elapsed;closed=!input.CanWrite;exit.TrySetResult(1);return Task.FromResult(proven);},cancel).WaitAsync(TimeSpan.FromSeconds(30));
+                var result=await ContainedTurn.RunAsync(new Scripted(talk,grace??ContainedTurn.CancelGrace),input,Stream.Null,Stream.Null,()=>exited?0:null,()=>{
+                    stops++;stopped=since.Elapsed;closed=!input.CanWrite;return Task.FromResult(proven);},cancel).WaitAsync(TimeSpan.FromSeconds(30));
                 return (result,null,stopped,stops,closed);
             }
             catch(Exception e){return (null,e,stopped,stops,closed);}
@@ -336,6 +339,8 @@ internal static class ContainedChecks
         var gone=Go((_,_,_)=>never.Task,exited:true);
         var reading=Go(async (_,_,_)=>{await Task.Delay(500);return Failed();},exited:true);
         var waits=Go(async (_,exit,_)=>{await exit;return Failed();},late.Token);
+        int? code=1;
+        var atOnce=Go(async (_,exit,_)=>{code=await exit;return Failed();},late.Token,grace:TimeSpan.Zero);
         var unproven=Go((_,_,_)=>Task.FromResult(Failed()),proven:false);
 
         var a=await slow;
@@ -350,6 +355,8 @@ internal static class ContainedChecks
         check(a.Result is {Status:TurnStatus.Cancelled,DiagnosticCode:"runtime.cancelled"} && a.Stops==1,"a cancelled conversation is a cancelled turn");
         a=await waits;
         check(a.Result?.DiagnosticCode=="scripted.failed" && a.Stopped>=ContainedTurn.CancelGrace-TimeSpan.FromMilliseconds(100),"a conversation may take its time to confirm a stop, up to a limit");
+        a=await atOnce;
+        check(a.Result?.DiagnosticCode=="scripted.failed" && code==null && a.Stopped<ContainedTurn.ExitGrace,"a client that cannot be asked to stop is ended at once, and has no exit code of its own");
         a=await silent;
         check(a.Result is {Status:TurnStatus.Unknown,DiagnosticCode:"runtime.io_failed"} && a.Stopped<ContainedTurn.CancelGrace+TimeSpan.FromSeconds(5),"a conversation that never returns leaves the turn unknown");
         a=await gone;

@@ -83,30 +83,15 @@ internal static partial class SeatJob
         var child=StartSuspended(seat.Executable,[seat.Executable,..plan.Arguments],job,scratch,environment,input,output,error);
         using var process=child.Process;
         using var thread=child.Thread;
-        var exit=new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var watching=new CancellationTokenSource();
         bool resumed=false,stopped=false;
         async Task<bool> StopAsync()
         {
             stopped=true;
             // Terminate even after a normal exit: a descendant can still hold a pipe or the scratch.
-            bool clean=await StopTreeAsync(job,measured);
-            await watching.CancelAsync();
-            exit.TrySetResult(1);
-            return clean;
+            return await StopTreeAsync(job,measured);
         }
-        async Task WatchAsync()
-        {
-            while(!watching.IsCancellationRequested)
-            {
-                uint state=WaitForSingleObject(process,0);
-                if(state==0 && GetExitCodeProcess(process,out uint code)){exit.TrySetResult(unchecked((int)code));return;}
-                // A wait that fails leaves the exit unknown. The tree is ended with the conversation or at the deadline.
-                if(state!=258)return;
-                await Task.Delay(30);
-            }
-        }
-        var watch=Task.CompletedTask;
+        // A look that fails leaves the exit unknown. The tree is ended with the conversation or at the deadline.
+        int? Exited()=>WaitForSingleObject(process,0)==0 && GetExitCodeProcess(process,out uint code)?unchecked((int)code):null;
         TurnResult result;
         try
         {
@@ -117,17 +102,12 @@ internal static partial class SeatJob
             uint suspended=ResumeThread(thread);
             resumed=suspended!=uint.MaxValue;
             Require(suspended==1,"resume attested contained seat");
-            watch=WatchAsync();
-            return await ContainedTurn.RunAsync(plan,input,output,error,exit.Task,StopAsync,cancel);
+            return await ContainedTurn.RunAsync(plan,input,output,error,Exited,StopAsync,cancel);
         }
         catch(OperationCanceledException) when(!resumed && cancel.IsCancellationRequested){result=Cancelled();}
         // Before resume nothing ran: refuse. After it the client may have reached its provider.
         catch(Exception e) when(BoundaryFailure(e)){result=resumed?WindowsTurnLauncher.Stop(TurnStatus.Unknown,"runtime.io_failed"):Refuse();}
-        finally
-        {
-            if(!stopped && !await StopAsync())result=Unknown();
-            await watch;
-        }
+        finally {if(!stopped && !await StopAsync())result=Unknown();}
         return result;
     }
 }

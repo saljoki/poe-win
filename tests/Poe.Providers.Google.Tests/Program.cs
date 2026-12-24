@@ -79,10 +79,12 @@ try
     {
         // Complete output, both pipes closed, and an exit the launcher has not yet established.
         var full = Scenarios.For("success", cwd);
-        var pendingExit = new TaskCompletionSource<int>();
+        var pendingExit = new TaskCompletionSource<int?>();
         var capture = AntigravityTranscript.CaptureAsync(new MemoryStream(full.Stdout), new MemoryStream(), pendingExit.Task, cwd, cancelled.Token);
         Thread.Sleep(200);
         cancelled.Cancel();
+        Check(!capture.IsCompleted, "a cancelled capture leaves it to the launcher to end the process");
+        pendingExit.SetResult(null);
         bool stopped = Task.WhenAny(capture, Task.Delay(TimeSpan.FromSeconds(5))).GetAwaiter().GetResult() == capture;
         Check(stopped, "cancellation ends a capture that has read all output but is still waiting for the process to exit");
         bool cancelledOut = false;
@@ -91,15 +93,16 @@ try
     }
     using (var cancelled = new CancellationTokenSource())
     {
-        var never = new TaskCompletionSource<int>();
-        var pipe = new BlockingStream();
+        var never = new TaskCompletionSource<int?>();
+        var pipe = new LingeringStream([]);
         var capture = AntigravityTranscript.CaptureAsync(pipe, new MemoryStream(), never.Task, cwd, cancelled.Token);
         cancelled.Cancel();
+        pipe.End(); never.SetResult(null);
         bool threw = false;
         try { capture.GetAwaiter().GetResult(); } catch (OperationCanceledException) { threw = true; }
         Check(threw, "cancellation stops a capture that is still reading");
     }
-    // Cancelled before the CLI is gone: a finished reading and what stderr has delivered by then decide. A quota stop holds the account, and
+    // Cancelled before the CLI is gone, and then ended by the launcher: what the CLI has said by then decides. A quota stop holds the account, and
     // a session without a result leaves it unknown what was used. Everything else ends as cancelled.
     const string Quota = "Error: RESOURCE_EXHAUSTED";
     foreach (var (scenario, more, stderr, open, errorOpen, kept, when) in new[] {
@@ -126,17 +129,46 @@ try
         ("success", "", "", true, false, TurnStatus.Cancelled, "its output is still open") })
     {
         using var cancelled = new CancellationTokenSource();
-        static MemoryStream Pipe(byte[] bytes, bool open) => open ? new LingeringStream(bytes) : new MemoryStream(bytes);
+        var exit = new TaskCompletionSource<int?>();
+        var pipes = new List<LingeringStream>();
+        MemoryStream Pipe(byte[] bytes, bool open)
+        {
+            if (!open) return new MemoryStream(bytes);
+            pipes.Add(new(bytes));
+            return pipes[^1];
+        }
         // Both streams answer at once, so when the call returns the capture has read everything there is and is waiting.
         var capture = AntigravityTranscript.CaptureAsync(Pipe([.. Scenarios.For(scenario, cwd).Stdout, .. Encoding.UTF8.GetBytes(more)], open),
-            Pipe(Encoding.UTF8.GetBytes(stderr), errorOpen), new TaskCompletionSource<int>().Task, cwd, cancelled.Token);
+            Pipe(Encoding.UTF8.GetBytes(stderr), errorOpen), exit.Task, cwd, cancelled.Token);
         bool waiting = !capture.IsCompleted;
         cancelled.Cancel();
+        foreach (var pipe in pipes) pipe.End();
+        exit.SetResult(null);
         TurnResult? ended = null;
         try { ended = capture.WaitAsync(TimeSpan.FromSeconds(30)).GetAwaiter().GetResult(); } catch (OperationCanceledException) { }
         Check(waiting && (kept == TurnStatus.Cancelled ? ended is null :
                 ended?.Status == kept && ended.DiagnosticCode == (kept == TurnStatus.Unknown ? "antigravity.no-result" : "antigravity.limit")),
             $"{scenario}: cancelled while {when}, the capture ends as {kept}");
+    }
+
+    // What stderr has delivered counts at once, whatever its size and wherever a read cuts it. The pipe stays open and the CLI does not exit.
+    {
+        string Padded(int size) => Quota.PadLeft(size);
+        int[] sizes = [1023, 1024, 1025, 3072, 5120];
+        foreach (int size in sizes)
+        {
+            var tail = new AntigravityTranscript.Tail();
+            _ = tail.ReadAsync(new LingeringStream(Encoding.UTF8.GetBytes(Padded(size))));
+            Check(tail.Text == Padded(size)[^Math.Min(size, 4096)..], $"stderr: a burst of {size} bytes is read while the pipe is open");
+        }
+        const string Split = "limite d\u00e9pass\u00e9e \u6f22\u5b57 \ud83d\ude80 " + Quota;
+        var cut = new AntigravityTranscript.Tail();
+        _ = cut.ReadAsync(new LingeringStream(Encoding.UTF8.GetBytes(Split), 1));
+        Check(cut.Text == Split, "stderr: characters split across reads are read whole");
+        var results = Task.WhenAll(sizes.Select(size => AntigravityTranscript.CaptureAsync(new LingeringStream(Scenarios.For("malformed-before-init", cwd).Stdout),
+            new LingeringStream(Encoding.UTF8.GetBytes(Padded(size))), new TaskCompletionSource<int?>().Task, cwd, default))).GetAwaiter().GetResult();
+        Check(results.All(r => r is { Status: TurnStatus.UsageLimited, DiagnosticCode: "antigravity.limit" }),
+            $"stderr: a quota stop at the end of {string.Join(", ", sizes)} bytes decides a setup stop while the pipe is open");
     }
 
     // ---- Invocation, settings and environment ----
@@ -660,11 +692,11 @@ namespace GoogleProviderChecks
             string cwd = Directory.CreateDirectory(Path.Combine(root, "launch-" + request.TurnId.ToString("N"))).FullName;
             var run = Scenarios.For(scenario, cwd);
             return await AntigravityTranscript.CaptureAsync(new MemoryStream(run.Stdout), new MemoryStream(Encoding.UTF8.GetBytes(run.Stderr)),
-                Task.FromResult(run.Exit), cwd, cancellation);
+                Task.FromResult<int?>(run.Exit), cwd, cancellation);
         }
     }
 
-    // Stops the first turn once the capture has read all there is and waits. The exit is never seen. A second launch would succeed.
+    // Stops the first turn once the capture has read all there is and waits, and then ends the process. A second launch would succeed.
     internal sealed class StoppingLauncher(string root, string scenario, string stderr, bool open, Action stop) : ITurnLauncher
     {
         public int Calls;
@@ -674,10 +706,12 @@ namespace GoogleProviderChecks
             if (++Calls > 1) return new(TurnStatus.Success, Scenarios.Answer, null, null, []);
             string cwd = Directory.CreateDirectory(Path.Combine(root, "launch-" + request.TurnId.ToString("N"))).FullName;
             byte[] output = Scenarios.For(scenario, cwd).Stdout, error = Encoding.UTF8.GetBytes(stderr);
-            var capture = AntigravityTranscript.CaptureAsync(open ? new LingeringStream(output) : new MemoryStream(output),
-                open ? new LingeringStream(error) : new MemoryStream(error), new TaskCompletionSource<int>().Task, cwd, cancellation);
+            var exit = new TaskCompletionSource<int?>();
+            LingeringStream lingering = new(output), errors = new(error);
+            var capture = AntigravityTranscript.CaptureAsync(open ? lingering : new MemoryStream(output), open ? errors : new MemoryStream(error), exit.Task, cwd, cancellation);
             Waited = !capture.IsCompleted;
             stop();
+            lingering.End(); errors.End(); exit.SetResult(null);
             return await capture;
         }
     }
@@ -770,28 +804,15 @@ namespace GoogleProviderChecks
         }
     }
 
-    // Gives its bytes and then stays open, as the output of a CLI that has not exited.
-    internal sealed class LingeringStream(byte[] bytes) : MemoryStream(bytes)
+    // Gives its bytes, at most so many in one read, and then stays open until it is ended, as the output of a CLI that has not exited.
+    internal sealed class LingeringStream(byte[] bytes, int most = int.MaxValue) : MemoryStream(bytes)
     {
+        readonly TaskCompletionSource ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void End() => ended.TrySetResult();
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            if (Position < Length) return await base.ReadAsync(buffer, cancellationToken);
-            await Task.Delay(Timeout.Infinite, cancellationToken);
-            return 0;
+            if (Position == Length) await ended.Task.WaitAsync(cancellationToken);
+            return await base.ReadAsync(buffer[..Math.Min(most, buffer.Length)], cancellationToken);
         }
-    }
-
-    // A pipe that never delivers data until its reader is cancelled.
-    internal sealed class BlockingStream : Stream
-    {
-        public override bool CanRead => true; public override bool CanSeek => false; public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException(); public override long Position { get => 0; set => throw new NotSupportedException(); }
-        public override void Flush() { }
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        { await Task.Delay(Timeout.Infinite, cancellationToken); return 0; }
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }
