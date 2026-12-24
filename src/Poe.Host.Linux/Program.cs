@@ -1,5 +1,6 @@
 using System.Text;
 using Microsoft.Extensions.Hosting;
+using Poe.Contracts;
 using Poe.Runtime.Linux;
 
 namespace Poe.Host.Linux;
@@ -77,6 +78,12 @@ internal static class Program
             System.Security.Cryptography.CryptographicException or IOException)
         {
             Console.Error.WriteLine("Rooms host refused to start: " + e.Message);
+            return 3;
+        }
+        // The store's own refusal, for example because another process has held the database for more than five seconds.
+        catch (ContractException e)
+        {
+            Console.Error.WriteLine($"Rooms host refused to start: the Rooms database answered {e.Code}.");
             return 3;
         }
     }

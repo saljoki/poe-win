@@ -35,7 +35,7 @@ internal static partial class HostChecks
         await OutcomeRefusedForGood();
         // Each of these waits until the store has refused a write, twice 5 s or more, so they run side by side.
         await Task.WhenAll(RefusedOutcome(RoomAction.Pause, released: true), RefusedOutcome(RoomAction.Cancel, released: true),
-            RefusedOutcome(RoomAction.Pause, released: false), OutcomeAfterFailedStop(), EarlyStopWithBusyStore());
+            RefusedOutcome(RoomAction.Pause, released: false), OutcomeAfterFailedStop(), EarlyStopWithBusyStore(), BusyStart());
         await RequestStillArriving();
         await BusyStore(released: true, readers: false);
         await BusyStore(released: true, readers: true);
@@ -312,6 +312,21 @@ internal static partial class HostChecks
         }
         Check(status == 1 && fixture.Log.Errors == 1 && (await fixture.ReopenAsync(roomId)).Room.State == RoomState.Running,
             label + ": the same budget ends the stop, and the host exits 1 (" + status + ")");
+    }
+
+    // Not a stop: the start fails by itself, so nothing is paused. The host says why instead of crashing.
+    static async Task BusyStart()
+    {
+        await using var fixture = new StopFixture(CleanCancel, Task.CompletedTask);
+        Guid roomId; int status;
+        await using (var seed = await fixture.BuildAsync()) roomId = await StopFixture.StartRoomAsync(seed);
+        await using (var host = await fixture.BuildAsync())
+        {
+            using var other = fixture.Hold(readers: false);
+            status = await Task.Run(() => Poe.Host.Linux.Program.Guarded(() => LinuxRoomsHost.RunAsync(host))).WaitAsync(StopWait);
+        }
+        Check(status == 3 && fixture.Log.Errors == 0 && (await fixture.ReopenAsync(roomId)).Room.State == RoomState.Running,
+            "start with the database held for longer than the store waits: the host refuses with exit 3 and pauses nothing (" + status + ")");
     }
 
     // The operator's pause or cancel ends the turn while another writer holds the database for longer than the store waits.
