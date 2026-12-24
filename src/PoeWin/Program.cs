@@ -17,6 +17,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Poe.Contracts;
 using Poe.Collaboration.Engine;
 using Poe.Collaboration.Store;
@@ -532,7 +533,15 @@ internal static class RoomsPilot
         }
         finally
         {
-            try { await host.StopAsync(); }
+            try
+            {
+                await host.StopAsync();
+                if (pump is RoomsPump { StopRan: false } missed)
+                {
+                    using var budget = new CancellationTokenSource(host.Services.GetRequiredService<IOptions<HostOptions>>().Value.ShutdownTimeout);
+                    await missed.StopAsync(budget.Token);
+                }
+            }
             catch when (pump is RoomsPump rooms)
             {
                 // The stop already failed and was logged at the deadline. The caller disposes the host, and with it the
@@ -861,8 +870,10 @@ internal static class RoomsPilot
             Task.FromResult(PolicyDecision.Denied);
     }
 
-    internal sealed class PilotPump(IRoomStore store, RoomService engine, Caller actor, ILogger<PilotPump> logger) : RoomsPump(logger)
+    // sqlite is given only when store is a wrapper around it.
+    internal sealed class PilotPump(IRoomStore store, RoomService engine, Caller actor, ILogger<PilotPump> logger, SqliteRoomStore? sqlite = null) : RoomsPump(logger)
     {
+        readonly SqliteRoomStore turns = sqlite ?? (SqliteRoomStore)store;
         bool recovered;
 
         public override async Task StartAsync(CancellationToken ct)
@@ -899,16 +910,13 @@ internal static class RoomsPilot
             {
                 var page = await store.ListAsync(after, RoomApi.MaxPageSize, CancellationToken.None);
                 foreach (var room in page.Items.Where(r => r.State == RoomState.Running))
-                    await Try(async () =>
-                    {
-                        // The engine leaves a room with an open claim that nobody is running to the next startup recovery.
-                        if (!await engine.PauseForHostStopAsync(actor, room.RoomId, CancellationToken.None) &&
-                            (await store.GetAsync(room.RoomId, CancellationToken.None)).State == RoomState.Running)
-                            throw new ContractException(ErrorCode.InvalidState);
-                    });
+                    await Try(() => engine.PauseForHostStopAsync(actor, room.RoomId, CancellationToken.None));
                 if (page.Items.Length < RoomApi.MaxPageSize) break;
                 after = page.Items[^1].RoomId;
             }
+            // A claim that nobody runs is left to the next startup recovery, whatever its room's state. The engine does not pause
+            // a Running room that has one.
+            await Try(async () => { if (await turns.HasOpenTurnAsync(CancellationToken.None)) throw new ContractException(ErrorCode.InvalidState); });
             if (refused is not null) ExceptionDispatchInfo.Throw(refused);
         }
 

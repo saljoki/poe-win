@@ -9,7 +9,7 @@ internal abstract class RoomsPump(ILogger logger) : BackgroundService, IHostedLi
 {
     protected ILogger Logger => logger;
 
-    // Write the outcome of every finished turn that the store has refused so far, whatever its room's state.
+    // Write what the store has refused of a finished turn so far: its outcome, whatever its room's state, and its pause.
     protected abstract Task SettlePendingAsync(CancellationToken ct);
 
     // One attempt to write those outcomes and then pause every room still Running. It throws unless all of it is durable.
@@ -30,11 +30,15 @@ internal abstract class RoomsPump(ILogger logger) : BackgroundService, IHostedLi
     public Task StartedAsync(CancellationToken ct) => Task.CompletedTask;
     public Task StoppedAsync(CancellationToken ct) => Task.CompletedTask;
 
+    // Whether StopAsync has been called. The .NET host does not call it if the stop came before it resolved its services.
+    internal bool StopRan { get; private set; }
+
     // Stop dispatching (a turn in flight settles as hostStopped), then pause every room still Running. Report the stop as
     // unsuccessful, by throwing, unless the scheduler finished and every pause is durable within the shutdown budget, which
     // is ct. Anything less is an unclean exit, and the host must say so.
     public override async Task StopAsync(CancellationToken ct)
     {
+        StopRan = true;
         bool paused = false;
         int reported = 0;
         void Report()
@@ -57,8 +61,8 @@ internal abstract class RoomsPump(ILogger logger) : BackgroundService, IHostedLi
         throw new InvalidOperationException("The Rooms host stop was not clean.");
     }
 
-    // For the host, after a failed stop and before it closes the store. A turn still settling ends first. Then the outcomes
-    // that the store refused are written. Returns false if one is still refused when ct ends the wait.
+    // For the host, after a failed stop and before it closes the store. A turn still settling ends first. Then what the store
+    // refused of it is written. Returns false if it is still refused when ct ends the wait.
     internal async Task<bool> FinishSettlingAsync(CancellationToken ct)
     {
         try { if (ExecuteTask is { } settling) await Task.WhenAny(settling).WaitAsync(ct); }

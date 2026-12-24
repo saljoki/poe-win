@@ -18,4 +18,9 @@ public sealed partial class SqliteRoomStore
         var room = Decode<Room>(row[0]);
         return room.RoomId == roomId && room.Version == roomVersion && room.State == RoomState.Running ? room : null;
     });
+
+    // Whether any room, whatever its state, has a claimed turn without an outcome. 0 is Acquired, written out so that SQLite
+    // can answer from the one_live_turn index.
+    public Task<bool> HasOpenTurnAsync(CancellationToken cancellation) =>
+        Transaction(cancellation, false, q => q.Number("SELECT EXISTS(SELECT 1 FROM turns WHERE disposition=0)") != 0);
 }
