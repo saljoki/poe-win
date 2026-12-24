@@ -97,7 +97,7 @@ Press Ctrl+C or Ctrl+Break in the host's window. Every profile stops in the same
 
 If the database is busy, the host tries to write a turn's outcome or a pause again until the time runs out. A refusal that cannot change ends the stop at once. The host has 30 seconds for all of this, the .NET default.
 
-A stop that arrives while the scheduler and the dashboard are starting works the same way. The window can then show the .NET error `Hosting failed to start`, and a line which says that the host was stopped while it was starting.
+A stop that arrives while the scheduler and the dashboard are starting works the same way. The window can then show the .NET error `Hosting failed to start`, and a line which says that the host was stopped while it was starting. A start that fails by itself is not such a stop, even if you had pressed Ctrl+C, for example when the database stays busy for more than five seconds. The host then exits with code 1 without event 5102 and pauses nothing.
 
 Nothing resumes a paused room for you. What you can do depends on the profile:
 
@@ -108,7 +108,7 @@ Nothing resumes a paused room for you. What you can do depends on the profile:
 
 **Exit code 0** means that the stop was clean: the scheduler finished, and every turn's outcome and every pause was written within that time. **Exit code 1** means that the stop was not clean, or that the host failed for another reason. Ctrl+C during the one-shot synthetic exercise, before the host serves anything, also gives 1.
 
-After an unclean stop the window shows event 5102, `Rooms host stop was not clean`. If the time runs out, the host logs it at that moment, even while the database is locked. After that it only finishes what belongs to a turn. In the two-seat pilot, a pause that is already being written can still land, but the stop stays unclean. If a turn is still settling, or the database still refuses its outcome or the pause that follows, the host keeps the database open until both are written, for at most 13 minutes, and then exits. Leave the window open until then.
+After an unclean stop the window shows event 5102, `Rooms host stop was not clean`. If the time runs out, the host logs it at that moment, even while the database is locked. After that it only finishes what belongs to a turn. In the two-seat pilot, a pause that is already being written can still land, but the stop stays unclean. If a turn is still settling, or the database still refuses its outcome or the pause that follows, the host keeps the database open until both are written, for at most 13 minutes, and then exits. Leave the window open until then. In the Alpha profile, a room whose agent still answered after the time ran out gets its pause at the next start.
 
 Closing the window, `Stop-Process`, signing out and restarting Windows end the process at once, so nothing in this section happens. This follows from the .NET and Windows documentation. The automated checks cover the stop itself, not the keys or the window.
 

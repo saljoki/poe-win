@@ -190,12 +190,13 @@ public sealed class PeerCoordinator
         {
             if (schedule is not null) await Task.Yield();
             var (outcome, confirmedStop) = await Invoke(work, cancellation, stop.Token);
+            // Before the gate: an operator's command can hold it for as long as the log is busy.
+            bool interrupted = stop.IsCancellationRequested || cancellation.IsCancellationRequested, late = clock.GetUtcNow() >= work.DeadlineUtc;
             await gate.WaitAsync(CancellationToken.None);
             // Whether the host stopped this turn is decided here, at the settlement boundary, whatever the adapter returned.
             try
             {
-                unsettled = new(roomId, item, token, outcome, confirmedStop, clock.GetUtcNow() >= work.DeadlineUtc,
-                    stop.IsCancellationRequested || cancellation.IsCancellationRequested, cancellation);
+                unsettled = new(roomId, item, token, outcome, confirmedStop, late, interrupted, cancellation);
                 if (!await WriteUnsettled()) throw new ContractException(ErrorCode.Unavailable);
             }
             finally { gate.Release(); }

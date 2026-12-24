@@ -37,7 +37,15 @@ internal sealed class SteppedClock : TimeProvider
 {
     DateTimeOffset now = DateTimeOffset.UnixEpoch;
     readonly List<SteppedTimer> timers = [];
-    public override DateTimeOffset GetUtcNow() { lock (timers) return now; }
+    // Runs once, inside the next read, after the time was taken.
+    internal Action? OnNextRead;
+    public override DateTimeOffset GetUtcNow()
+    {
+        DateTimeOffset read;
+        lock (timers) read = now;
+        Interlocked.Exchange(ref OnNextRead, null)?.Invoke();
+        return read;
+    }
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
         var timer = new SteppedTimer(this, callback, state);
@@ -324,6 +332,42 @@ internal static class PeerChecks
                     check(await limit.Settled() is [{ Status: { } written } settled] && (written, settled.Reason) == expect &&
                         (await limit.H.Coordinator.ReadAsync(limit.H.Room.RoomId, default)).State == kept, $"peer: a refused {label} is written as {expect.Item1}/{expect.Item2}");
                 }
+
+        // Another command is waiting for the busy log when the turn ends, so the settlement has to wait too. What happens in
+        // the meantime does not count as having reached the turn. Resume is refused: it only holds the place.
+        foreach (var (row, waiting, meanwhile, kept, answer) in new (string, Func<Harness, Task>, Action<SteppedClock, CancellationTokenSource>, PeerRoomState, TurnStatus)[]
+        {
+            ("an operator's pause is written first", h => h.Coordinator.PauseAsync(h.Room.RoomId, default), (_, _) => { }, PeerRoomState.Paused, TurnStatus.Cancelled),
+            ("the host stops", h => h.Coordinator.ResumeAsync(h.Room.RoomId, default), (_, host) => host.Cancel(), PeerRoomState.Running, TurnStatus.Cancelled),
+            ("the deadline passes", h => h.Coordinator.ResumeAsync(h.Room.RoomId, default), (time, _) => time.Advance(TimeSpan.FromHours(2)), PeerRoomState.Running, TurnStatus.Success),
+        })
+            foreach (var status in new[] { TurnStatus.UsageLimited, TurnStatus.AuthRequired, TurnStatus.Success })
+            {
+                var time = new SteppedClock();
+                var h = new Harness(clock: time);
+                using var host = new CancellationTokenSource();
+                var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var free = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var command = Task.CompletedTask;
+                h.Agents[A].Reply = (_, _) =>
+                {
+                    h.Log.DuringNextRead = () => free.Task;
+                    command = waiting(h);
+                    // The coordinator's first look at the clock after the turn. If there is none, it is waiting already.
+                    time.OnNextRead = () => { meanwhile(time, host); ended.TrySetResult(); };
+                    return Reply(status == TurnStatus.Success ? Answer("the answer") : new(status, null, [], [], "provider.stop"));
+                };
+                await h.Coordinator.OpenAsync(h.Room, default);
+                var step = h.Coordinator.StepAsync(h.Room.RoomId, host.Token);
+                if (await Task.WhenAny(ended.Task, Task.Delay(TimeSpan.FromSeconds(2))) != ended.Task) Interlocked.Exchange(ref time.OnNextRead, null)?.Invoke();
+                bool held = !command.IsCompleted && !step.IsCompleted;
+                free.SetResult();
+                try { await command; } catch (ContractException e) when (e.Code == ErrorCode.InvalidState) { }
+                await step;
+                var settled = (await h.Events()).Single(e => e.Kind == PeerEventKind.Settled);
+                check(held && settled.Status == (status == TurnStatus.Success ? answer : status) && (await h.Coordinator.ReadAsync(h.Room.RoomId, default)).State == kept,
+                    $"peer: {status} while {row} and the log is busy is written as {settled.Status}/{settled.Reason}");
+            }
     }
 
     // Every string the log holds, so a test can prove that an agent's exception text never reaches it.
