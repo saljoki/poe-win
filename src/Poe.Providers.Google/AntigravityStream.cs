@@ -38,9 +38,8 @@ public sealed class AntigravityReading
 // process can use it. The phase rules are the same: before the CLI reports init, every mismatch is a setup stop; after
 // init, it fails the turn; a result that came before init decides by its error. Changes from the overnight reader:
 // stops are AntigravityStreamException rather than ProviderStop or InvalidDataException; the total output bound is a
-// parameter; the result's usage counters are read; a reading cancelled after the result ends with that result; and init must
-// attest an empty tool list (below). Until the overnight adapter is switched to this reader in a separately approved PR, the
-// two must change together.
+// parameter; the result's usage counters are read; and init must attest an empty tool list (below). Until the overnight
+// adapter is switched to this reader in a separately approved PR, the two must change together.
 public static class AntigravityStream
 {
     public const int MaxEvent = 16 * 1024 * 1024;
@@ -73,13 +72,9 @@ public static class AntigravityStream
         string? answer = null, error = null;
         TokenUsage? usage = null;
         long total = 0;
-        while (true)
+        int count;
+        while ((count = await stream.ReadAsync(buffer, cancel)) > 0)
         {
-            int count;
-            try { count = await stream.ReadAsync(buffer, cancel); }
-            // The result is in and only the end of the output was awaited. The caller decides what a cancelled turn makes of it.
-            catch (OperationCanceledException) when (cancel.IsCancellationRequested && finished) { break; }
-            if (count == 0) break;
             total += count;
             if (total > maxTotal) throw Oversize("stream_too_large");
             for (int start = 0; start < count;)

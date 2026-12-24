@@ -49,11 +49,13 @@ internal static class FixedSeatProbe
         return await Observed(plan,async (observation,report)=>{
             using var prompt=JsonDocument.Parse(await Console.In.ReadToEndAsync());
             var role=prompt.RootElement.GetProperty("role").GetString();
-            if(role is not ("fixture-complete" or "fixture-hold")) throw new InvalidDataException();
+            if(role is not ("fixture-complete" or "fixture-hold" or "fixture-limit")) throw new InvalidDataException();
             if ((mounted!=null)!=(observation.ToolMessage!=null)) throw new InvalidDataException();
             string? read=mounted==null ? null : await mounted.ReadAsync(observation.ToolMessage!.Value);
-            report(role=="fixture-hold");
-            if(role=="fixture-hold") {await Task.Delay(TimeSpan.FromMinutes(2)); return 11;}
+            // The usage limit is in the pipe before the drill hears of this client, and so before it stops the turn.
+            if(role=="fixture-limit") Console.WriteLine(UsageLimit);
+            report(role!="fixture-complete");
+            if(role!="fixture-complete") {await Task.Delay(TimeSpan.FromMinutes(2)); return 11;}
             if (mounted==null) Answer(family,toolCall:false);
             else foreach (string line in mounted.Transcript(read!)) Console.WriteLine(line);
             return 0;
@@ -198,13 +200,16 @@ internal static class FixedSeatProbe
         // hold: the client waits with a descendant until it is ended. orphan: it answers and exits, leaving the descendant.
         using var child=!probe && plan.Scenario is "hold" or "orphan" ? Process.Start(new ProcessStartInfo(Environment.ProcessPath!)
             {UseShellExecute=false,ArgumentList={"--fixed-descendant"}}) : null;
+        // limit: it reports a usage limit, before the drill can see its report below, and then runs until it is ended.
+        bool limited=!probe && plan.Scenario=="limit";
+        if (limited) Console.WriteLine(UsageLimit);
         bool inJob=QueryInformationJobObject(IntPtr.Zero,9,out Limits limits,(uint)Marshal.SizeOf<Limits>(),out _);
         var names=Environment.GetEnvironmentVariables().Keys.Cast<string>().Where(n=>!n.StartsWith('=')).Order(StringComparer.OrdinalIgnoreCase).ToArray();
         File.AppendAllText(plan.Report,JsonSerializer.Serialize(new {Probe=probe,Pid=Environment.ProcessId,Child=child?.Id??0,
             Cwd=Environment.CurrentDirectory,Temp=Path.GetTempPath(),Names=names,InJob=inJob,Flags=limits.Basic.Flags,
             Active=limits.Basic.ActiveProcesses,ProcessBytes=(long)limits.ProcessBytes,JobBytes=(long)limits.JobBytes,
             Input=Convert.ToHexString(SHA256.HashData(input.ToArray())).ToLowerInvariant()})+"\n");
-        if ((child!=null && plan.Scenario=="hold") || (probe && plan.Scenario=="hang-probe")) { await Task.Delay(TimeSpan.FromMinutes(2)); return 11; }
+        if (limited || (child!=null && plan.Scenario=="hold") || (probe && plan.Scenario=="hang-probe")) { await Task.Delay(TimeSpan.FromMinutes(2)); return 11; }
         using var stdout=Console.OpenStandardOutput();
         if (plan.Scenario=="flood")
         {
@@ -225,6 +230,9 @@ internal static class FixedSeatProbe
         Answer(NativeFamily.Claude,toolCall:false);
         return 0;
     }
+
+    // How either client reports that its account is at its limit, as far as the shared reader knows (docs/collaboration/providers.md).
+    const string UsageLimit="""{"type":"fixture.error","code":"quota_exhausted"}""";
 
     // The transcript shapes of the pinned clients (Revision 3, decision 23 for Claude). With toolCall the
     // stand-in reports a tool call in its own transcript, as decision 22's reader must refuse.

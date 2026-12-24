@@ -25,7 +25,7 @@ JsonObject End(JsonNode id, string reason = "end_turn") => Ok(id, new JsonObject
 
 // A scripted agent: for each client message, the script returns the raw lines to send back (or null to stop the stream).
 async Task<(TurnResult Result, List<JsonObject> Sent)> Run(Func<JsonObject, List<JsonObject>, Task<IEnumerable<string>?>> script, CancellationToken cancel = default,
-    bool autoModel = true, string model = TestModel, Action<string, PipeStream>? sending = null)
+    bool autoModel = true, string model = TestModel, Action<string, PipeStream>? sending = null, Task? gone = null)
 {
     // A conforming agent: selecting the model returns the complete option list with it current. Scripts that test model
     // selection itself pass autoModel: false and answer session/set_config_option themselves.
@@ -53,7 +53,7 @@ async Task<(TurnResult Result, List<JsonObject> Sent)> Run(Func<JsonObject, List
     });
     // A hung exchange fails its check instead of stalling the suite.
     using var guard = cancel.CanBeCanceled ? null : new CancellationTokenSource(TimeSpan.FromSeconds(15));
-    var result = await GrokAcp.RunAsync(toAgent, fromAgent, "/tmp/turn", "the room prompt", model, guard?.Token ?? cancel);
+    var result = await GrokAcp.RunAsync(toAgent, fromAgent, "/tmp/turn", "the room prompt", model, guard?.Token ?? cancel, gone);
     toAgent.Complete(); fromAgent.Complete();
     await Task.WhenAny(agent, Task.Delay(2000));
     return (result, sent);
@@ -287,8 +287,12 @@ foreach (var (error, called, status, code) in new[] {
         $"usage hold: {name} is {seen.Status} for the caller, {(limited ? "holds the account at its limit" : "leaves the launch unended")}, and nothing more starts");
 }
 // The agent has answered and is gone when it is to be asked to stop. What it had said by then is still read.
-foreach (var (error, status, code) in new (string?, TurnStatus, string)[] { ("You have reached your weekly usage limit", TurnStatus.UsageLimited, "grok.usage-limit"),
-    ("internal", TurnStatus.Unknown, "grok.cancel-unconfirmed"), (null, TurnStatus.Unknown, "grok.no-result") })
+// `cancelled` is no confirmation then: nobody had asked for it.
+foreach (var (said, reply, status, code) in new (string, Func<JsonNode, JsonObject>?, TurnStatus, string?)[] {
+    ("answered with a usage limit", id => Err(id, "You have reached your weekly usage limit"), TurnStatus.UsageLimited, "grok.usage-limit"),
+    ("answered 'internal'", id => Err(id, "internal"), TurnStatus.Unknown, "grok.cancel-unconfirmed"),
+    ("cancelled the turn itself", id => End(id, "cancelled"), TurnStatus.Unknown, "grok.cancelled-unrequested"),
+    ("finished the turn", id => End(id), TurnStatus.Cancelled, null), ("said nothing", null, TurnStatus.Unknown, "grok.no-result") })
 {
     using var cancel = new CancellationTokenSource();
     JsonNode? asked = null;
@@ -299,11 +303,57 @@ foreach (var (error, status, code) in new (string?, TurnStatus, string)[] { ("Yo
     }, cancel.Token, sending: (line, fromAgent) =>
     {
         if (!line.Contains("session/cancel")) return;
-        if (error != null) fromAgent.Feed(Encoding.UTF8.GetBytes(Err(asked!, error).ToJsonString() + "\n"));
+        if (reply != null) fromAgent.Feed(Encoding.UTF8.GetBytes(reply(asked!).ToJsonString() + "\n"));
         fromAgent.Complete();
         throw new IOException("the agent is gone");
     });
-    Check(gone.Result.Status == status && gone.Result.DiagnosticCode == code, $"an agent that is gone when it is to be asked to stop, having {(error is null ? "said nothing" : $"answered '{error}'")}, is {status} {code}");
+    Check(gone.Result.Status == status && gone.Result.DiagnosticCode == code, $"an agent that is gone when it is to be asked to stop, having {said}, is {status} {code}");
+}
+// A child of an agent that has gone can still take the request. That asks nobody either.
+using (var cancel = new CancellationTokenSource())
+{
+    var gone = await Run((m, sent) =>
+    {
+        if (M(m) == "session/prompt") cancel.Cancel();
+        return Task.FromResult<IEnumerable<string>?>(M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
+            "session/prompt" => L(End(m["id"]!, "cancelled")), _ => [] });
+    }, cancel.Token, gone: Task.CompletedTask);
+    Check(gone.Result is { Status: TurnStatus.Unknown, DiagnosticCode: "grok.cancelled-unrequested" } && !gone.Sent.Any(x => M(x) == "session/cancel"),
+        "an agent whose process has ended is not asked to stop, and cannot confirm it");
+}
+// The turn ended by itself while the request to stop was on its way. Nothing is left running or unknown, so the seat is not held.
+foreach (var (reason, status, code) in new (string, TurnStatus, string?)[] { ("end_turn", TurnStatus.Cancelled, null), ("max_tokens", TurnStatus.Cancelled, null),
+    ("max_turn_requests", TurnStatus.Cancelled, null), ("refusal", TurnStatus.Cancelled, null), ("mystery", TurnStatus.Unknown, "grok.cancel-unconfirmed") })
+{
+    using var cancel = new CancellationTokenSource();
+    var crossed = await Run((m, sent) =>
+    {
+        if (M(m) == "session/prompt") cancel.Cancel();
+        return Task.FromResult<IEnumerable<string>?>(M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
+            "session/cancel" => L(Chunk("partial"), End(sent.First(x => M(x) == "session/prompt")["id"]!, reason)), _ => [] });
+    }, cancel.Token);
+    Check(crossed.Result.Status == status && crossed.Result.DiagnosticCode == code && crossed.Result.Answer is null, $"a stop that crosses the stopReason {reason} is {status} ({code ?? "ok"})");
+}
+// The stop comes while a setup call is unanswered. A usage limit in the answer still holds the account. Nothing else does, and no prompt is sent.
+foreach (string call in new[] { "initialize", "session/new", "session/set_config_option" })
+foreach (var (error, status, code) in new (string?, TurnStatus, string?)[] { ("You have reached your weekly usage limit", TurnStatus.UsageLimited, "grok.usage-limit"),
+    ("Unauthorized", TurnStatus.Cancelled, null), (null, TurnStatus.Cancelled, null) })
+{
+    using var cancel = new CancellationTokenSource();
+    var setup = await Run((m, _) =>
+    {
+        if (M(m) == call) { cancel.Cancel(); return Task.FromResult<IEnumerable<string>?>(error is null ? [] : L(Err(m["id"]!, error))); }
+        return Task.FromResult<IEnumerable<string>?>(M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)), _ => [] });
+    }, cancel.Token, autoModel: false);
+    Check(setup.Result.Status == status && setup.Result.DiagnosticCode == code && !setup.Sent.Any(x => M(x) == "session/prompt"),
+        $"a stop during {call}, which the agent {(error is null ? "leaves unanswered" : $"answers '{error}'")}, is {status} ({code ?? "ok"})");
+}
+// This client itself stopped the turn, after a tool call. The seat is held all the same if the agent answers with a usage limit.
+foreach (var (error, status) in new[] { ("You have reached your weekly usage limit", TurnStatus.Unknown), ("internal", TurnStatus.Failed) })
+{
+    var refused = await Run((m, sent) => Task.FromResult<IEnumerable<string>?>(M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
+        "session/prompt" => L(ToolCallUpdate()), "session/cancel" => L(Err(sent.First(x => M(x) == "session/prompt")["id"]!, error)), _ => [] }));
+    Check(refused.Result.Status == status && refused.Result.DiagnosticCode == GrokAcp.ToolCall, $"a tool call, then the error '{error}', is {status} provider.tool_call without a host cancel");
 }
 // A string escape that is not valid UTF-16 (a lone surrogate) cannot be read as text. It must end the read, not fault it.
 string LoneSurrogateChunk = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"" + Sid +

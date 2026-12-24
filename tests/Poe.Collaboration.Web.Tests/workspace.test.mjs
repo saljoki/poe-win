@@ -644,7 +644,7 @@ test('initWorkspace refreshOverview withholds cached artifacts, decisions, and r
   globalThis.location = { hash: '#surface=engineering', pathname: '/collaboration/', search: '' };
   globalThis.history = { replaceState() {} };
 
-  let mode = 'ok';
+  let mode = 'ok', emptyReason = '';
   let mounts = 0;
   const unregister = registerMemoryFeature({ mount() { mounts++; }, update() {}, unmount() { mounts--; } });
   const okOverview = {
@@ -683,6 +683,7 @@ test('initWorkspace refreshOverview withholds cached artifacts, decisions, and r
         if (mode === 'invalid_surfaces') return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: { ...okOverview, surfaces: {} } }) };
         if (mode === 'invalid_rooms') return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: { ...okOverview, rooms: {} } }) };
         if (mode === 'invalid_artifacts') return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: { ...okOverview, engineering: { enabled: true, disabledReason: null, artifacts: {}, decisions: [] } } }) };
+        if (mode === 'no_report') return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: { ...okOverview, engineering: { ...okOverview.engineering, disabledReason: emptyReason, artifacts: [] } } }) };
         if (mode === 'invalid_decisions') return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: { ...okOverview, engineering: { enabled: true, disabledReason: null, artifacts: [], decisions: 'bad' } } }) };
         return { status: 200, ok: true, json: async () => ({ schemaVersion: 1, data: okOverview }) };
       }
@@ -722,6 +723,15 @@ test('initWorkspace refreshOverview withholds cached artifacts, decisions, and r
       assert.match(engPanel.textContent, /sha256:abc123/, `${failMode}: digest must recover`);
       assert.equal(engPanel.querySelectorAll('button').length, 2, `${failMode}: decision controls must recover`);
       assert.equal(summary.querySelectorAll('.workspace-room-row').length, 1, `${failMode}: room row must recover`);
+    }
+
+    // A plan keeps the surface open without its report. The host then sends the reason with an empty list.
+    for (const [reason, expected] of [['The report could not be verified.', /The report could not be verified\./], ['', /No scoped artifacts recorded yet\./]]) {
+      [mode, emptyReason] = ['no_report', reason];
+      await ws.refreshOverview();
+      assert.match(engPanel.textContent, expected);
+      assert.doesNotMatch(engPanel.textContent, /Verified Synthesis Report/);
+      assert.equal(engPanel.querySelectorAll('button').length, 2, 'the plan can still be decided');
     }
 
     // Preserve v1 404 compatibility: 404 degrades cleanly to defaultOverview() and next valid response restores.

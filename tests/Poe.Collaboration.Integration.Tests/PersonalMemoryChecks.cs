@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Net.Sockets;
@@ -53,6 +54,8 @@ internal static class PersonalMemoryChecks
         }
         using (var rooms = new Rooms(server, peer)) await Disclosures(rooms);
         using (var rooms = new Rooms(server, peer)) await Sweeps(rooms, stranger);
+        using (var rooms = new Rooms(server, peer)) await NotErased(rooms);
+        using (var rooms = new Rooms(server, peer)) await Blocked(rooms);
         using (var rooms = new Rooms(server, peer)) await Storage(rooms);
     }
 
@@ -145,6 +148,8 @@ internal static class PersonalMemoryChecks
         {
             using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = File, Pooling = false }.ToString());
             db.Open();
+            // Known here and not to the host, which then cannot rewrite a file that has an index sorted by it.
+            db.CreateCollation("ELSEWHERE", string.CompareOrdinal);
             using var command = db.CreateCommand();
             command.CommandText = text;
             command.ExecuteNonQuery();
@@ -499,6 +504,8 @@ internal static class PersonalMemoryChecks
         Check((await Allowed()).Length == 0, "granting consent again allows no provider");
     });
 
+    static async Task<bool> Erased(HttpClient http) => (await Send(http, "GET", "/state", 200)).GetProperty("forgottenTextErased").GetBoolean();
+
     static async Task Sweeps(Rooms rooms, X509Certificate2 replacement)
     {
         Guid keep = Guid.NewGuid();
@@ -512,11 +519,13 @@ internal static class PersonalMemoryChecks
             await Send(http, "POST", "/notes", 201, rooms.Note(Guid.NewGuid(), "Short", $"First {Secret} body", retain: 2));
             await Send(http, "POST", "/notes", 201, rooms.Note(Guid.NewGuid(), "Short", $"Second {Secret} body", retain: 5));
             await Send(http, "POST", "/notes", 201, rooms.Note(Guid.NewGuid(), "Short", $"Third {Secret} body", retain: 8));
+            Check(await Erased(http), "with no note expired there is nothing to erase");
             rooms.Clock.Now = rooms.Clock.Now.AddDays(2);
-            Check((await Send(http, "GET", Personal, 200)).GetArrayLength() == 3 && rooms.OnDisk($"First {Secret}"), "an expired note is hidden at once but still in the file");
+            Check((await Send(http, "GET", Personal, 200)).GetArrayLength() == 3 && rooms.OnDisk($"First {Secret}") && !await Erased(http),
+                "an expired note is hidden at once but still in the file, and the state says so");
             sleep.Fire();
             var next = await rooms.Clock.Swept();
-            Check(sleep.Wait == TimeSpan.FromHours(1) && next.Wait == sleep.Wait && !rooms.OnDisk($"First {Secret}") && rooms.OnDisk($"Second {Secret}"), "the hourly sweep wipes it, and only it");
+            Check(sleep.Wait == TimeSpan.FromHours(1) && next.Wait == sleep.Wait && !rooms.OnDisk($"First {Secret}") && rooms.OnDisk($"Second {Secret}") && await Erased(http), "the hourly sweep wipes it, and only it");
 
             rooms.Clock.Now = rooms.Clock.Now.AddDays(3);
             rooms.Sql("ALTER TABLE retired RENAME TO broken");
@@ -526,9 +535,10 @@ internal static class PersonalMemoryChecks
             using (var response = await http.GetAsync(RoomApi.Prefix + "/rooms"))
                 Check(retry.Wait == TimeSpan.FromHours(1) && line.Text.Contains(nameof(SqliteException)) && !line.Text.Contains("retired") && response.IsSuccessStatusCode &&
                     rooms.OnDisk($"Second {Secret}"), "a sweep that fails tells the operator, tries again in an hour and leaves the rooms running");
+            Check((await Send(http, "GET", Personal, 200)).GetArrayLength() == 2 && !await Erased(http), "after it the state still says that the hidden note is in the file");
             rooms.Sql("ALTER TABLE broken RENAME TO retired");
             retry.Fire();
-            Check((await rooms.Clock.Swept()).Wait == TimeSpan.FromHours(1) && !rooms.OnDisk($"Second {Secret}") && log.Lines.Count(l => l.Id.Id == 5130) == 1, "the next sweep catches up");
+            Check((await rooms.Clock.Swept()).Wait == TimeSpan.FromHours(1) && !rooms.OnDisk($"Second {Secret}") && log.Lines.Count(l => l.Id.Id == 5130) == 1 && await Erased(http), "the next sweep catches up");
             Check(!log.Lines.Any(l => l.Text.Contains(Secret) || l.Text.Contains("Kept") || l.Text.Contains(keep.ToString())), "no log line holds a note's text, title or ID");
             sweeping = host.Services.GetRequiredService<RoomsMemory>().ExecuteTask;
         });
@@ -546,12 +556,108 @@ internal static class PersonalMemoryChecks
             Check((await Send(http, "GET", Personal, 200)).GetArrayLength() == 0 && rooms.OnDisk("Kept body") &&
                 !(await Send(http, "GET", "/state", 200)).GetProperty("consent").GetProperty("granted").GetBoolean(), "a new operator certificate sees none of the earlier notes or consent");
             await Send(http, "GET", $"/notes/{keep}?scope=personal", 404);
+            Check(await Erased(http), "they are kept, not forgotten");
             rooms.Clock.Now = rooms.Clock.Now.AddDays(90);
+            Check(!await Erased(http), "an earlier operator's expired note counts too");
             sleep.Fire();
             await rooms.Clock.Swept();
-            Check(!rooms.OnDisk("Kept body"), "the sweep still wipes them when they expire");
+            Check(!rooms.OnDisk("Kept body") && await Erased(http), "the sweep still wipes them when they expire");
         });
     }
+
+    static async Task NotErased(Rooms rooms)
+    {
+        static string[] Failures(Log log) => [.. log.Lines.Where(l => l.Id.Id == 5130).Select(l => l.Text)];
+        Guid first = Guid.NewGuid(), second = Guid.NewGuid();
+        await rooms.Serve(async (http, _, log) =>
+        {
+            var sleep = await rooms.Clock.Swept();
+            await Consent(http, true);
+            foreach (Guid id in new[] { first, second }) await Send(http, "POST", "/notes", 201, rooms.Note(id, "Title", $"{Secret} body"));
+            rooms.Sql("CREATE TABLE blocker(text TEXT); CREATE INDEX blocker_text ON blocker(text COLLATE ELSEWHERE)");
+            Check(await Erased(http), "nothing is left to erase before a note is deleted");
+            Check((await Delete(http, first, 1, 200)).GetProperty("deleted").GetBoolean() && !await Erased(http) && (await Send(http, "GET", Personal, 200)).GetArrayLength() == 1,
+                "a delete that cannot rewrite the file still deletes the note, and the state says that its text is not erased yet");
+            sleep.Fire();
+            sleep = await rooms.Clock.Swept();
+            Check(!await Erased(http) && Failures(log) is [var line] && line.Contains("could not be rewritten") && !line.Contains(Secret) && !line.Contains(first.ToString()),
+                "a sweep that cannot rewrite it either tells the operator");
+            rooms.Sql("DROP TABLE blocker");
+            sleep.Fire();
+            sleep = await rooms.Clock.Swept();
+            Check(await Erased(http) && Failures(log).Length == 1, "the next sweep erases it");
+
+            rooms.Sql("CREATE TABLE blocker(text TEXT); CREATE INDEX blocker_text ON blocker(text COLLATE ELSEWHERE)");
+            await Delete(http, second, 1, 200);
+            Check(!await Erased(http), "a second delete is held up in the same way");
+        });
+        await rooms.Serve(async (http, _, log) =>
+        {
+            await rooms.Clock.Swept();
+            Check(!await Erased(http) && Failures(log).Length == 1, "a restart that cannot erase it says so again");
+        });
+        rooms.Sql("DROP TABLE blocker");
+        await rooms.Serve(async (http, _, log) =>
+        {
+            await rooms.Clock.Swept();
+            Check(await Erased(http) && Failures(log).Length == 0 && !rooms.OnDisk(Secret), "the next start erases it");
+        });
+    }
+
+    // Another program reads the notes file, so nothing can be written to it.
+    static async Task Blocked(Rooms rooms) => await rooms.Serve(async (http, host, log) =>
+    {
+        // Far below one wait after another, and far above one wait on a slow machine.
+        var limit = TimeSpan.FromSeconds(14);
+        var sleep = await rooms.Clock.Swept();
+        await Consent(http, true);
+        await Send(http, "POST", "/notes", 201, rooms.Note(Guid.NewGuid(), "Short", $"{Secret} body", retain: 2));
+        rooms.Clock.Now = rooms.Clock.Now.AddDays(2);
+        using var other = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = rooms.File, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+        other.Open();
+        using var query = other.CreateCommand();
+        query.CommandText = "SELECT name FROM sqlite_schema";
+        var watch = Stopwatch.StartNew();
+        using (var reader = query.ExecuteReader())
+        {
+            reader.Read();
+            sleep.Fire();
+            sleep = await rooms.Clock.Swept();
+            Check(watch.Elapsed < limit && log.Lines.Single(l => l.Id.Id == 5130).Text.Contains(nameof(SqliteException)) && !await Erased(http) && rooms.OnDisk(Secret),
+                "a sweep that another program blocks gives up after a short wait and says that the text is still there");
+        }
+        sleep.Fire();
+        sleep = await rooms.Clock.Swept();
+        Check(await Erased(http) && !rooms.OnDisk(Secret), "the next sweep erases it once the file is free");
+
+        using (var reader = query.ExecuteReader())
+        {
+            reader.Read();
+            var saves = Enumerable.Range(0, 3).Select(i => Send(http, "POST", "/notes", 503, rooms.Note(Guid.NewGuid(), "Blocked", $"Save {i}"))).ToArray();
+            // The host holds the file's write lock while its first save waits for the reader.
+            using var probe = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = rooms.File, Pooling = false, DefaultTimeout = 1 }.ToString());
+            probe.Open();
+            bool Saving()
+            {
+                try { probe.BeginTransaction().Dispose(); return false; }
+                catch (SqliteException e) when (e.SqliteErrorCode == 5) { return true; }
+            }
+            watch.Restart();
+            while (!Saving())
+            {
+                if (watch.Elapsed > limit) throw new InvalidOperationException("FAIL memory: no save reached the file");
+                await Task.Delay(10);
+            }
+            var sweep = Task.Run(sleep.Fire);
+            using (var response = await http.GetAsync(RoomApi.Prefix + "/rooms")) Check(response.IsSuccessStatusCode, "the rooms answer while saves wait");
+            watch.Restart();
+            await host.StopAsync();
+            Check(watch.Elapsed < limit, $"three blocked saves and a sweep hold the stop for one short wait, not one after another ({watch.Elapsed.TotalSeconds:0.0} s)");
+            await Task.WhenAll(saves);
+            await sweep;
+        }
+        Check(!rooms.OnDisk("Blocked") && log.Lines.Count(l => l.Id.Id == 5130) == 1, "the saves were refused, and the sweep that the stop ended is not reported as a failure");
+    });
 
     static async Task Storage(Rooms rooms)
     {

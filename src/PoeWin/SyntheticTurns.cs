@@ -11,6 +11,8 @@ internal sealed class SyntheticTurns(RoomSpec spec, ICollaborationModeStrategy m
     SyntheticTurnAuthority authority, TimeProvider clock, Func<SyntheticToolTurn>? openTools = null,
     SyntheticConnector? connector = null) : IPeerPolicy
 {
+    // All that a synthesis turn may read: its brief through room_message, and one connector page.
+    internal const int MaxToolCalls = 2;
     (Guid Attempt, TokenUsage? Usage)? measurement;
 
     internal Slot? NextSlot(PeerState state)
@@ -80,16 +82,18 @@ internal sealed class SyntheticTurns(RoomSpec spec, ICollaborationModeStrategy m
 
         var request = new TurnRequest(spec.RoomId, work.Item.ItemId, pin.AgentId, slot.Round, slot.Purpose, RoomMode.Roundtable,
             slot.Role, new(context, false, null), deadline, [Capability.StructuredResponse]);
+        int toolCalls = 0;
         bool planner = slot.Purpose == TurnPurpose.Synthesis && pin.AgentId == spec.Seats[0].AgentId;
         if (openTools is not null && planner)
         {
             // Open durable storage and the listener only once the assessments and final seat admission have succeeded.
             string briefFromTool = await openTools().ReadBriefAsync(request, brief, claimVersion, () => log.State.Version, cancellation);
+            toolCalls++;
             request = request with { Context = request.Context with { Messages = context.SetItem(0, brief with { Content = briefFromTool }) } };
         }
         if (connector is not null && planner)
         {
-            var page = await connector.ReadAsync(request, claimVersion, () => log.State.Version, cancellation);
+            var page = await connector.ReadAsync(request, toolCalls, claimVersion, () => log.State.Version, cancellation);
             request = request with { Context = request.Context with { Messages = request.Context.Messages.Add(page) } };
         }
         var result = await InvokeProviderAsync(adapter, request, clock, cancellation);

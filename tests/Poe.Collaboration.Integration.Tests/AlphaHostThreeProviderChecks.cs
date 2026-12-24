@@ -366,7 +366,7 @@ internal static partial class AlphaHostNativeChecks
             using var output = new MemoryStream();
             int exit = await ContainedStandIn.AntigravityAsync(input, output, work, AntigravityInvocation.Model, _ => Task.CompletedTask, () => Task.CompletedTask, answer, read);
             output.Position = 0;
-            return await AntigravityTranscript.CaptureAsync(output, Stream.Null, Task.FromResult(exit), work, ct);
+            return await AntigravityTranscript.CaptureAsync(output, Stream.Null, Task.FromResult<int?>(exit), work, ct);
         }
 
         public void Dispose() { foreach (string directory in new[] { data, holds, work }) Directory.Delete(directory, true); }

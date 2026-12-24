@@ -23,8 +23,11 @@ internal interface IContainedPlan : IDisposable
     void ApplyEnvironment(IDictionary<string, string?> environment);
     // Repeats the checks immediately before the process is created. Null, or a refusal code.
     string? Confirm();
-    // Runs the turn's one conversation. It may return before the process ends, for example on a refused tool call.
-    Task<TurnResult> ConverseAsync(Stream input, Stream output, Stream error, Task<int> exit, CancellationToken cancel);
+    // How long the client may take to confirm a stop. Zero for a client that cannot be asked: it is ended at once.
+    TimeSpan StopGrace { get; }
+    // Runs the turn's one conversation. It may return before the process ends, for example on a refused tool call. cancel says that the turn
+    // was stopped. What the client had said by then is still read, up to the end of its pipes. exit is null for a client that was ended.
+    Task<TurnResult> ConverseAsync(Stream input, Stream output, Stream error, Task<int?> exit, CancellationToken cancel);
 }
 
 internal sealed class GrokPlan(GrokLaunchPlan plan, string prompt) : IContainedPlan
@@ -33,13 +36,14 @@ internal sealed class GrokPlan(GrokLaunchPlan plan, string prompt) : IContainedP
     public void ApplyEnvironment(IDictionary<string, string?> environment) => plan.ApplyEnvironment(environment);
     public string? Confirm() => plan.Confirm();
     public void Dispose() => plan.Dispose();
+    public TimeSpan StopGrace => ContainedTurn.CancelGrace;
 
     // The agent takes requests until its input closes, so the conversation decides the turn and not the exit code. What it
     // writes to stderr may name the account: it is read, so that a full pipe cannot stop the agent, and dropped.
-    public async Task<TurnResult> ConverseAsync(Stream input, Stream output, Stream error, Task<int> exit, CancellationToken cancel)
+    public async Task<TurnResult> ConverseAsync(Stream input, Stream output, Stream error, Task<int?> exit, CancellationToken cancel)
     {
         ContainedTurn.Drop(Task.Run(() => error.CopyToAsync(Stream.Null, CancellationToken.None), CancellationToken.None));
-        return await GrokAcp.RunAsync(input, output, plan.WorkingDirectory, prompt, plan.Model, cancel);
+        return await GrokAcp.RunAsync(input, output, plan.WorkingDirectory, prompt, plan.Model, cancel, exit);
     }
 }
 
@@ -49,10 +53,11 @@ internal sealed class AntigravityPlan(AntigravityLaunchPlan plan) : IContainedPl
     public void ApplyEnvironment(IDictionary<string, string?> environment) => plan.ApplyEnvironment(environment);
     public string? Confirm() => plan.Confirm();
     public void Dispose() => plan.Dispose();
+    public TimeSpan StopGrace => TimeSpan.Zero;
 
     // One line, then end of input: the session takes exactly one turn. A client that stopped before it read the line has
     // already said why on its output, so a failed write decides nothing.
-    public Task<TurnResult> ConverseAsync(Stream input, Stream output, Stream error, Task<int> exit, CancellationToken cancel)
+    public Task<TurnResult> ConverseAsync(Stream input, Stream output, Stream error, Task<int?> exit, CancellationToken cancel)
     {
         ContainedTurn.Drop(Task.Run(async () =>
         {
@@ -77,10 +82,13 @@ internal static class ContainedTurn
     internal static void Drop(Task task) => _ = task.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
         TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
-    // stop ends the whole process tree and says whether that is proven. It always runs, and exit has completed when it returns.
-    internal static async Task<TurnResult> RunAsync(IContainedPlan plan, Stream input, Stream output, Stream error, Task<int> exit,
+    // exited looks at the client once: the code it exited with, or null while it runs. stop ends the whole process tree and says whether that
+    // is proven. It always runs.
+    internal static async Task<TurnResult> RunAsync(IContainedPlan plan, Stream input, Stream output, Stream error, Func<int?> exited,
         Func<Task<bool>> stop, CancellationToken cancel)
     {
+        using var ending = new CancellationTokenSource();
+        var exit = SeatEnding.ExitAsync(exited, ending.Token);
         // The pipes are synchronous Windows handles, so the conversation needs a thread of its own.
         var talk = Task.Run(() => plan.ConverseAsync(input, output, error, exit, cancel), CancellationToken.None);
         bool ended = false;
@@ -93,14 +101,20 @@ internal static class ContainedTurn
                 if (await Task.WhenAny(talk, exit).WaitAsync(cancel) == exit) await Task.WhenAny(talk, Task.Delay(ReadGrace, cancel));
             }
             catch (OperationCanceledException) when (cancel.IsCancellationRequested)
-            { await Task.WhenAny(talk, Task.Delay(CancelGrace, CancellationToken.None)); }
+            { await Task.WhenAny(talk, Task.Delay(plan.StopGrace, CancellationToken.None)); }
             if (talk.IsCompletedSuccessfully && talk.Result.Status == TurnStatus.Success)
             {
                 input.Dispose();
                 await Task.WhenAny(exit, Task.Delay(ExitGrace, cancel));
             }
         }
-        finally { ended = await stop(); }
+        finally
+        {
+            // The last look at the client comes before its tree is ended, so that a code which only that gives it is never taken for its own.
+            await ending.CancelAsync();
+            await exit;
+            ended = await stop();
+        }
         TurnResult result;
         // With the tree gone both pipes are at their end, so a conversation that was still reading settles now.
         try { result = await talk.WaitAsync(ReadGrace, CancellationToken.None); }

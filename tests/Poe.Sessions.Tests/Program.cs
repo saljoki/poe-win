@@ -235,6 +235,49 @@ try
                 bool erased = finish == "a retry" ? registry.EraseForgotten() : registry.CloseAll() is { Erased: true };
                 Check(erased && !Readable(path, conversation), $"after {name}, {finish} erases the ID once nobody reads the file");
             });
+    // A caller repeats the call until the ID is erased. Only the first call ended anything.
+    foreach (var (name, state, end) in new (string, SessionState, Func<SessionRegistry, Guid, SessionsEnded>)[]
+    {
+        ("closing", SessionState.Closed, (r, id) => r.Close(id)), ("closing all", SessionState.Closed, (r, _) => r.CloseAll()),
+        ("revoking", SessionState.Revoked, (r, id) => r.Revoke(id)), ("revoking the account", SessionState.Revoked, (r, _) => r.RevokeAccount(binding.ProviderAccountRef)),
+    })
+        Section("counted once: " + name, () =>
+        {
+            string path = Path.Combine(root, Guid.NewGuid().ToString("N") + ".db"), conversation = Guid.NewGuid().ToString("D");
+            using var registry = SessionRegistry.Open(path, clock);
+            Guid id = registry.OpenSession(binding, policy), turn = Guid.NewGuid();
+            registry.BeginTurn(id, binding, turn);
+            registry.CompleteTurn(id, turn, TurnEnding.Success, conversation);
+            var reader = Reading(path);
+            SessionsEnded first = end(registry, id), again = end(registry, id);
+            reader();
+            var last = end(registry, id);
+            Check(first == new SessionsEnded(1, false) && again == new SessionsEnded(0, false) && last == new SessionsEnded(0, true) && !Readable(path, conversation) &&
+                registry.Find(id)?.State == state, $"{name} again counts no session, and still erases the ID once it can");
+
+            var open = registry.OpenSession(binding, policy);
+            var closed = registry.OpenSession(binding, policy);
+            registry.Close(closed);
+            var ended = end(registry, name == "closing" ? open : closed);
+            Check(ended == new SessionsEnded(name == "revoking" ? 0 : 1, true) &&
+                registry.Find(closed)?.State == state, $"{name} does not count a session that was closed before" + (state == SessionState.Revoked ? ", but revokes it" : ""));
+        });
+    Section("a locked file", () =>
+    {
+        string path = Path.Combine(root, "locked.db");
+        using var registry = SessionRegistry.Open(path, clock);
+        var id = registry.OpenSession(binding, policy);
+        using var other = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
+        other.Open();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        using (other.BeginTransaction())
+        {
+            bool refused = false;
+            try { registry.Close(id); } catch (SqliteException e) { refused = e.SqliteErrorCode == 5; }
+            Check(refused && watch.Elapsed < TimeSpan.FromSeconds(15) && registry.Find(id) is { State: SessionState.Active }, "an ending that another writer blocks gives up after a short wait and ends nothing");
+        }
+        Check(registry.Close(id) == new SessionsEnded(1, true), "it ends the session once the file is free");
+    });
     Section("erase fails", () =>
     {
         // Any other failure of the checkpoint, here a statement still open on the registry's own connection, is reported the same way.

@@ -2,7 +2,8 @@ using Poe.Contracts;
 
 namespace Poe.Runtime.Windows.Collaboration;
 
-// How a Claude, Codex or attended seat's job ends, on any platform: SeatJob supplies the process and the proof that its tree is gone.
+// How a seat's job ends, on any platform: SeatJob supplies the process and the proof that its tree is gone. Replacement is for Claude, Codex
+// and attended seats. A Grok or Antigravity conversation decides its own ending.
 internal static class SeatEnding
 {
     static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(30);

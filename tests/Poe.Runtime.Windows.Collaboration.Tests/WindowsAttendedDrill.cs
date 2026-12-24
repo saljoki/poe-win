@@ -199,6 +199,22 @@ internal static class WindowsAttendedDrill
                 "attended drill: cancellation ends the client and its descendant and removes the scratch");
         }
 
+        // 3a. A usage limit that the client had reported outlives the cancellation that ends the client.
+        using (var plant = new Plant(stage, fixture, "limit"))
+        {
+            using var cts = new CancellationTokenSource();
+            var running = runner.TurnAsync(Launch(AttendedLaunchKind.Turn, plant.Executable, digest, sid, input), cts.Token);
+            var watch = Stopwatch.StartNew();
+            while (plant.Reports.Length == 0 && watch.Elapsed < TimeSpan.FromSeconds(60) && !running.IsCompleted) await Task.Delay(100);
+            var seen = plant.Reports.FirstOrDefault();
+            bool ran = !running.IsCompleted;
+            cts.Cancel();
+            var result = await Task.WhenAny(running, Task.Delay(TimeSpan.FromSeconds(60))) == running ? await running : null;
+            Require(seen is not null && ran && result is { Status: TurnStatus.UsageLimited } && Exited(seen.Pid) && !Directory.Exists(seen.Cwd),
+                "attended drill: a client that reported a usage limit and was then cancelled returned " + (result is null ? "nothing within 60 s" : result.Status + " (" + (result.DiagnosticCode ?? "ok") + ")") +
+                ", expected UsageLimited; until then the client " + (seen is null ? "never reported" : ran ? "was running" : "had not kept running"));
+        }
+
         // 3b. A descendant that outlives a normal exit is ended, and the answer is still read.
         using (var plant = new Plant(stage, fixture, "orphan"))
         {

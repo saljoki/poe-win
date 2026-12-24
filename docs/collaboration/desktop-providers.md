@@ -503,6 +503,7 @@ The suites need no client, account or network. Only the Windows capture runs the
   - the exact stdin;
   - refusal of an unaudited digest, another SID, the elevated token, a swapped argument vector and a network path, with no process;
   - termination of a descendant on cancellation, and of one that outlives a normal exit;
+  - a usage limit that the client reports before it is cancelled, which must be returned;
   - the 20-second probe bound;
   - output past the bounds;
   - exactly one probe and one turn through a whole seat;

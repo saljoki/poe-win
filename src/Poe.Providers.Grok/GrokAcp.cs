@@ -15,6 +15,8 @@ public static class GrokAcp
     public const int MaxLineBytes = 1024 * 1024, MaxAnswerBytes = 16 * 1024;
     public const string ToolCall = "provider.tool_call";
     static readonly TimeSpan CancelGrace = TimeSpan.FromSeconds(5);
+    // A stop during the setup does not wait for the agent's answer, only for one that is on its way to be read.
+    static readonly TimeSpan LateAnswer = TimeSpan.FromSeconds(2);
 
     // No --always-approve: every permission request reaches this client, which rejects it. --no-auto-update keeps the
     // pinned client from replacing itself during automated use, as the docs advise for ACP in scripts.
@@ -47,8 +49,10 @@ public static class GrokAcp
     /// <summary>
     /// Drives one fresh session for one prompt. toAgent is the child's stdin; fromAgent its stdout. Before the prompt is
     /// sent a failure is a clean refusal; after it, anything unverified is Unknown. The session ID never leaves.
+    /// gone, if given, completes once the agent's process has ended.
     /// </summary>
-    public static async Task<TurnResult> RunAsync(Stream toAgent, Stream fromAgent, string cwd, string prompt, string model, CancellationToken cancellation)
+    public static async Task<TurnResult> RunAsync(Stream toAgent, Stream fromAgent, string cwd, string prompt, string model, CancellationToken cancellation,
+        Task? gone = null)
     {
         if (model is not { Length: > 0 and <= 64 }) return Stop(TurnStatus.Failed, "grok.setup.model-unverifiable");
         var session = new Session(toAgent, fromAgent);
@@ -88,46 +92,57 @@ public static class GrokAcp
             var pending = session.Call("session/prompt", new JsonObject {
                 ["sessionId"] = sessionId, ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = prompt })
             }, CancellationToken.None);
-            Reply reply;
+            Reply? answer = null;
+            bool stopped = false;
             try
             {
                 await Task.WhenAny(pending, session.Violated).WaitAsync(cancellation);
                 // A turn that is already lost waits only as long for the agent to stop as a cancelled one does.
-                reply = await pending.WaitAsync(session.Violation is null ? Timeout.InfiniteTimeSpan : CancelGrace, cancellation);
+                answer = await pending.WaitAsync(session.Violation is null ? Timeout.InfiniteTimeSpan : CancelGrace, cancellation);
             }
-            catch (TimeoutException) { return Stop(TurnStatus.Unknown, session.Violation); }
+            catch (TimeoutException) { }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {
-                // Ask the agent to stop and wait briefly for it to confirm; only a confirmed stop is Cancelled.
-                // An agent that has already gone cannot be asked, but what it said before is still read.
-                try { await session.Notify("session/cancel", new JsonObject { ["sessionId"] = sessionId }); }
-                catch (AcpStreamException) { }
-                // A tool or protocol violation outlives the cancel: a confirmed stop is Failed with it, an unconfirmed one Unknown with it.
-                try { reply = await pending.WaitAsync(CancelGrace); }
-                catch (TimeoutException) { return Stop(TurnStatus.Unknown, session.Violation ?? "grok.cancel-unconfirmed"); }
-                bool confirmed = reply.Error is null && StopReason(reply.Result) == "cancelled";
-                if (session.Violation is { } breach) return Stop(confirmed ? TurnStatus.Failed : TurnStatus.Unknown, breach);
-                if (confirmed) return Stop(TurnStatus.Cancelled, null);
-                // A usage limit answers the prompt and holds the account, so the adapter must hear of it. The launcher still ends the
-                // process, or reports Unknown itself. No other error confirms the stop.
-                return reply.Error is { } late && Classify(late, true) is { Status: TurnStatus.UsageLimited } limit ? limit : Stop(TurnStatus.Unknown, "grok.cancel-unconfirmed");
+                // An answer that is already in ended the turn before the stop did. Otherwise ask the agent to stop and wait briefly for it to
+                // confirm. One that has already gone cannot be asked, but what it said is still read.
+                stopped = session.Waiting;
+                if (stopped && gone is not { IsCompleted: true }) try { await session.AskToStop(); } catch (AcpStreamException) { }
+                try { answer = await pending.WaitAsync(CancelGrace); } catch (TimeoutException) { }
             }
-            if (session.Violation is { } violation) return Stop(TurnStatus.Failed, violation);
-            if (reply.Error is { } promptError) return Classify(promptError, true);
-            string answer = session.Answer.ToString();
-            return StopReason(reply.Result) switch {
-                "end_turn" when answer.Trim().Length == 0 => Stop(TurnStatus.Failed, "grok.empty-answer"),
-                "end_turn" => Answered(answer),
-                "max_tokens" or "max_turn_requests" => Stop(TurnStatus.Failed, "grok.turn-limit"),
-                "refusal" => Stop(TurnStatus.Failed, "grok.refusal"),
-                // The agent says it was cancelled, but this client never asked: whether it acted is unknown.
-                "cancelled" => Stop(TurnStatus.Unknown, "grok.cancelled-unrequested"),
-                _ => Stop(TurnStatus.Unknown, "grok.unknown-stop") };
+            return Ending(session, answer, stopped);
         }
         catch (AcpStreamException e) { return Stop(prompted ? TurnStatus.Unknown : TurnStatus.Failed, session.Violation ?? e.Code); }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         { return session.Violation is { } breach ? Stop(TurnStatus.Failed, breach) : Stop(TurnStatus.Cancelled, null); }
         finally { await session.DisposeAsync(); }
+    }
+
+    // How a prompted turn ends, decided once: from the agent's answer to the prompt, or null if none came in time, from what the session saw,
+    // and from whether the host stopped the turn before it was answered.
+    static TurnResult Ending(Session session, Reply? answer, bool stopped)
+    {
+        string? reason = answer is { Error: null } reply ? StopReason(reply.Result) : null;
+        var error = answer?.Error is { } message ? Classify(message, true) : null;
+        // Only an agent that was asked to stop can confirm it.
+        bool confirmed = reason == "cancelled" && session.Asked, limited = error?.Status == TurnStatus.UsageLimited;
+        // A tool or protocol violation outlives everything else. A usage limit must still hold the seat, so it leaves the turn Unknown like an
+        // agent that does not confirm the stop.
+        if (session.Violation is { } violation)
+            return Stop(confirmed || answer is not null && !stopped && !limited ? TurnStatus.Failed : TurnStatus.Unknown, violation);
+        if (limited) return error!;
+        // The agent says it was cancelled, but this client never asked: whether it acted is unknown.
+        if (reason == "cancelled" && !confirmed) return Stop(TurnStatus.Unknown, "grok.cancelled-unrequested");
+        // A turn that ended by itself while the request to stop was on its way is over just as well. Nothing else says that the agent has stopped.
+        if (stopped) return confirmed || reason is "end_turn" or "max_tokens" or "max_turn_requests" or "refusal"
+            ? Stop(TurnStatus.Cancelled, null) : Stop(TurnStatus.Unknown, "grok.cancel-unconfirmed");
+        if (error is not null) return error;
+        string text = session.Answer.ToString();
+        return reason switch {
+            "end_turn" when text.Trim().Length == 0 => Stop(TurnStatus.Failed, "grok.empty-answer"),
+            "end_turn" => Answered(text),
+            "max_tokens" or "max_turn_requests" => Stop(TurnStatus.Failed, "grok.turn-limit"),
+            "refusal" => Stop(TurnStatus.Failed, "grok.refusal"),
+            _ => Stop(TurnStatus.Unknown, "grok.unknown-stop") };
     }
 
     // The current value of the one config option whose id is "model", from an ACP configOptions array; null when the list
@@ -170,6 +185,10 @@ public static class GrokAcp
         internal string? SessionId;
         internal readonly StringBuilder Answer = new();
         internal string? Violation;
+        // Set once the agent has been sent session/cancel.
+        internal bool Asked;
+        // Whether a call has no answer yet, among all that was read so far.
+        internal bool Waiting { get { lock (waiting) return waiting.Count > 0; } }
         readonly TaskCompletionSource violated = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal Task Violated => violated.Task;
 
@@ -195,11 +214,22 @@ public static class GrokAcp
             int id;
             lock (waiting) { id = ++nextId; waiting[id] = done; }
             await Write(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters });
-            return await done.Task.WaitAsync(cancellation);
+            try { return await done.Task.WaitAsync(cancellation); }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                // The reader does not stop with the turn. A usage limit that the agent had already reported holds the account, so it is still
+                // returned. Any other answer changes nothing any more.
+                try { if (await done.Task.WaitAsync(LateAnswer) is { Error: { } error } late && Classify(error, false).Status == TurnStatus.UsageLimited) return late; }
+                catch (Exception e) when (e is TimeoutException or AcpStreamException) { }
+                throw;
+            }
         }
 
-        internal Task Notify(string method, JsonObject parameters) =>
-            Write(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = method, ["params"] = parameters });
+        internal async Task AskToStop()
+        {
+            await Write(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = "session/cancel", ["params"] = new JsonObject { ["sessionId"] = SessionId } });
+            Asked = true;
+        }
 
         void FailAll(string code)
         {
@@ -248,7 +278,7 @@ public static class GrokAcp
             Violation ??= code;
             violated.TrySetResult();
             if (answer is not null) await Write(answer);
-            if (first && SessionId is not null) await Notify("session/cancel", new JsonObject { ["sessionId"] = SessionId });
+            if (first && SessionId is not null) await AskToStop();
         }
 
         async Task Handle(JsonObject message)

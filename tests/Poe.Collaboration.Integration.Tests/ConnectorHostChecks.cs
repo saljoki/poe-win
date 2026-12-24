@@ -3,6 +3,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Poe.Collaboration.Web;
+using Poe.Connectors;
 using Poe.Contracts;
 using PoeWin;
 
@@ -38,13 +39,14 @@ internal static class ConnectorHostChecks
         var pin = peer.GetCertHashString(HashAlgorithmName.SHA256);
         var owner = new Caller(new Guid(Convert.FromHexString(pin).AsSpan(0, 16)));
         SyntheticDispatchContext? synthesis = null;
+        var asked = new List<ConnectorQueryRequest>();
         async Task<(WorkspaceOverview Overview, string Text, List<TurnRequest> Turns, string[] Files)> Exercise(string folder, RoomsPilot.FeatureOptions features)
         {
             string data = Path.Combine(root, folder);
             var turns = new List<TurnRequest>();
             await using var host = await RoomsPilot.BuildAsync(new(true, 18741, server.GetCertHashString(HashAlgorithmName.SHA256), pin,
                 ConfigVersion: 2, Features: features), server, data, syntheticHooks: new(Decorate: inner => new Watched(inner, turns),
-                BeforeDispatch: context => { if (context.Purpose == TurnPurpose.Synthesis) synthesis = context; }));
+                BeforeDispatch: context => { if (context.Purpose == TurnPurpose.Synthesis) synthesis = context; }, BeforeConnectorQuery: asked.Add));
             var workspace = (SyntheticWorkspace)host.Services.GetRequiredService<IWorkspaceProvider>();
             return (await workspace.GetOverviewAsync(owner, default), workspace.ReadSynthesis(owner), turns,
                 [.. Directory.EnumerateFiles(data).Select(f => Path.GetFileName(f)).Order(StringComparer.Ordinal)]);
@@ -82,6 +84,8 @@ internal static class ConnectorHostChecks
             Check(all.Overview.Rooms.Single().State == "completed" && all.Text.Contains(SyntheticConnector.Read, StringComparison.Ordinal) &&
                 all.Text.EndsWith(SyntheticSavedSessions.Continued, StringComparison.Ordinal), "the connector works beside every other synthetic extension");
 
+            Check(asked.Select(q => (q.ToolCallsUsedInTurn, q.MaxToolCallsInTurn, q.BudgetMaxToolCalls)).SequenceEqual([(0, 2, 2), (1, 2, 2)]), "policy is told of the brief that the same turn read through room_message, and of nothing without it");
+
             await Refusals(owner, synthesis!, planner);
         }
         finally { Directory.Delete(root, true); }
@@ -96,12 +100,13 @@ internal static class ConnectorHostChecks
         SyntheticConnector Open(AgentRegistration agent, long revision) => new(owner, room, agent, revision, TimeProvider.System);
         var connector = Open(registration, seat.ExpectedEnrollmentRevision);
         var turn = sample with { RoomId = room.RoomId, AgentId = seat.AgentId, TurnId = Guid.NewGuid(), DeadlineUtc = DateTimeOffset.UtcNow.AddMinutes(1) };
-        async Task<bool> Refused(TurnRequest asked, Func<long> current)
+        async Task<bool> Refused(TurnRequest asked, Func<long> current, int toolCalls = 0)
         {
-            try { await connector.ReadAsync(asked, version, current, default); return false; }
+            try { await connector.ReadAsync(asked, toolCalls, version, current, default); return false; }
             catch (ContractException error) { return error.Code == ErrorCode.Denied; }
         }
         Check(!await Refused(turn, () => version), "the Planner's own turn may read again under a new grant");
+        Check(!await Refused(turn, () => version, toolCalls: 1) && await Refused(turn, () => version, toolCalls: 2), "a turn may read once after its brief, and no further");
         Check(await Refused(turn, () => version + 1), "a room that has moved on is refused");
         int asked = 0;
         Check(await Refused(turn, () => asked++ == 0 ? version : version + 1) && asked == 2, "a room that moves during the read gets nothing");
@@ -116,7 +121,7 @@ internal static class ConnectorHostChecks
         connector = Open(registration, seat.ExpectedEnrollmentRevision);
         using var stopped = new CancellationTokenSource();
         stopped.Cancel();
-        try { await connector.ReadAsync(turn, version, () => version, stopped.Token); Check(false, "a stopped host reads nothing"); }
+        try { await connector.ReadAsync(turn, 0, version, () => version, stopped.Token); Check(false, "a stopped host reads nothing"); }
         catch (OperationCanceledException) { Check(true, "a stopped host reads nothing"); }
         foreach (var (name, open) in new (string, Action)[]
         {

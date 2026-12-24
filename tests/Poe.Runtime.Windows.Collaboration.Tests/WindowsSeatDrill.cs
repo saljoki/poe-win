@@ -101,7 +101,7 @@ internal static class WindowsSeatDrill
             {
                 var seat=new WindowsSeat(family,Guid.NewGuid(),Guid.NewGuid(),"fixture-model",account.Sid.Value,fixture,hash,DateTimeOffset.UtcNow,new());
                 seats.Add((seat,account,own,peer));
-                foreach (var mode in new[]{"stale-image","wrong-sid","complete","tools","cancel","deadline"})
+                foreach (var mode in new[]{"stale-image","wrong-sid","complete","tools","cancel","limit","deadline"})
                 {
                     var enrolled=mode=="stale-image" ? seat with {ExecutableSha256=new string(hash[0]=='0'?'1':'0',64)} : seat;
                     File.WriteAllText(SeatFile(path,family.ToString()),JsonSerializer.Serialize(new Enrollment(identity.User!.Value,enrolled)));
@@ -399,7 +399,7 @@ internal static class WindowsSeatDrill
         }
         System.Collections.Immutable.ImmutableArray<Capability> capabilities=mounted?[Capability.StructuredResponse,Capability.ReadOnlyTools]:[Capability.StructuredResponse];
         var request=new TurnRequest(Guid.NewGuid(),Guid.NewGuid(),seat.AgentId,1,TurnPurpose.InitialAssessment,RoomMode.Roundtable,
-            seat.Contained!=null?ContainedDrill.Role(mode):complete?"fixture-complete":"fixture-hold",new([],false,null),
+            seat.Contained!=null?ContainedDrill.Role(mode):complete?"fixture-complete":mode=="limit"?"fixture-limit":"fixture-hold",new([],false,null),
             DateTimeOffset.UtcNow.AddSeconds(mode=="deadline"?20:55),capabilities);
         using var stop=new CancellationTokenSource();
         Task<TurnResult> execution;
@@ -473,12 +473,13 @@ internal static class WindowsSeatDrill
             using var first=complete?null:Pin(parent,seat.Executable);
             using var descendant=complete?null:Pin(child,seat.Executable);
             phase="verified cleanup";
-            if(mode is "cancel" or "ignored-cancel")stop.Cancel();
+            // limit: the client has reported a usage limit and still runs. The stop must not lose it.
+            if(mode is "cancel" or "ignored-cancel" or "limit")stop.Cancel();
             var result=await execution.WaitAsync(timeout.Token);
             var (expected,code)=seat.Contained is {} client?ContainedDrill.Expected(client,mode):
-                (mode switch{"complete" or "tools"=>TurnStatus.Success,"cancel"=>TurnStatus.Cancelled,_=>TurnStatus.TimedOut},null);
+                (mode switch{"complete" or "tools"=>TurnStatus.Success,"cancel"=>TurnStatus.Cancelled,"limit"=>TurnStatus.UsageLimited,_=>TurnStatus.TimedOut},null);
             Program.Require(result.Status==expected && (code==null || result.DiagnosticCode==code) && (expected!=TurnStatus.Success || (mounted?result.Answer!.Contains(DrillTools.Text):result.Answer=="synthetic seat response")),
-                $"{seat.Name}/{mode}: launcher returned {result.Status} ({result.DiagnosticCode??"ok"})");
+                $"{seat.Name}/{mode}: launcher returned {result.Status} ({result.DiagnosticCode??"ok"}), expected {expected}");
             if(tools!=null)Program.Require(tools.Reads==1 && await tools.LastTokenStatus()==401,
                 $"{seat.Name}/{mode}: the seat's own account read one room message through the broker, and its token is dead once the turn has ended");
             Program.Require(!ScratchPresent(),$"{seat.Name}/{mode}: own reported scratch removed before profile retirement");
