@@ -6,7 +6,7 @@ To open the dashboard on a development machine without an installation, start th
 
 ## Start on a disposable Windows installation
 
-1. Follow [the Rooms setup](release.md#enable-on-a-disposable-machine) through the protected directory and certificate steps. Stop any existing Rooms host first. Preserve the previous configuration and a private backup of the **whole** stopped data directory.
+1. Follow [the Rooms setup](release.md#enable-on-a-disposable-machine) through the protected directory and certificate steps. Stop any existing Rooms host first. Preserve the previous configuration and a private backup of the **whole** stopped data directory, made [as the host account](alpha-onboarding.md#h1-upgrade-owner-action-owner-gate).
 2. Replace the placeholders below with the distinct 64-hex SHA-256 certificate pins. Put the configuration in the protected `rooms\pilot.json` under the installation root. Only the enrolled browser has the operator certificate. Omit `Seats`. Leave all other feature switches off.
 3. Run the installed `PoeWin.exe rooms` as the host account. Open `https://127.0.0.1:8741/collaboration/` with the enrolled browser. Do not bypass TLS warnings. With the Alpha dashboard installed (#177), verify that the workspace says **synthetic** before continuing. A missing dashboard or API is a failed integration check.
 4. Choose two eligible agents, give each a role, and draft a brief such as “Compare a short walkthrough with a checklist for onboarding.” Start Roundtable. Check the individual assessments, attributed peer dialogue and final synthesis. Check disagreements separately. Repeat with three participants. During a running room, try pause, steering, resume and cancellation. Refresh after a state conflict.
