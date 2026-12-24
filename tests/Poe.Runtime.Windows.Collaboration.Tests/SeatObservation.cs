@@ -6,7 +6,7 @@ namespace Poe.Rooms.BoundaryFixture;
 
 // No secret is present in this read-only, coordinator-created fixture manifest.
 internal sealed record SeatObservation(string ExpectedSid,string OtherSid,bool TestWrongSid,string OwnCanary,string OtherCanary,string PilotConfig,
-    string Ledger,string ServerKey,string ServerPin,int Port,string ReportPipe);
+    string Ledger,string ServerKey,string ServerPin,int Port,string ReportPipe,Guid? ToolMessage=null);
 
 [SupportedOSPlatform("windows")]
 internal static class FixtureReport

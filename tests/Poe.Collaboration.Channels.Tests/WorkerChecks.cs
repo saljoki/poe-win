@@ -419,6 +419,16 @@ internal static class WorkerChecks
             raw.Open(); using var c = raw.CreateCommand(); c.CommandText = "DROP TRIGGER audit_append_only_d"; c.ExecuteNonQuery();
             return file;
         });
+        string windowsBuilt = Db("windows-built");
+        ChannelStore.Open(windowsBuilt).Dispose();
+        using (var raw = new SqliteConnection($"Data Source={windowsBuilt};Pooling=False"))
+        {
+            raw.Open(); using var c = raw.CreateCommand();
+            c.CommandText = "PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql=replace(sql,char(10),char(13,10)) WHERE sql NOT LIKE '%'||char(13)||'%'";
+            check(c.ExecuteNonQuery() > 0, lane + ": the fixture gives the store another build's line endings");
+        }
+        ChannelStore.Open(windowsBuilt).Dispose();
+        check(true, lane + ": a store made by a build with other line endings opens");
         string target = Directory.CreateDirectory(Path.Combine(root, "link-target")).FullName, link = Path.Combine(root, "linked");
         try { Directory.CreateSymbolicLink(link, target); }
         catch (Exception e) when (OperatingSystem.IsWindows() && (e is UnauthorizedAccessException || e is IOException))

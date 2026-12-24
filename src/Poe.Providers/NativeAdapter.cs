@@ -15,6 +15,7 @@ public sealed class NativeAdapter : IProviderAdapter
     readonly TimeProvider clock;
     readonly string profile;
     readonly bool pendingClientPolicy;
+    readonly bool roomTools;
 
     public NativeAdapter(NativeFamily family, AgentRegistration registration, ITurnLauncher launcher,
         bool paidFallback = false, TimeProvider? clock = null)
@@ -24,7 +25,7 @@ public sealed class NativeAdapter : IProviderAdapter
         NativeFamily.Claude=>"claude",NativeFamily.Codex=>"codex",_=>throw new ArgumentOutOfRangeException(nameof(family))
     };
 
-    NativeAdapter(string profile,AgentRegistration registration,ITurnLauncher launcher,bool paidFallback,TimeProvider? clock,bool pendingClientPolicy=false)
+    NativeAdapter(string profile,AgentRegistration registration,ITurnLauncher launcher,bool paidFallback,TimeProvider? clock,bool pendingClientPolicy=false,bool roomTools=false)
     {
         if (registration == null) throw new ContractException(ErrorCode.InvalidInput);
         registration.Validate();
@@ -33,6 +34,7 @@ public sealed class NativeAdapter : IProviderAdapter
         this.launcher = launcher ?? throw new ArgumentNullException(nameof(launcher));
         this.paidFallback = paidFallback;
         this.pendingClientPolicy = pendingClientPolicy;
+        this.roomTools = roomTools;
         this.clock = clock ?? TimeProvider.System;
     }
 
@@ -41,9 +43,10 @@ public sealed class NativeAdapter : IProviderAdapter
         bool paidFallback,TimeProvider? clock) => new("native."+FamilyName(family),registration,launcher,paidFallback,clock,pendingClientPolicy:true);
 
     // Restricted to the Windows composition root. Its launcher is built from a SeatActivation, which
-    // carries the seat's consent, its accepted risks and the host's activation settings.
+    // carries the seat's consent, its accepted risks and the host's activation settings. roomTools: the launcher opens the
+    // room tools for a turn that allows them.
     internal static NativeAdapter ForActivatedWindowsSeat(NativeFamily family,AgentRegistration registration,ITurnLauncher launcher,
-        bool paidFallback,TimeProvider? clock) => new("native."+FamilyName(family),registration,launcher,paidFallback,clock);
+        bool paidFallback,TimeProvider? clock,bool roomTools=false) => new("native."+FamilyName(family),registration,launcher,paidFallback,clock,roomTools:roomTools);
 
     // #190: the attended desktop seat. Its own profile, attended.<family>, keeps it out of every native.* policy. The launcher
     // is the attended launcher composed by AttendedSeats, never a caller's.
@@ -73,9 +76,11 @@ public sealed class NativeAdapter : IProviderAdapter
     bool Eligible => registration.Enabled && registration.PolicyStatus == Entitlement.Permitted &&
         !paidFallback && registration.ExecutionProfile == profile;
 
+    bool Offers(Capability capability) => capability == Capability.StructuredResponse || roomTools && capability == Capability.ReadOnlyTools;
+
     AgentRegistration Effective => registration with {
         Enabled = Eligible && !pendingClientPolicy,
-        Capabilities = registration.Capabilities.Where(c => c == Capability.StructuredResponse).ToImmutableArray()
+        Capabilities = registration.Capabilities.Where(Offers).ToImmutableArray()
     };
 
     public Task<AgentRegistration> DiscoverAsync(CancellationToken cancellation)
@@ -95,7 +100,7 @@ public sealed class NativeAdapter : IProviderAdapter
         if (request == null) throw new ContractException(ErrorCode.InvalidInput);
         request.Validate();
         if (!Eligible || request.Mode != RoomMode.Roundtable || request.AgentId != registration.AgentId ||
-            request.AllowedCapabilities.Any(capability => capability != Capability.StructuredResponse ||
+            request.AllowedCapabilities.Any(capability => !Offers(capability) ||
                 !registration.Capabilities.Contains(capability)))
             return pendingClientPolicy ? new(TurnStatus.Denied,null,null,"runtime.containment_unverified",[]) : Stop(TurnStatus.Denied);
         if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled);

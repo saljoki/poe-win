@@ -35,7 +35,8 @@ internal static partial class SeatJob
     // record is given only inside an administrator's drill window (decision 25); it observes the turn and
     // changes nothing about it.
     internal static async Task<TurnResult> RunAsync(WindowsSeat seat,string prompt,CancellationToken cancel,Action<SeatMetrics>? measured=null,
-        Action<ManagedPolicyFinding>? policyRefused=null,bool fixture=true,Action<IReadOnlyList<SeatProcess>>? seatBusy=null,SeatTurnRecord? record=null)
+        Action<ManagedPolicyFinding>? policyRefused=null,bool fixture=true,Action<IReadOnlyList<SeatProcess>>? seatBusy=null,SeatTurnRecord? record=null,
+        SeatTools? tools=null)
     {
         if(record!=null)
         {
@@ -48,13 +49,13 @@ internal static partial class SeatJob
                 record.BusyImages=others.Select(p=>p.Name).ToList();
                 record.Stop("seat_busy",others.Count==0?"the process list could not be read":string.Join(", ",record.BusyImages));busy?.Invoke(others);};
         }
-        var result=await RunCoreAsync(seat,prompt,cancel,measured,policyRefused,fixture,seatBusy,record);
+        var result=await RunCoreAsync(seat,prompt,cancel,measured,policyRefused,fixture,seatBusy,record,tools);
         if(record!=null)record.Result=result;
         return result;
     }
 
     static async Task<TurnResult> RunCoreAsync(WindowsSeat seat,string prompt,CancellationToken cancel,Action<SeatMetrics>? measured,
-        Action<ManagedPolicyFinding>? policyRefused,bool fixture,Action<IReadOnlyList<SeatProcess>>? seatBusy,SeatTurnRecord? record)
+        Action<ManagedPolicyFinding>? policyRefused,bool fixture,Action<IReadOnlyList<SeatProcess>>? seatBusy,SeatTurnRecord? record,SeatTools? tools)
     {
         if(cancel.IsCancellationRequested){record?.Stop("cancelled","cancelled before the turn started");return Cancelled();}
         if(!Environment.Is64BitProcess)return Refuse();
@@ -95,13 +96,21 @@ internal static partial class SeatJob
                 lease=ScratchLease.Create(local,sid);
                 using var scratchPin=lease.PinForExecution();
                 string scratch=lease.Path;
-                var values=SeatEnvironment.Build(seat.Family,Environment.GetFolderPath(Environment.SpecialFolder.Windows),profile,roaming,local,scratch);
+                IReadOnlyDictionary<string,string> values=SeatEnvironment.Build(seat.Family,Environment.GetFolderPath(Environment.SpecialFolder.Windows),profile,roaming,local,scratch);
+                IReadOnlyList<string> arguments=NativeInvocation.Arguments(seat.Family);
+                if(tools!=null)
+                {
+                    failure="runtime.tools_refused";stage="tools";
+                    var launch=tools.Launch(seat.Family,values);
+                    (arguments,values)=(launch.Arguments,launch.Environment);
+                    failure="runtime.attestation_failed";
+                }
                 if(record!=null)record.EnvironmentNames=values.Keys.Order(StringComparer.OrdinalIgnoreCase).ToList();
                 if(values.Any(pair=>pair.Key.Contains('\0') || pair.Value.Contains('\0')))throw new InvalidDataException("Invalid seat environment");
                 var environment=string.Join('\0',values.OrderBy(pair=>pair.Key,StringComparer.OrdinalIgnoreCase)
                     .Select(pair=>pair.Key+"="+pair.Value))+"\0\0";
                 stage="job";
-                return await RunInJobAsync(seat,scratch,environment,prompt,cancel,measured,record);
+                return await RunInJobAsync(seat,arguments,scratch,environment,prompt,cancel,measured,record,tools?.Mounted);
             });
         }
         catch(OperationCanceledException) when(cancel.IsCancellationRequested){record?.Stop("cancelled","cancelled at "+stage);result=Cancelled();}
@@ -142,8 +151,8 @@ internal static partial class SeatJob
         if(!evidence.Allows(seat))throw new UnauthorizedAccessException("Seat attestation refused");
     }
 
-    static async Task<TurnResult> RunInJobAsync(WindowsSeat seat,string scratch,string environment,string prompt,
-        CancellationToken cancel,Action<SeatMetrics>? measured,SeatTurnRecord? record)
+    static async Task<TurnResult> RunInJobAsync(WindowsSeat seat,IReadOnlyList<string> arguments,string scratch,string environment,string prompt,
+        CancellationToken cancel,Action<SeatMetrics>? measured,SeatTurnRecord? record,MountedTools? mounted)
     {
         using var job=CreateJobObjectW(0,0);
         Require(!job.IsInvalid,"create seat job");
@@ -154,7 +163,7 @@ internal static partial class SeatJob
         using var output=new AnonymousPipeServerStream(PipeDirection.In,HandleInheritability.Inheritable);
         using var error=new AnonymousPipeServerStream(PipeDirection.In,HandleInheritability.Inheritable);
         cancel.ThrowIfCancellationRequested();
-        var child=StartSuspended(seat,job,scratch,environment,input,output,error);
+        var child=StartSuspended(seat,arguments,job,scratch,environment,input,output,error);
         if(record!=null){record.ClientCreated=true;record.Output=new NativeOutput();}
         using var process=child.Process;
         using var thread=child.Thread;
@@ -172,7 +181,7 @@ internal static partial class SeatJob
             Require(ResumeThread(thread)==1,"resume attested seat");
             // Anonymous pipes are synchronous Windows handles. Use independent threads for both
             // directions so a child filling stdout before reading stdin cannot block cancellation.
-            capture=Task.Run(()=>NativeTranscript.CaptureAsync(seat.Family,output,error,exit.Task,CancellationToken.None,record?.Output));
+            capture=Task.Run(()=>NativeTranscript.CaptureAsync(seat.Family,output,error,exit.Task,CancellationToken.None,record?.Output,mounted));
             writing=Task.Run(async ()=>{
                 try {await input.WriteAsync(Encoding.UTF8.GetBytes(prompt));}
                 finally {input.Dispose();}

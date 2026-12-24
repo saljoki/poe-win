@@ -151,7 +151,8 @@
         "dependencies": {
           "Poe.Contracts": "[1.0.0, )",
           "Poe.Providers": "[1.0.0, )",
-          "Poe.Providers.Google": "[1.0.0, )"
+          "Poe.Providers.Google": "[1.0.0, )",
+          "Poe.Tools.Host": "[1.0.0, )"
         }
       },
       "poe.tools.host": {

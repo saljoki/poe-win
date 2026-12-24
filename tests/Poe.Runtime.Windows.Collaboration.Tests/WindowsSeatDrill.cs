@@ -63,6 +63,7 @@ internal static class WindowsSeatDrill
         using var identity=WindowsIdentity.GetCurrent();
         RequireDisposable(identity);
         ScratchReplacement(identity.User!);
+        ScratchReadOnly(identity.User!);
     }
 
     internal static async Task Run()
@@ -100,7 +101,7 @@ internal static class WindowsSeatDrill
             {
                 var seat=new WindowsSeat(family,Guid.NewGuid(),Guid.NewGuid(),"fixture-model",account.Sid.Value,fixture,hash,DateTimeOffset.UtcNow,new());
                 seats.Add((seat,account,own,peer));
-                foreach (var mode in new[]{"stale-image","wrong-sid","complete","cancel","deadline"})
+                foreach (var mode in new[]{"stale-image","wrong-sid","complete","tools","cancel","deadline"})
                 {
                     var enrolled=mode=="stale-image" ? seat with {ExecutableSha256=new string(hash[0]=='0'?'1':'0',64)} : seat;
                     File.WriteAllText(SeatFile(path,family),JsonSerializer.Serialize(new Enrollment(identity.User!.Value,enrolled)));
@@ -181,6 +182,39 @@ internal static class WindowsSeatDrill
             }
         }
     }
+
+    // A client may leave read-only entries, as Git does for its objects. They must not leave the seat's cleanup unverified.
+    static void ScratchReadOnly(SecurityIdentifier sid)
+    {
+        string parent=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"PoeSeatScratchFixture-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(parent);
+        string outside=Path.Combine(parent,"outside.txt");
+        try
+        {
+            using var lease=SeatJob.ScratchLease.Create(parent,sid);
+            string folder=Path.Combine(lease.Path,"folder"),file=Path.Combine(lease.Path,"file.txt"),inner=Path.Combine(folder,"inner.txt"),
+                link=Path.Combine(lease.Path,"link.txt"),denied=Path.Combine(lease.Path,"denied.txt");
+            Directory.CreateDirectory(folder);
+            foreach(string path in new[]{file,inner,outside,denied})File.WriteAllText(path,"fixture");
+            Program.Require(CreateHardLinkW(link,outside,0),"placed a hard link to a file outside the scratch");
+            foreach(string path in new[]{file,inner,outside,folder})File.SetAttributes(path,File.GetAttributes(path)|FileAttributes.ReadOnly);
+            // An ordinary file whose own rules refuse this account the right to write attributes.
+            var rules=new FileInfo(denied).GetAccessControl();
+            rules.AddAccessRule(new FileSystemAccessRule(sid,FileSystemRights.WriteAttributes,AccessControlType.Deny));
+            new FileInfo(denied).SetAccessControl(rules);
+            lease.Remove();
+            Program.Require(!Directory.Exists(lease.Path),"cleanup removes read-only files, a read-only folder and a file that refuses attribute writes");
+            Program.Require(File.ReadAllText(outside)=="fixture" && (File.GetAttributes(outside)&FileAttributes.ReadOnly)!=0,
+                "a read-only file outside the scratch keeps its content and its attribute when its link inside is removed");
+        }
+        finally
+        {
+            if(File.Exists(outside))File.SetAttributes(outside,FileAttributes.Normal);
+            // Only a failed cleanup leaves a folder here, and it stays on the disposable runner.
+            if(!Directory.EnumerateDirectories(parent).Any())Directory.Delete(parent,true);
+        }
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)] static extern bool CreateHardLinkW(string link,string existing,nint security);
 
     static void ScratchReplacement(SecurityIdentifier sid)
     {
@@ -295,7 +329,7 @@ internal static class WindowsSeatDrill
         {
             var jobSeat=observation.TestWrongSid?enrollment.Seat with {AccountSid=observation.OtherSid}:enrollment.Seat;
             await SeatBroker.ServeFixtureAsync(ticket,enrollment.HostSid,enrollment.Seat,new RoomPrompt(_=>false),
-                (text,ct)=>SeatJob.RunAsync(jobSeat,text,ct,value=>sample=value,finding=>policy=finding),CancellationToken.None);
+                (text,tools,ct)=>SeatJob.RunAsync(jobSeat,text,ct,value=>sample=value,finding=>policy=finding,tools:tools),CancellationToken.None);
             return 0;
         }
         finally
@@ -313,7 +347,10 @@ internal static class WindowsSeatDrill
     {
         Console.WriteLine($"Testing {seat.Family}/{mode}");
         string observation=PipeName(),metrics=PipeName();
-        var layout=new SeatObservation(account.Sid.Value,peer.Sid,mode=="wrong-sid",own.Canary,peer.Canary,host.Config,host.Database,host.KeyFile,host.Pin,host.Port,observation);
+        // #118: "tools" is "complete" with the room tools, read over loopback from the real broker by the seat's own account.
+        bool mounted=mode=="tools",complete=mounted || mode=="complete";
+        await using var tools=mounted?await DrillTools.StartAsync():null;
+        var layout=new SeatObservation(account.Sid.Value,peer.Sid,mode=="wrong-sid",own.Canary,peer.Canary,host.Config,host.Database,host.KeyFile,host.Pin,host.Port,observation,tools?.Message);
         File.WriteAllText(Path.Combine(Path.GetDirectoryName(broker)!,seat.Family+".observation.json"),JsonSerializer.Serialize(layout));
         WindowsIdentity.RunImpersonated(account.Token,()=>{
             using var enrollmentFile=File.OpenRead(SeatFile(Path.GetDirectoryName(broker)!,seat.Family));
@@ -326,12 +363,14 @@ internal static class WindowsSeatDrill
         var ready=report.WaitForConnectionAsync(timeout.Token);
         var measured=measure.WaitForConnectionAsync(timeout.Token);
         Process? worker=null;
-        var launcher=WindowsTurnLauncher.ForBoundaryDrill(seat,(turn,ct)=>SeatBroker.RequestAsync(seat,turn,broker,(ticket,_)=>{
+        var launcher=WindowsTurnLauncher.ForBoundaryDrill(seat,(turn,given,ct)=>SeatBroker.RequestAsync(seat,turn,given,broker,(ticket,_)=>{
             worker=StartBroker(broker,account,own,seat.Family,ticket,metrics);return Task.CompletedTask;},ct));
-        var registration=new AgentRegistration(seat.AgentId,seat.ProviderId,seat.ModelId,[Capability.StructuredResponse],
+        if(tools!=null)launcher=launcher.WithRoomTools(tools.Open);
+        System.Collections.Immutable.ImmutableArray<Capability> capabilities=mounted?[Capability.StructuredResponse,Capability.ReadOnlyTools]:[Capability.StructuredResponse];
+        var registration=new AgentRegistration(seat.AgentId,seat.ProviderId,seat.ModelId,capabilities,
             "fixture."+seat.Family.ToString().ToLowerInvariant(),true,Entitlement.Permitted);
         var request=new TurnRequest(Guid.NewGuid(),Guid.NewGuid(),seat.AgentId,1,TurnPurpose.InitialAssessment,RoomMode.Roundtable,
-            mode=="complete"?"fixture-complete":"fixture-hold",new([],false,null),DateTimeOffset.UtcNow.AddSeconds(mode=="deadline"?20:55),[Capability.StructuredResponse]);
+            complete?"fixture-complete":"fixture-hold",new([],false,null),DateTimeOffset.UtcNow.AddSeconds(mode=="deadline"?20:55),capabilities);
         using var stop=new CancellationTokenSource();
         Task<TurnResult> execution=launcher.LaunchAsync(registration,request,stop.Token);
         string phase="broker activation";
@@ -385,19 +424,21 @@ internal static class WindowsSeatDrill
             var scratchId=new Guid(reader.ReadBytes(16));
             string scratchName="PoeRoom-"+scratchId.ToString("N");
             bool ScratchPresent()=>Directory.EnumerateFileSystemEntries(Path.Combine(own.Root,"AppData","Local"),scratchName).Any();
-            if(mode!="complete")Program.Require(ScratchPresent(),$"{seat.Family}/{mode}: original scratch exists while child is running");
+            if(!complete)Program.Require(ScratchPresent(),$"{seat.Family}/{mode}: original scratch exists while child is running");
             Program.Require(flags==0x2308 && processes==seat.Limits.Processes && processBytes==seat.Limits.ProcessBytes && jobBytes==seat.Limits.JobBytes,
                 $"{seat.Family}/{mode}: real job flags=0x{flags:X}, process limit={processes}, process bytes={processBytes}, job bytes={jobBytes}");
-            Program.Require(parent>0 && (mode=="complete"?child==0:child>0 && child!=parent),
+            Program.Require(parent>0 && (complete?child==0:child>0 && child!=parent),
                 $"{seat.Family}/{mode}: expected seat SID, isolated profile, no inherited canary handle, protected config/database/key and denied unauthenticated Rooms API");
-            using var first=mode=="complete"?null:Pin(parent,seat.Executable);
-            using var descendant=mode=="complete"?null:Pin(child,seat.Executable);
+            using var first=complete?null:Pin(parent,seat.Executable);
+            using var descendant=complete?null:Pin(child,seat.Executable);
             phase="verified cleanup";
             if(mode=="cancel")stop.Cancel();
             var result=await execution.WaitAsync(timeout.Token);
-            var expected=mode switch{"complete"=>TurnStatus.Success,"cancel"=>TurnStatus.Cancelled,_=>TurnStatus.TimedOut};
-            Program.Require(result.Status==expected && (expected!=TurnStatus.Success || result.Answer=="synthetic seat response"),
+            var expected=mode switch{"complete" or "tools"=>TurnStatus.Success,"cancel"=>TurnStatus.Cancelled,_=>TurnStatus.TimedOut};
+            Program.Require(result.Status==expected && (expected!=TurnStatus.Success || (mounted?result.Answer!.Contains(DrillTools.Text):result.Answer=="synthetic seat response")),
                 $"{seat.Family}/{mode}: launcher returned {result.Status} ({result.DiagnosticCode??"ok"})");
+            if(tools!=null)Program.Require(tools.Reads==1 && await tools.LastTokenStatus()==401,
+                $"{seat.Family}/{mode}: the seat's own account read one room message through the broker, and its token is dead once the turn has ended");
             Program.Require(!ScratchPresent(),$"{seat.Family}/{mode}: own reported scratch removed before profile retirement");
             if(first!=null && descendant!=null)
                 Program.Require(WaitForSingleObject(first,0)==0 && WaitForSingleObject(descendant,0)==0,
@@ -405,7 +446,7 @@ internal static class WindowsSeatDrill
             await measured.WaitAsync(timeout.Token);
             byte[] sample=new byte[MetricsFrame];await measure.ReadExactlyAsync(sample,timeout.Token);
             uint count=BitConverter.ToUInt32(sample);long peak=BitConverter.ToInt64(sample,4);
-            Program.Require(count>=(mode=="complete"?1:2) && peak>0 && PolicyReason(sample).Reason==null,
+            Program.Require(count>=(complete?1:2) && peak>0 && PolicyReason(sample).Reason==null,
                 $"{seat.Family}/{mode}: total processes={count}, peak job memory={peak} bytes, no managed policy finding");
             if(worker==null)throw new InvalidOperationException("Missing fixture relay");
             await worker.WaitForExitAsync(timeout.Token);

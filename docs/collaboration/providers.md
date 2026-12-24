@@ -207,6 +207,20 @@ The census ([NativeCensus.cs](../../src/Poe.Providers/NativeCensus.cs)) reads th
 
 So a Codex transcript with no tool item does not show that no call was attempted. The fixed arguments switch the collaboration tools and the other unmapped tools off; the reader cannot confirm it. The block-name rule for Claude is the reader's own: any block that is not `text`, `thinking` or `redacted_thinking` refuses the turn anyway (decision 23), so a tool block named otherwise still fails, with `provider.client_unverified`.
 
+### Room tools in a transcript
+
+`NativeTranscript` takes an optional [`MountedTools`](../../src/Poe.Providers/MountedTools.cs): the tools the turn was granted, on the one server `poe`. Only a seat that was given the room tools passes it, which today is the drill's stand-in ([room tools in a seat](windows-runtime.md#room-tools-in-a-seat-118)). For every other turn a tool call still refuses the turn as above. With it, the reader accepts only the calls below. The census still counts every call in `ToolCalls`, and any call that is not one of these refuses the turn with `provider.tool_call`.
+
+| Family | Accepted | Refused by the reader afterwards |
+| --- | --- | --- |
+| Claude | A `tool_use` block named `mcp__poe__<granted tool>` with a new id in a main-conversation `assistant` event, the `tool_result` for that id in a `user` event, and `tool_progress` with that call's id and name, after the call and before its reply. The `init` lists exactly one server, `poe`, with status `connected`, and no tool beyond the granted ones and `EndConversation` | An unanswered call at the result, a second reply, or a `user` event holding anything but replies: `provider.client_unverified` |
+| Codex | An `mcp_tool_call` item for server `poe` and a granted tool | A call that does not go from `item.started` (`in_progress`) to one `item.completed` (`completed` or `failed`) under the same id, or is open when the turn completes: `provider.failure` |
+
+- A read that the broker refuses is an ordinary reply (`is_error`, or `failed`) and does not refuse the turn. The broker's own audit records it.
+- The type, name, server and id must each appear exactly once in a call. A repeated member refuses the turn.
+- Tool replies are part of standard output, so they count towards the 128 KiB limit.
+- Codex 0.173.0 sends no `item.updated` for these calls, and closes a call that never finished as `in_progress` when the turn ends ([event_processor_with_jsonl_output.rs](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs), [exec_events.rs](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/exec_events.rs)). The Claude shapes are from the [Agent SDK reference](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusermessage), read on 23 December 2026. That page names the tools `mcp__<server>__<tool>`, but does not say that `init` lists them that way. No client was run: the pilot in [tools.md](tools.md#native-read-only-tool-pilot-runbook) has to confirm both.
+
 ### Claude transcript (decision 23)
 
 The vector now ends `--output-format stream-json --verbose`. The whole vector is:

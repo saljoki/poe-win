@@ -46,11 +46,17 @@ public sealed record WindowsSeat(NativeFamily Family, Guid AgentId, Guid Provide
         throw new ArgumentException("An enrolled native executable or pinned Node entry point is required");
     }
 
-    internal bool Admits(AgentRegistration agent, TurnRequest turn, bool fixture) =>
+    // tools: this launcher can open the room tools for a turn.
+    internal bool Admits(AgentRegistration agent, TurnRequest turn, bool fixture, bool tools=false) =>
         agent.Enabled && agent.PolicyStatus==Entitlement.Permitted && agent.AgentId==AgentId && turn.AgentId==AgentId &&
         agent.ProviderId==ProviderId && agent.ModelId==ModelId && agent.ExecutionProfile==(fixture?"fixture.":"native.")+FamilyName &&
-        turn.Mode==RoomMode.Roundtable && agent.Capabilities.All(c=>c==Capability.StructuredResponse) &&
+        turn.Mode==RoomMode.Roundtable && agent.Capabilities.All(c=>c==Capability.StructuredResponse || tools && c==Capability.ReadOnlyTools) &&
         turn.AllowedCapabilities.All(c=>agent.Capabilities.Contains(c));
+
+    // The worker's own check of the request it read from the pipe.
+    internal bool Accepts(TurnRequest turn, bool fixture) =>
+        turn.AgentId==AgentId && turn.Mode==RoomMode.Roundtable && turn.AllowedCapabilities.All(c=>c==Capability.StructuredResponse ||
+            SeatTools.Allowed(fixture) && c==Capability.ReadOnlyTools);
 
     internal static bool MatchesDigest(Stream stream,string expected) =>
         CryptographicOperations.FixedTimeEquals(SHA256.HashData(stream),Convert.FromHexString(expected));

@@ -96,6 +96,11 @@ public sealed class ToolHost
         return null;
     }
 
+    /// <summary>The turn a token is live for, or null, without an audit row: the listener chooses a request allowance with
+    /// it before the endpoint authenticates (and audits) the request. It grants nothing.</summary>
+    public Guid? LiveTurn(string? token) =>
+        token is { Length: > 0 and <= 128 } && sessions.TryGetValue(Hash(token), out var session) ? session.Binding.TurnId : null;
+
     /// <summary>The MCP endpoint for a turn, or null for any token that is not a live session.</summary>
     public McpPeer? Peer(string? token) => Authenticate(token)?.Peer;
 

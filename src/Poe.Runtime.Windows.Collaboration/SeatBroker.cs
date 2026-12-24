@@ -82,9 +82,10 @@ internal static class SeatBroker
     }
 
     [SupportedOSPlatform("windows")]
-    internal static async Task<TurnResult> RequestAsync(WindowsSeat seat,TurnRequest request,
+    internal static async Task<TurnResult> RequestAsync(WindowsSeat seat,TurnRequest request,SeatTools? tools,
         string brokerImage,Func<string,CancellationToken,Task> activate,CancellationToken ct)
     {
+        if((tools!=null)!=request.AllowedCapabilities.Contains(Capability.ReadOnlyTools))throw new ArgumentException("The room tools go with a request that allows them",nameof(tools));
         using var host=WindowsIdentity.GetCurrent();
         var hostSid=host.User??throw new UnauthorizedAccessException();
         var seatSid=new SecurityIdentifier(seat.AccountSid);
@@ -113,6 +114,7 @@ internal static class SeatBroker
                 return WindowsTurnLauncher.Stop(TurnStatus.Denied,"runtime.attestation_failed");
             sent=true;
             await WriteAsync(pipe,request,ct);
+            if(tools!=null)await WriteAsync(pipe,tools,ct);
             using var read=new CancellationTokenSource();
             var reply=RoomPipeFrame.ReadAsync<TurnResult>(pipe,read.Token);
             try
@@ -140,12 +142,12 @@ internal static class SeatBroker
 
     [SupportedOSPlatform("windows")]
     internal static Task ServeFixtureAsync(string pipeName,string hostSid,WindowsSeat seat,RoomPrompt renderer,
-        Func<string,CancellationToken,Task<TurnResult>> run,CancellationToken workerShutdown) =>
+        Func<string,SeatTools?,CancellationToken,Task<TurnResult>> run,CancellationToken workerShutdown) =>
         ServeAsync(pipeName,hostSid,seat,renderer,run,workerShutdown,fixture:true);
 
     [SupportedOSPlatform("windows")]
     internal static async Task ServeAsync(string pipeName,string hostSid,WindowsSeat seat,RoomPrompt renderer,
-        Func<string,CancellationToken,Task<TurnResult>> run,CancellationToken workerShutdown,bool fixture)
+        Func<string,SeatTools?,CancellationToken,Task<TurnResult>> run,CancellationToken workerShutdown,bool fixture)
     {
         seat.Validate(DateTimeOffset.UtcNow,fixture);
         if(!pipeName.StartsWith("PoeRooms.",StringComparison.Ordinal) || !Guid.TryParseExact(pipeName[9..],"N",out _))
@@ -163,13 +165,13 @@ internal static class SeatBroker
             throw new UnauthorizedAccessException("Unexpected Rooms coordinator");
         await pipe.WriteAsync(new byte[]{1},bound.Token);
         var request=await RoomPipeFrame.ReadAsync<TurnRequest>(pipe,bound.Token);
-        if(request.AgentId!=seat.AgentId || request.Mode!=RoomMode.Roundtable || request.AllowedCapabilities.Any(c=>c!=Capability.StructuredResponse))
-            throw new UnauthorizedAccessException("Request outside enrollment");
+        if(!seat.Accepts(request,fixture))throw new UnauthorizedAccessException("Request outside enrollment");
+        var tools=request.AllowedCapabilities.Contains(Capability.ReadOnlyTools) ? await RoomPipeFrame.ReadAsync<SeatTools>(pipe,bound.Token) : null;
         using var controlRead=CancellationTokenSource.CreateLinkedTokenSource(bound.Token);
         var stop=pipe.ReadAsync(new byte[1],controlRead.Token).AsTask();
         try
         {
-            var result=await ExecuteTurnAsync(request,renderer,run,stop,bound.Token);
+            var result=await ExecuteTurnAsync(request,renderer,(prompt,ct)=>run(prompt,tools,ct),stop,bound.Token);
             await WriteAsync(pipe,result,bound.Token);
         }
         finally

@@ -213,9 +213,23 @@ The disposable Windows drill requires a standalone Windows Server 2025 x64 runne
 .\Poe.Runtime.Windows.Collaboration.Tests.exe --disposable-windows
 ```
 
-The first verifies private scratch identity and cleanup, the second exercises both enrolled stand-ins, and the third checks the original Windows controls.
+The first verifies private scratch identity and cleanup, read-only entries included, the second exercises both enrolled stand-ins, and the third checks the original Windows controls.
 
 `--seat-boundary` refuses to start if any managed client policy source already exists. After the existing turns it plants one Claude source at a time: first the key `SOFTWARE\Policies\ClaudeCode` in the Claude seat's own hive, loaded for the drill, then the directory `%ProgramFiles%\ClaudeCode\managed-settings.d`. With each plant in place the Claude stand-in must be refused with `runtime.client_policy_unverified` before any child or job exists, and the worker must report the matching internal reason over the drill's metrics pipe. The Codex stand-in must complete. The drill creates each entry exclusively, creates `ClaudeCode` only if it was absent, removes only what it created, and checks that no managed source remains. That removal runs when the drill finishes or fails normally; a drill process that is killed cannot run it. The plants then stay: the key `HKEY_USERS\<Claude seat SID>\SOFTWARE\Policies\ClaudeCode` in the disposable Claude seat's hive, and the directory `%ProgramFiles%\ClaudeCode\managed-settings.d` (with `%ProgramFiles%\ClaudeCode` if the drill created it). Every Claude seat on the machine is refused while the directory exists, and the next drill run refuses at its precondition until an administrator removes it. The key makes that seat refuse. It lives in the hive of that run's disposable account, which the next run does not reuse, so the next run's precondition does not see it; an administrator removes it with the leftover account or by reverting the snapshot. These plants ran on a hosted `windows-2025` runner in the `windows-seats` job of run [47276004846](https://github.com/saljoki/poe-win/actions/runs/47276004846), with 88 PASS lines for `--seat-boundary`. Since Revision 2 the drill also creates `%ProgramData%\OpenAI` with the decision 18 rules when it is absent, and removes it afterwards. Native evidence and exact commands are recorded in the runtime PR. This exercise does not establish vendor entitlement or Windows 11 Pro sign-out/reboot behavior.
+
+## Room tools in a seat (#118)
+
+Built for the read-only pilot in [tools.md](tools.md#native-read-only-tool-pilot-runbook), and switched off. `SeatTools.LiveApproved` is a constant `false`: until the owner approves the pilot and a reviewed change sets it, only the drill's stand-in gets tools. An activated seat refuses a turn that allows `ReadOnlyTools` with `runtime.containment_unverified`, its adapter does not offer them, and the live worker refuses the request itself.
+
+A turn with tools differs from any other turn in these places:
+
+1. The launcher opens the turn's tools (`WithRoomTools`) and checks them before it asks the seat for anything. If they do not open, the turn is `Denied / runtime.tools_unavailable`.
+2. After the request, the host sends one more frame over the authenticated pipe: the broker's loopback URL, the turn's token and the granted tools. The token is in no ticket, file, argument or log.
+3. The worker builds the seat's plain launch, adds the tools and runs `ToolMount.Check` on the exact arguments and environment, just before it creates the job and the client. Any difference is `Denied / runtime.tools_refused`, and no client starts. The worker does this itself because only it knows that environment.
+4. The transcript reader accepts calls to the granted tools of the server `poe`, and still refuses every other call.
+5. The launcher closes the tools before it returns the result, so a token repeated in an answer opens nothing. If closing fails, the answer is withheld as `Failed / runtime.tools_not_closed`. An unverified cleanup stays `Unknown`.
+
+`--seat-boundary` runs a `tools` turn for each family. The stand-in, in its seat account, checks its launch, reads one message through the real broker over loopback and reports the call in its transcript. The drill then checks that the message was read once, that it reached the answer and that the token is dead. The rest is in the portable checks. No real client has been given a tool.
 
 ## Rooms seats in the host (Revision 2, PR 3b-1)
 
