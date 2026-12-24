@@ -892,6 +892,33 @@ const shots = process.env.ALPHA_SHOTS;
         await tick(page);
         assert.equal(await forms.count(), 1, what);
         assert.equal(await focused(page), to, what);
+        // The next change builds the headings again, and must not drop the keyboard to the page.
+        Object.assign(service.store.accounts.at(-1).seat, { availability: 'unknown', code: null, usageHold: 'unended' });
+        await tick(page);
+        assert.equal(await focused(page), to === 'form ' + CLAUDE ? 'hold-account-1' : to, what + ', then another change');
+        await close();
+      }
+      // The operator hears of it by pressing Release. The button is disabled while the request runs, which drops the focus.
+      for (const [what, press] of [['the button', async button => { await button.focus(); await button.press('Enter'); }], ['a mouse', button => button.click()]]) {
+        const { page, service, close } = await open(1280, holdOptions());
+        await stopOnHold(page, 'Stale focus');
+        await attest(page, await review(page), service);
+        await releaseElsewhere(page, service);
+        await press(releaseUsage(account(page)));
+        await page.locator('.release-form').waitFor({ state: 'detached' });
+        assert.equal(await focused(page), 'hold-account-0', 'a stale release with ' + what);
+        await close();
+      }
+      // A refusal that keeps the form gives the button back, unless the operator has moved on meanwhile.
+      for (const [what, meanwhile, to] of [['still there', async () => { }, 'form ' + CODEX], ['elsewhere', page => page.getByRole('button', { name: 'New room' }).focus(), 'new-room']]) {
+        const { page, service, close } = await open(1280, holdOptions());
+        await stopOnHold(page, 'Refused focus');
+        await attest(page, await review(page), service);
+        await page.route('**/account-holds/release', async route => { await meanwhile(page); await route.fulfill({ status: 403, json: { schemaVersion: 1, data: { code: 'denied', message: 'x' } } }); }, { times: 1 });
+        await releaseUsage(account(page)).click();
+        await page.locator('.release-error').getByText('The host refused this release.', { exact: false }).waitFor();
+        await page.waitForFunction(() => !document.querySelector('.release-form button').disabled);
+        assert.equal(await focused(page), to, 'a refused release, operator ' + what);
         await close();
       }
       pass('hold recovery: when a refresh removes the form in use, focus moves to its account or the list, and otherwise stays put');

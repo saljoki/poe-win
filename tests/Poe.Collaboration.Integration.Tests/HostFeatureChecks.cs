@@ -67,8 +67,9 @@ internal static class HostFeatureChecks
         check(answers.Count(a => a.Host) > 128 && answers.Count(a => !a.Host) > 128 && answers.Any(a => a.Host && a.Name.EndsWith("with both seats")), "the compared files include many that are accepted and many that are refused");
     }
 
-    // What the host refuses in Seats once it is on, the preflight must report while it is still off. Two refusals are left out: the file
-    // does not show the host's own account, and the preflight does not know the IDs of the synthetic participants.
+    // What the host refuses in Seats once it is on, the preflight must report while it is still off. The preflight misses a few refusals,
+    // whether Rooms is on or off, and they are left out here: the host's own account, which the file does not show, the IDs of the
+    // synthetic participants, a consent time of year one, and a client path that Windows would read as a different one.
     static void Seats(string basic, Func<string, RoomsPilot.Options> read, Action<bool, string> check)
     {
         static string Text(RoomsPilot.SeatOptions? seat) => JsonSerializer.Serialize(seat).Replace("+00:00", "Z", StringComparison.Ordinal);

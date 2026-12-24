@@ -181,8 +181,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     holdForms.clear();
     for (const [k, form] of kept) holdForms.set(k, form);
     if (focused && list.contains(focused)) focused.focus({ preventScroll: true });
-    // The form in use is gone. The keyboard goes on from its account, or from the list if the account is gone as well.
-    else if (focused?.closest('.release-form')) (accountHeading(focused.closest('article').dataset.account) ?? el('holds-title')).focus();
+    // The form or heading in use is gone. The keyboard goes on from its account, or from the list if the account is gone as well.
+    else if (focused) (accountHeading(focused.closest('article').dataset.account) ?? el('holds-title')).focus();
     toggle();
   }
   const accountHeading = key => el('hold-accounts').querySelector('article[data-account="' + key + '"] h3');
@@ -262,7 +262,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     if (built.error) { error.textContent = built.error; return; }
     error.textContent = ''; notice('');
     const { signature, body } = attempts.body(RELEASE_PATH, built.fields, undefined);
-    const sent = generation;
+    const sent = generation, used = form.contains(document.activeElement);
     pending = true; toggle();
     try {
       const answer = await alphaRequest(RELEASE_PATH, body, fetcher);
@@ -289,7 +289,11 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       // These refusals refresh the list, which can remove this hold and its form, so the page's own notice carries them.
       if (['staleVersion', 'conflict', 'invalidState', 'notFound'].includes(e.code)) { notice(message); void refresh(); }
       else error.textContent = message;
-    } finally { pending = false; toggle(); }
+    } finally {
+      pending = false; toggle();
+      // The browser took the focus from the button when it was disabled. A refresh that removes the form then moves it on.
+      if (used && document.activeElement === document.body) form.querySelector('button').focus({ preventScroll: true });
+    }
   }
   function renderList() {
     // The detail read follows the history read. A room may finish between them.
