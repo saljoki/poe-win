@@ -35,8 +35,8 @@ internal static class ContainedStandIn
         await output.FlushAsync();
     }
 
-    // prompted runs once the prompt has arrived and before anything answers it.
-    internal static async Task<int> GrokAsync(Stream input,Stream output,string cwd,Func<string,Task> prompted,string answer=Answer)
+    // prompted runs once the prompt has arrived and before anything answers it. read gets the whole text that arrived.
+    internal static async Task<int> GrokAsync(Stream input,Stream output,string cwd,Func<string,Task> prompted,string answer=Answer,Action<string>? read=null)
     {
         using var reader=new StreamReader(input,new UTF8Encoding(false,true),false,4096,leaveOpen:true);
         Task Reply(JsonNode? id,JsonObject result)=>Say(output,new(){["jsonrpc"]="2.0",["id"]=id!.DeepClone(),["result"]=result});
@@ -65,7 +65,9 @@ internal static class ContainedStandIn
                     await Reply(message["id"],Model((string)given["value"]!["value"]!));
                     break;
                 case "session/prompt":
-                    role=Role((string?)given["prompt"]![0]!["text"]);
+                    string? asked=(string?)given["prompt"]![0]!["text"];
+                    role=Role(asked);
+                    read?.Invoke(asked!);
                     await prompted(role);
                     waiting=message["id"];
                     if(role is Tool or DeafTool)await Update(new(){["sessionUpdate"]="tool_call",["toolCallId"]="1"});
@@ -82,13 +84,16 @@ internal static class ContainedStandIn
         return 0;
     }
 
-    internal static async Task<int> AntigravityAsync(Stream input,Stream output,string cwd,string model,Func<string,Task> prompted,Func<Task> hold,string answer=Answer)
+    internal static async Task<int> AntigravityAsync(Stream input,Stream output,string cwd,string model,Func<string,Task> prompted,Func<Task> hold,string answer=Answer,
+        Action<string>? read=null)
     {
         using var reader=new StreamReader(input,new UTF8Encoding(false,true),false,4096,leaveOpen:true);
         var turn=JsonNode.Parse(await reader.ReadLineAsync()??throw new InvalidDataException("No turn"))!;
         // Exactly one turn: the input ends after it.
         if((string?)turn["event"]!="user" || await reader.ReadToEndAsync()!="")return 61;
-        string role=Role((string?)turn["message"]!["content"]);
+        string? asked=(string?)turn["message"]!["content"];
+        string role=Role(asked);
+        read?.Invoke(asked!);
         await prompted(role);
         await Say(output,new(){["event"]="init",["init"]=new JsonObject{["cwd"]=cwd,["tools"]=new JsonArray(),["permission_mode"]="strict",["model"]=model}});
         var step=new JsonObject{["step_type"]="agent_response"};

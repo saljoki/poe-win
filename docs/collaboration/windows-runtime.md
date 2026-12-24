@@ -246,7 +246,7 @@ The turn runs inside the same boundary as a Claude or Codex turn: the pipe and i
 
 `--seat-boundary` runs both stand-ins, each behind its own adapter: a changed executable, a wrong account, a complete turn, one that leaves a child behind, a refused tool call, a cancellation, a deadline and, for Grok, a refused tool call and a cancellation that it ignores. The portable checks run the same turns over real pipes without the account and the job. The integration checks use the scripted clients once more, for the [three-provider room](alpha-host.md#native-seat-composition).
 
-Still needed before a real client can run: a reviewed client pin, the runtime review each package names, an enrolment and seat task (`Enable-RoomSeats.ps1`, `rooms-seat` and `SeatActivation` know Claude and Codex only) and an owner-approved pilot. The pilot must also show that the client works with these few environment variables, with no `PATH` among them, and while the top level of its profile folder is held against renames.
+Still needed before a real client can run: a reviewed client pin, the runtime review each package names, an adapter that remembers a sign-in failure until the host restarts ([alpha-host.md](alpha-host.md#native-seat-composition)), an enrolment and seat task (`Enable-RoomSeats.ps1`, `rooms-seat` and `SeatActivation` know Claude and Codex only) and an owner-approved pilot. The pilot must also show that the client works with these few environment variables, with no `PATH` among them, and while the top level of its profile folder is held against renames.
 
 ## Rooms seats in the host (Revision 2, PR 3b-1)
 
