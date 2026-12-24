@@ -18,7 +18,7 @@ internal sealed class PersonalMemoryService(PersonalMemoryStore store, TimeProvi
         // An export is one consistent view. A search would stop counting conflicts at 128 notes.
         var all = store.Export(caller);
         return Task.FromResult(new MemoryStateDto(store.IsEnabled, Map(all.Consent), [Personal],
-            all.Notes.Count(n => n.ConflictState == ConflictState.Conflicting), Map(all.ProviderDisclosures)));
+            all.Notes.Count(n => n.ConflictState == ConflictState.Conflicting), Map(all.ProviderDisclosures), store.ForgottenTextErased));
     }
 
     public Task<MemoryConsentDto> SetConsentAsync(Caller caller, MemoryConsentUpdateRequest request, CancellationToken cancellation) =>

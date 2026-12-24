@@ -24,14 +24,16 @@ internal sealed class SyntheticConnector : IConnectorTransport, ISecretVaultGate
     readonly AgentPolicyPin pin;
     readonly SqlitePolicyDecisionLog decisions;
     readonly TimeProvider clock;
+    readonly Action<ConnectorQueryRequest>? beforeQuery;
 
     internal SyntheticConnector(Caller owner, RoomSpec room, AgentRegistration registration, long enrollmentRevision,
-        SqlitePolicyDecisionLog decisions, TimeProvider clock)
+        SqlitePolicyDecisionLog decisions, TimeProvider clock, Action<ConnectorQueryRequest>? beforeQuery = null)
     {
         this.owner = owner;
         this.room = room;
         this.decisions = decisions;
         this.clock = clock;
+        this.beforeQuery = beforeQuery;
         project = room.ProjectId ?? throw new ContractException(ErrorCode.Denied);
         if (room.Classification != Classification.NonSensitive || registration.ExecutionProfile != "fixture.synthetic" ||
             room.Seats[0].AgentId != registration.AgentId || room.Seats[0].ExpectedEnrollmentRevision != enrollmentRevision)
@@ -43,8 +45,8 @@ internal sealed class SyntheticConnector : IConnectorTransport, ISecretVaultGate
     }
 
     // The page for one synthesis turn, as a message that only the Planner may see. Its text is the gateway's envelope,
-    // which marks the content as untrusted.
-    internal async Task<Message> ReadAsync(TurnRequest turn, long expectedRoomVersion, Func<long> currentRoomVersion,
+    // which marks the content as untrusted. toolCallsUsed is what the turn has read before.
+    internal async Task<Message> ReadAsync(TurnRequest turn, int toolCallsUsed, long expectedRoomVersion, Func<long> currentRoomVersion,
         CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
@@ -69,10 +71,12 @@ internal sealed class SyntheticConnector : IConnectorTransport, ISecretVaultGate
         Require(gateway.RecordEntitlement(owner, Descriptor.ConnectorId, project, reference, [Scope], turn.DeadlineUtc).Result);
         Require(gateway.IssueGrant(owner, new(Descriptor.ConnectorId, project, pin.ProviderId, pin.AgentId, room.Classification,
             [source], [Scope], turn.DeadlineUtc)).Result);
-        var result = await gateway.QueryAsync(owner, new(Guid.NewGuid(), turn.TurnId, Descriptor.ConnectorId, project, room.RoomId,
+        var query = new ConnectorQueryRequest(Guid.NewGuid(), turn.TurnId, Descriptor.ConnectorId, project, room.RoomId,
             turn.TurnId, pin.AgentId, pin.ProviderId, expectedRoomVersion, currentRoomVersion(), room.Classification, room.PolicyVersion,
             pin, pin.ComputeIdentityDigest(), pin.EnrollmentRevision, Capabilities, source, Resource, PageSize: 1, PageCursor: null,
-            ToolCallsUsedInTurn: 0, MaxToolCallsInTurn: 1, BudgetMaxToolCalls: 1, InitiatedByUntrustedText: false), cancellation);
+            toolCallsUsed, SyntheticTurns.MaxToolCalls, BudgetMaxToolCalls: SyntheticTurns.MaxToolCalls, InitiatedByUntrustedText: false);
+        beforeQuery?.Invoke(query);
+        var result = await gateway.QueryAsync(owner, query, cancellation);
         cancellation.ThrowIfCancellationRequested();
         Require(result);
         // The gateway takes the room version as a number, so only the host can see the room move during the read.

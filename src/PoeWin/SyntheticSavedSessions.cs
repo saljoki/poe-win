@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using Microsoft.Data.Sqlite;
 using Poe.Contracts;
 using Poe.Contracts.V2;
 using Poe.Policy;
@@ -12,6 +13,7 @@ namespace PoeWin;
 internal sealed class SyntheticSavedSessions : IDisposable
 {
     internal const string Account = "fixture.synthetic", Continued = " The Planner continued its saved conversation.";
+    const string NotErased = "The saved session is over, but its conversation ID cannot be erased from the file. " + RoomSessions.StartAgain;
     static readonly ImmutableArray<string> Capabilities = [PolicyCapabilities.SessionResume];
     // Two turns are all this room has. No fallback: a conversation that cannot continue stops the exercise.
     static readonly SessionPolicy Limits = new(TimeSpan.FromHours(1), 2, FreshFallbackAllowed: false);
@@ -23,6 +25,7 @@ internal sealed class SyntheticSavedSessions : IDisposable
     readonly RecordedPolicyEngine policy;
     readonly InMemoryGrantAuthority grants = new();
     readonly RoomSessions sessions;
+    bool said;
 
     internal SyntheticSavedSessions(string directory, Caller owner, RoomSpec room, AgentRegistration registration,
         long enrollmentRevision, SqlitePolicyDecisionLog decisions, DateTimeOffset deadline, TimeProvider clock)
@@ -60,15 +63,24 @@ internal sealed class SyntheticSavedSessions : IDisposable
     // The room completed. Its conversation is closed, and the exercise fails if the file still holds the conversation's ID.
     internal void End()
     {
-        if (!sessions.EndRoom(room.RoomId)) throw new IOException("The saved session is closed, but its conversation ID " +
-            "cannot be erased from the file. Another program is probably using it. Close that program, then start again.");
+        said = true;
+        try { if (sessions.EndRoom(room.RoomId)) return; }
+        catch (SqliteException error) { throw new IOException(NotErased, error); }
+        throw new IOException(NotErased);
     }
 
-    // The room is over, however it ended: its conversation is closed and forgotten. An ID that cannot be erased now is
-    // erased by the next start.
+    // The room is over, however it ended: its conversation is closed and forgotten. A room that did not complete is already
+    // failing with its own error. An ID that cannot be erased is written beside that error and must not replace it. After End
+    // failed this only tries again, because End has said so. The next start with SavedSessions on erases the ID.
     public void Dispose()
     {
-        try { sessions.EndRoom(room.RoomId); }
+        try
+        {
+            bool erased = false;
+            try { erased = sessions.EndRoom(room.RoomId); }
+            catch (SqliteException) { }
+            if (!erased && !said) Console.Error.WriteLine(NotErased);
+        }
         finally { sessions.Dispose(); }
     }
 

@@ -1,17 +1,72 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Poe.Collaboration.Engine;
+using Poe.Alpha.Onboarding;
 using Poe.Contracts;
+using PoeWin;
 
 internal static class HostFeatureChecks
 {
+    static void Config(string basic, Func<string, bool> host, Action<bool, string> check)
+    {
+        string[] names = [.. typeof(RoomsPilot.FeatureOptions).GetProperties(BindingFlags.Instance | BindingFlags.Public).Select(p => p.Name)];
+        string Seat(string family, string account, Guid? agent = null, Guid? provider = null) => JsonSerializer.Serialize(new RoomsPilot.SeatOptions(family,
+            agent ?? Guid.NewGuid(), provider ?? Guid.NewGuid(), "fixture-model", "S-1-5-21-100-200-300-" + account, @"C:\Fixture\client.exe", new string('a', 64),
+            new string('b', 64), DateTimeOffset.UnixEpoch, family == "codex" ? ["codex.apply_patch_reads"] : null)).Replace("+00:00", "Z", StringComparison.Ordinal);
+        string claude = Seat("claude", "1001"), codex = Seat("codex", "1002");
+        var seats = new Dictionary<string, string>
+        {
+            ["no seats"] = "", ["null seats"] = ",\"Seats\":null", ["an empty seat list"] = ",\"Seats\":[]"
+        };
+        var fixtures = ((Guid Agent, Guid Provider)[])typeof(AlphaRooms).GetField("FixtureIds", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+        (string, string[])[] lists =
+        [
+            ("a claude seat", [claude]), ("a codex seat", [codex]), ("both seats", [claude, codex]), ("both seats the other way round", [codex, claude]),
+            ("two seats of one account", [claude, Seat("codex", "1001")]),
+            .. fixtures.SelectMany((f, i) => new (string, string[])[]
+            {
+                ("fixture agent " + i, [Seat("claude", "1001", agent: f.Agent), codex]), ("fixture provider " + i, [claude, Seat("codex", "1002", provider: f.Provider)])
+            })
+        ];
+        foreach (var (name, list) in lists) seats.Add(name, ",\"Seats\":[" + string.Join(',', list) + "]");
+        static string Object(IEnumerable<string> on, string other = "") => "{" + string.Join(',', on.Select(n => $"\"{n}\":true").Append(other).Where(m => m != "")) + "}";
+
+        // Every pair of switches, every set of those that the host accepts beside the synthetic room, that whole set with each
+        // other switch, and every form that is not a plain set.
+        string[] beside = [.. names.Where(n => host("{" + basic + ",\"ConfigVersion\":2,\"Features\":" + Object(new[] { "SyntheticRoom", n }.Distinct()) + "}"))];
+        var sets = names.SelectMany(a => names.Select(b => new[] { a, b }.Distinct()))
+            .Concat(Enumerable.Range(0, 1 << beside.Length).Select(bits => beside.Where((_, i) => (bits >> i & 1) != 0)))
+            .Concat(names.Except(beside).Select(n => beside.Append(n))).Select(on => Object(on)).ToHashSet();
+        string[] odd = ["null", "[]", "true", "\"\"", .. names.SelectMany(n => new[] { $"{{\"{n}\":false}}", $"{{\"{n}\":null}}", $"{{\"{n}\":1}}", $"{{\"{n}\":\"true\"}}",
+            $"{{\"{n.ToLowerInvariant()}\":true}}", Object([n], $"\"{n}\":true"), Object([n], "\"Other\":false"),
+            Object([n], string.Join(',', names.Where(m => m != n).Select(m => $"\"{m}\":false"))) })];
+        var files = new List<(string Name, string File)>();
+        void Add(string name, string members)
+        {
+            files.Add((name, "{" + basic + members + "}"));
+            files.Add((name + ", switched off", "{" + basic.Replace("\"Enabled\":true", "\"Enabled\":false", StringComparison.Ordinal) + members + "}"));
+        }
+        foreach (string features in sets.Concat(odd)) Add(features, ",\"ConfigVersion\":2,\"Features\":" + features);
+        foreach (string features in names.Select(n => Object([n])).Concat(["{}", "null", Object(["AlphaRoom", "SyntheticRoom"]), Object(["SyntheticRoom", "Artifacts"])]))
+            foreach (var (name, members) in seats) Add(features + " with " + name, ",\"ConfigVersion\":2,\"Features\":" + features + members);
+        foreach (string version in new[] { "", ",\"ConfigVersion\":0", ",\"ConfigVersion\":1", ",\"ConfigVersion\":2", ",\"ConfigVersion\":3", ",\"ConfigVersion\":\"2\"", ",\"ConfigVersion\":null" })
+            foreach (string features in new[] { "", ",\"Features\":null", ",\"Features\":{}", ",\"Features\":" + Object(["SyntheticRoom"]) }) Add("version " + version + features, version + features);
+
+        var answers = files.Select(f => (f.Name, Host: host(f.File), Preflight: PilotConfigReport.Read(Encoding.UTF8.GetBytes(f.File), DateTimeOffset.UtcNow))).ToArray();
+        var apart = answers.Where(a => a.Host != a.Preflight.Valid).Select(a => $"{a.Name}: the host {(a.Host ? "accepts" : "refuses")} it, preflight says {a.Preflight.Code}").ToArray();
+        check(apart.Length == 0, $"the onboarding preflight answers as the host does. {apart.Length} of {files.Count} files differ. {string.Join("; ", apart.Take(12))}".TrimEnd());
+        check(answers.Count(a => a.Host) > 128 && answers.Count(a => !a.Host) > 128 && answers.Any(a => a.Host && a.Name.EndsWith("with both seats")), "the compared files include many that are accepted and many that are refused");
+    }
+
     internal static async Task Run(X509Certificate2 server, X509Certificate2 peer, bool loopback)
     {
         string data = Integration.PrivateDirectory();
@@ -66,6 +121,16 @@ internal static class HostFeatureChecks
             foreach (var feature in new[] { "AgentRegistry", "Tools", "AdditionalProviders",
                          "LiveSessions", "Engineering", "Artifacts", "SavedSessions", "Connectors", "PersonalMemory" })
                 Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"" + feature + "\":true}", e => e.Message == unavailable, "unmounted " + feature + " refused");
+
+            // The onboarding preflight must read Features as this host does. The switches come from the host's own record,
+            // so a new one is compared at once.
+            Config(basic, file =>
+            {
+                File.WriteAllText(config, file);
+                try { RoomsPilot.ReadOptions(new FileInfo(config)); return true; }
+                catch (Exception e) when (e is InvalidDataException or JsonException) { return false; }
+            }, Check);
+            Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"PersonalMemory\":true}", e => e.Message == unavailable, "a switch that needs the synthetic room is refused alone");
 
             // The preceding refusal left an enabled pilot with a true extension switch on disk.
             try

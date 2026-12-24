@@ -317,7 +317,7 @@ export function renderEngineeringPanel(container, overview, onDecision, decision
   const artList = makeNode('ul', '', 'plain-list');
   const artifacts = Array.isArray(eng.artifacts) ? eng.artifacts : [];
   if (!artifacts.length) {
-    artList.append(makeNode('li', 'No scoped artifacts recorded yet.'));
+    artList.append(makeNode('li', eng.disabledReason || 'No scoped artifacts recorded yet.'));
   } else {
     for (const a of artifacts) {
       const li = makeNode('li', '');

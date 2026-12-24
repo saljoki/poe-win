@@ -782,7 +782,7 @@ internal static class RoomsPilot
         if (personalMemory)
         {
             builder.Services.AddSingleton(sp => new RoomsMemory(Installation(data), sp.GetRequiredService<ILogger<RoomsMemory>>(),
-                syntheticHooks?.Clock ?? TimeProvider.System));
+                syntheticHooks?.Clock ?? TimeProvider.System, sp.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping));
             builder.Services.AddHostedService(sp => sp.GetRequiredService<RoomsMemory>());
         }
         SyntheticWorkspace? workspace = null;

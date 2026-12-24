@@ -130,13 +130,13 @@ internal static class EngineeringHostChecks
             await using (host)
             {
                 var overview = await workspace.GetOverviewAsync(owner, default);
-                Check(overview.Engineering is { Enabled: true, Artifacts.Length: 1, Decisions.Length: 1 } && overview.Rooms.Single().ArtifactCount == 1,
+                Check(overview.Engineering is { Enabled: true, DisabledReason: "", Artifacts.Length: 1, Decisions.Length: 1 } && overview.Rooms.Single().ArtifactCount == 1,
                     "the plan and the report share the surface");
                 lost = true;
                 overview = await workspace.GetOverviewAsync(owner, default);
                 Check(overview.Engineering is { Enabled: true, Artifacts.Length: 0, Decisions.Length: 1 } && overview.Rooms.Single().ArtifactCount == 0 &&
-                    Surface(overview) is { Enabled: true } surface && surface.Reason.Contains("could not be verified", StringComparison.Ordinal),
-                    "a lost report clears its card and leaves the plan to decide");
+                    Surface(overview) is { Enabled: true } surface && surface.Reason.Contains("could not be verified", StringComparison.Ordinal) &&
+                    overview.Engineering.DisabledReason == surface.Reason, "a lost report clears its card, gives the page the reason and leaves the plan to decide");
             }
         }
         finally { Directory.Delete(root, true); }

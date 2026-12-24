@@ -337,6 +337,20 @@ try
             "a marked store with a changed schema or marker (" + name + ") is refused with its header, schema, metadata and journal mode unchanged");
     }
 
+    string locked = Path.Combine(root, "locked.db");
+    using (var receipts = SqliteReceiptStore.Open(locked))
+    using (var f = new SqliteConnection("Data Source=" + locked + ";Pooling=False"))
+    {
+        f.Open();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        using (f.BeginTransaction())
+        {
+            bool busy = false;
+            try { receipts.Audit(null, null, null, "fixture_read", "read.ok", DateTimeOffset.UtcNow); } catch (SqliteException e) { busy = e.SqliteErrorCode == 5; }
+            Check(busy && watch.Elapsed < TimeSpan.FromSeconds(15), "a write that another program blocks gives up after a short wait");
+        }
+    }
+
     string windowsBuilt = Path.Combine(root, "windows-built.db");
     SqliteReceiptStore.Open(windowsBuilt).Dispose();
     using (var f = new SqliteConnection("Data Source=" + windowsBuilt + ";Pooling=False"))

@@ -5,6 +5,7 @@ using Poe.Artifacts;
 using Poe.Collaboration.Engine.Modes;
 using Poe.Collaboration.Engine.Peer;
 using Poe.Collaboration.Web;
+using Poe.Connectors;
 using Poe.Contracts;
 using Poe.Contracts.V2;
 using Poe.Policy;
@@ -65,7 +66,7 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
         var planner = agents[0];
         var turns = new SyntheticTurns(spec, mode, authority, clock, openToolDirectory is null ? null :
             () => new SyntheticToolTurn(openToolDirectory(), owner, spec, planner.Pin, planner.Entry.Revision, decisions, clock),
-            connectors ? new SyntheticConnector(owner, spec, planner.Pin, planner.Entry.Revision, decisions, clock) : null);
+            connectors ? new SyntheticConnector(owner, spec, planner.Pin, planner.Entry.Revision, decisions, clock, hooks?.BeforeConnectorQuery) : null);
         string? refusal = null;
         var log = new SyntheticPeerLog((settlement, _) =>
             {
@@ -195,11 +196,11 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
         cancellation.ThrowIfCancellationRequested();
         bool available = artifact is not null;
         string reason = available ? "Local synthetic report." : "The local report is unavailable or could not be verified.";
-        // A mounted plan keeps the surface open when the report cannot be read.
+        // A mounted plan keeps the surface open when the report cannot be read. The page shows the reason with the empty list.
         bool open = available || Engineering is not null;
         return Task.FromResult(WithEngineering(current, open, reason) with
         {
-            Engineering = new(open, open ? "" : reason, artifact is null ? [] : [artifact], current.Engineering.Decisions),
+            Engineering = new(open, available ? "" : reason, artifact is null ? [] : [artifact], current.Engineering.Decisions),
             Rooms = [current.Rooms.Single() with { ArtifactCount = available ? 1 : 0 }]
         });
     }
@@ -223,7 +224,7 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
 
 internal sealed record SyntheticWorkspaceHooks(Func<IProviderAdapter, IProviderAdapter>? Decorate = null,
     Action<SyntheticDispatchContext>? BeforeDispatch = null, Action<PeerState, UsageTotals, PeerEvent>? AfterSettlement = null,
-    TimeProvider? Clock = null, Action? BeforeReportRead = null);
+    TimeProvider? Clock = null, Action? BeforeReportRead = null, Action<ConnectorQueryRequest>? BeforeConnectorQuery = null);
 
 internal sealed record SyntheticDispatchContext(PeerWork Work, TurnPurpose Purpose, RoomSpec Spec, Caller Owner,
     AgentInventory Registry, IDictionary<Guid, HostEnrollment> Enrollments, InMemoryGrantAuthority Grants, UsageLedger Usage,
