@@ -1,6 +1,8 @@
+using System.Collections.Immutable;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
 using Poe.Artifacts;
 using Poe.Collaboration.Web;
 using Poe.Contracts;
@@ -8,48 +10,83 @@ using Poe.Policy;
 
 namespace PoeWin;
 
-// Holds only the current synthetic room's read grant. The store has no external destination,
-// file-name parameter or export path. Client-supplied references never select content.
+// Where the report came from: the settled synthesis turn, the agent that wrote it and the finished room's version.
+internal sealed record SyntheticReportSource(ArtifactOrigin Origin, AgentRegistration Author, long EnrollmentRevision, long RoomVersion);
+
+// Holds only the current synthetic room's grants: reading its report, and one export of it. Client-supplied references
+// never select content, and the export has one destination, a file this host names beside the report database.
 internal sealed class SyntheticReport
 {
     const string Database = "synthetic-reports.sqlite";
+    const string Partial = "synthetic-report.partial";
     const string Version = "host.synthetic.v2";
+    internal const string Destination = "export.synthetic-report";
     const int RetentionDays = 1;
+    internal static readonly TimeSpan ApprovalLifetime = TimeSpan.FromMinutes(2);
+    static readonly ImmutableArray<string> ExportCapabilities = [PolicyCapabilities.ArtifactsExport];
+    readonly Lock gate = new();
     readonly string directory;
     readonly Caller owner;
     readonly ArtifactOrigin origin;
     readonly ArtifactRef reference;
     readonly InMemoryGrantAuthority grants = new();
     readonly TimeProvider clock;
+    readonly ILogger logger;
+    readonly Action? beforeExportCompletes;
+    readonly AgentPolicyPin author;
+    readonly long roomVersion;
+    readonly RecordedPolicyEngine policy;
+    readonly Guid decisionId = Guid.NewGuid();
+    // An approval names this grant's revision. Revoking the grant is what spends the approval.
+    readonly PolicyGrant export;
+    string status = "pending";
+    (WorkspaceDecisionRequest Request, WorkspaceDecisionResult Result)? settled;
 
-    SyntheticReport(string directory, Caller owner, ArtifactOrigin origin, ArtifactRef reference,
-        TimeProvider clock, DateTimeOffset expires)
+    SyntheticReport(string directory, Caller owner, SyntheticReportSource source, ArtifactRef reference,
+        SqlitePolicyDecisionLog decisions, TimeProvider clock, ILogger logger, DateTimeOffset expires, Action? beforeExportCompletes)
     {
         this.directory = directory;
         this.owner = owner;
-        this.origin = origin;
         this.reference = reference;
         this.clock = clock;
+        this.logger = logger;
+        this.beforeExportCompletes = beforeExportCompletes;
+        origin = source.Origin;
+        roomVersion = source.RoomVersion;
+        // This in-process fixture simulates egress filtering. Never copy this pin to a real adapter.
+        var agent = source.Author;
+        author = new(agent.AgentId, agent.ProviderId, null, agent.ModelId, agent.ExecutionProfile, ExportCapabilities,
+            source.EnrollmentRevision, agent.Enabled, agent.PolicyStatus, TermsAttestation.Permitted, BillingMode.Fixture, false,
+            IsolationTier.PerPairEgressFiltered, false, []);
+        policy = HostPolicy.Engine(decisions, owner, origin.ProjectId, Version, grants, clock,
+            new DestinationRule(Destination, DestinationKind.ExternalExport, Classification.NonSensitive, RequiresEgressIsolation: true, Approved: true));
         grants.Issue(new(origin.RoomId, origin.TurnId, null), [PolicyCapabilities.ArtifactsRead],
             [new(ResourceKind.Artifact, ResourceId, ResourceEffect.Read, origin.ProjectId)], Version, expires);
+        export = grants.Issue(new(origin.RoomId, origin.TurnId, null), ExportCapabilities,
+            [new(ResourceKind.Artifact, ResourceId, ResourceEffect.Export, origin.ProjectId)], Version, expires);
     }
 
-    string ResourceId => "artifact." + reference.ArtifactId.ToString("N");
+    string ResourceId => reference.ArtifactId.ToString("D");
+    internal string ExportFile => "synthetic-report-" + reference.ArtifactId.ToString("N") + ".txt";
 
-    internal static SyntheticReport Publish(string directory, Caller owner, ArtifactOrigin origin, string answer, TimeProvider clock)
+    internal static SyntheticReport Publish(string directory, Caller owner, SyntheticReportSource source, string answer,
+        SqlitePolicyDecisionLog decisions, TimeProvider clock, ILogger logger, Action? beforeExportCompletes = null)
     {
-        if (string.IsNullOrWhiteSpace(answer) || Encoding.UTF8.GetByteCount(answer) > 4096 || SecretScan.Matches(answer))
+        if (string.IsNullOrWhiteSpace(answer) || Encoding.UTF8.GetByteCount(answer) > 4096 || SecretScan.Matches(answer) ||
+            source.Author.ExecutionProfile != "fixture.synthetic")
             throw new ContractException(ErrorCode.Denied);
         using var db = Open(directory, create: true);
+        // An export that a stopped host never finished holds report text past its day.
+        File.Delete(Path.Combine(directory, Partial));
         var store = new ArtifactStore(db, (caller, recorded, action, _) =>
-            caller == owner && recorded == origin && action == ArtifactAction.Publish, clock);
+            caller == owner && recorded == source.Origin && action == ArtifactAction.Publish, clock);
         store.SweepExpired();
         var expires = clock.GetUtcNow().AddDays(RetentionDays);
-        var reference = store.Publish(owner, origin, Encoding.UTF8.GetBytes(answer), RetentionDays);
-        return new(directory, owner, origin, reference, clock, expires);
+        var reference = store.Publish(owner, source.Origin, Encoding.UTF8.GetBytes(answer), RetentionDays);
+        return new(directory, owner, source, reference, decisions, clock, logger, expires, beforeExportCompletes);
     }
 
-    internal WorkspaceArtifactSummary? Read(Caller caller)
+    internal (WorkspaceArtifactSummary Artifact, WorkspaceDecisionSummary Decision)? Read(Caller caller)
     {
         if (caller != owner) throw new ContractException(ErrorCode.Unauthorized);
         using var db = Open(directory, create: false);
@@ -65,10 +102,106 @@ internal sealed class SyntheticReport
         {
             // Re-read and re-hash on every overview. A retired report or expired grant disappears.
             var content = store.Read(caller, origin, reference);
-            return new(reference.ArtifactId.ToString("D"), new UTF8Encoding(false, true).GetString(content),
-                "Room " + origin.RoomId.ToString("D"), reference.Sha256, false);
+            string current;
+            lock (gate) current = status;
+            return (new(reference.ArtifactId.ToString("D"), new UTF8Encoding(false, true).GetString(content),
+                "Room " + origin.RoomId.ToString("D"), reference.Sha256, current == "approved"),
+                new(decisionId, WorkspaceSurfaces.Engineering, "Save one copy of this report in the Rooms data folder as " + ExportFile,
+                    reference.Sha256, current, current == "pending"));
         }
         catch (UnauthorizedAccessException) { return null; }
+    }
+
+    // Approving the decision approves the exact digest it shows and exports it at once, so no approval is left waiting.
+    internal WorkspaceDecisionResult Decide(Caller caller, Guid id, WorkspaceDecisionRequest request)
+    {
+        if (caller != owner) throw new ContractException(ErrorCode.Unauthorized);
+        if (request.Action is not ("approve" or "reject")) throw new ContractException(ErrorCode.InvalidInput);
+        lock (gate)
+        {
+            if (id != decisionId) throw new ContractException(ErrorCode.NotFound);
+            // A client that lost the reply may ask again. Any other request for a settled decision is refused.
+            if (settled is { } done) return done.Request == request ? done.Result : throw new ContractException(ErrorCode.Conflict);
+            if (request.Action == "reject")
+            {
+                grants.RevokeGrant(export.GrantId);
+                status = "rejected";
+            }
+            else
+            {
+                try { Export(caller, Approve(caller)); }
+                // Policy refused, or the stored report or its folder did. Nothing is spent, so the operator can approve again.
+                catch (UnauthorizedAccessException) when (status == "pending") { throw new ContractException(ErrorCode.Denied); }
+                // Once the approval is spent, a failure is the final answer: asking again must not write a second copy.
+                catch (Exception e) when (status != "pending" && e is not OutOfMemoryException)
+                {
+                    // The type alone, because a message can hold a path.
+                    logger.LogWarning(new EventId(5140, "SyntheticExportIncomplete"),
+                        "The synthetic report export did not finish ({Reason}).", e.GetType().Name);
+                }
+            }
+            var result = new WorkspaceDecisionResult(id, status, status == "cancelled" ? "exportIncomplete" : "operatorDecision");
+            settled = (request, result);
+            return result;
+        }
+    }
+
+    internal ApprovalRecord Approve(Caller caller) =>
+        new(decisionId, Subject.ComputeDigest(), caller.ActorId, clock.GetUtcNow() + ApprovalLifetime, PolicyDecision.Permitted);
+
+    internal ApprovalSubject Subject => new(origin.RoomId, origin.TurnId, author.ComputeIdentityDigest(),
+        Scope(origin, reference).ComputeRequestDigest(Destination), Version, export.Revision, author.EnrollmentRevision, roomVersion);
+
+    static ExportOrigin Scope(ArtifactOrigin origin, ArtifactRef reference) =>
+        new(origin.ProjectId, origin.RoomId, origin.TurnId, reference.ArtifactId, reference.Sha256, Classification.NonSensitive);
+
+    // The approval is checked with the stored bytes, then spent, and only then is anything written. A failure after that can
+    // lose the export but never repeat it.
+    internal void Export(Caller caller, ApprovalRecord? approval)
+    {
+        lock (gate)
+        {
+            bool CanExport(Caller principal, ArtifactOrigin recorded, ArtifactAction action, ArtifactRef requested) =>
+                action == ArtifactAction.Export && policy.AuthorizeExport(new(principal, roomVersion, roomVersion, Version, author,
+                    author.ComputeIdentityDigest(), author.EnrollmentRevision, ExportCapabilities, Scope(origin, reference),
+                    Scope(recorded, requested), Destination, approval)).IsPermitted;
+            byte[] content;
+            using (var db = Open(directory, create: false))
+                content = new ArtifactStore(db, CanExport, clock).Export(caller, origin, reference);
+            string target = Path.Combine(directory, ExportFile);
+            if (Path.Exists(target)) throw new ContractException(ErrorCode.Denied);
+            grants.RevokeGrant(export.GrantId);
+            status = "cancelled";
+            Write(target, content);
+            status = "approved";
+        }
+    }
+
+    // The whole text is on disk before it gets the export's name, and an existing entry is never replaced.
+    void Write(string target, byte[] content)
+    {
+        string partial = Path.Combine(directory, Partial);
+        try
+        {
+            using (var file = new FileStream(partial, PrivateFile(FileAccess.Write)))
+            {
+                file.Write(content);
+                file.Flush(true);
+            }
+            beforeExportCompletes?.Invoke();
+            // Outside Windows, File.Move looks for the name and then replaces whatever has it by the time it renames.
+            if (OperatingSystem.IsWindows()) File.Move(partial, target, overwrite: false);
+            else if (RenameAt2(CurrentDirectory, partial, CurrentDirectory, target, NoReplace) != 0)
+                throw new IOException("The export could not take its name.");
+        }
+        catch { File.Delete(partial); throw; }
+    }
+
+    static FileStreamOptions PrivateFile(FileAccess access)
+    {
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = access, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        return options;
     }
 
     static SqliteConnection Open(string directory, bool create)
@@ -89,9 +222,7 @@ internal sealed class SyntheticReport
         }
         if (create && !File.Exists(path))
         {
-            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.None };
-            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-            using var file = new FileStream(path, options);
+            using var file = new FileStream(path, PrivateFile(FileAccess.ReadWrite));
         }
         // ReadWrite (never Create) avoids silently re-seeding a missing report store.
         var db = new SqliteConnection(new SqliteConnectionStringBuilder
@@ -111,7 +242,7 @@ internal sealed class SyntheticReport
         }
         if (!OperatingSystem.IsLinux())
             throw new PlatformNotSupportedException("Synthetic reports require Windows or Linux.");
-        const int CurrentDirectory = -100, NoFollow = 0x100;
+        const int NoFollow = 0x100;
         const uint TypeAndLinks = 0x5;
         const int TypeMask = 0xf000, Regular = 0x8000;
         if (Statx(CurrentDirectory, path, NoFollow, TypeAndLinks, out var data) != 0 ||
@@ -127,6 +258,13 @@ internal sealed class SyntheticReport
         [FieldOffset(16)] public uint Links;
         [FieldOffset(28)] public ushort Mode;
     }
+
+    const int CurrentDirectory = -100;
+    const uint NoReplace = 1;
+
+    [DllImport("libc", EntryPoint = "renameat2")]
+    static extern int RenameAt2(int oldDirectory, [MarshalAs(UnmanagedType.LPUTF8Str)] string oldPath,
+        int newDirectory, [MarshalAs(UnmanagedType.LPUTF8Str)] string newPath, uint flags);
 
     [DllImport("libc", EntryPoint = "statx")]
     static extern int Statx(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, out FileStatus data);

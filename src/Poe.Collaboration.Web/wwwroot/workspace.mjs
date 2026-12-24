@@ -123,6 +123,12 @@ export async function fetchWorkspaceOverview(fetcher = fetch) {
 
 const TERMINAL_DECISION_STATUSES = new Set(['approved', 'rejected', 'expired', 'cancelled', 'superseded']);
 
+// The shared texts for these codes speak of rooms, and a decision can be about something else.
+const DECISION_ERRORS = {
+  denied: 'The host refused this decision. If it saves a file, check that nothing in the data folder already has that name, and that the host can write to policy-decisions.sqlite there.',
+  notFound: 'This decision is no longer offered. Review the refreshed page.'
+};
+
 function isTerminalDecisionStatus(status) {
   return typeof status === 'string' && TERMINAL_DECISION_STATUSES.has(status);
 }
@@ -264,10 +270,11 @@ export function initWorkspace(options = {}) {
     try {
       const outcome = await decisionTracker.submit(decisionId, action, renderEngineering);
       if (outcome.skipped) return;
-      showNotice('');
+      showNotice(outcome.result.status === 'cancelled'
+        ? 'The host could not finish this, so the decision is cancelled. Nothing was saved. Restart the host to try again.' : '');
       await refreshOverview();
     } catch (error) {
-      showNotice(error instanceof ApiError ? error.message : 'Unable to submit workspace decision. Refreshing status.');
+      showNotice(error instanceof ApiError ? DECISION_ERRORS[error.code] ?? error.message : 'Unable to submit workspace decision. Refreshing status.');
       // Reconcile state after an ambiguous or dropped response.
       await refreshOverview();
     }

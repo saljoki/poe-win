@@ -872,7 +872,7 @@ internal static class RoomsPilot
             {
                 syntheticCancellation.ThrowIfCancellationRequested();
                 // Publication completes before RunMonitoredAsync can start the listener.
-                if (options.Features!.Artifacts) workspace.PublishReport(data);
+                if (options.Features!.Artifacts) workspace.PublishReport(data, app.Services.GetRequiredService<ILogger<SyntheticReport>>());
                 syntheticCancellation.ThrowIfCancellationRequested();
                 app.MapWorkspace(origin, workspace, Authenticate);
                 if (workspace.Live is { } live) app.MapSyntheticLive(origin, live, Authenticate);

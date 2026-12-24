@@ -5,7 +5,6 @@ using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Security.Cryptography;
-using Poe.Artifacts;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
@@ -13,6 +12,7 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Poe.Collaboration.Web;
 using Poe.Contracts;
 using PoeWin;
@@ -45,6 +45,7 @@ internal static class SyntheticWorkspaceChecks
             var reports = config with { Features = new(SyntheticRoom: true, Artifacts: true) };
             await CheckRefusedPublication(reports, server);
             await CheckReport(reports, server, peer, loopback);
+            await SyntheticExportChecks.Run(reports, server, peer, loopback);
             await CheckReportDirectoryLink(new Uri($"https://127.0.0.1:{port}/"));
             await using var host = await RoomsPilot.BuildAsync(config, server, path);
             var workspace = host.Services.GetRequiredService<IWorkspaceProvider>();
@@ -77,6 +78,8 @@ internal static class SyntheticWorkspaceChecks
             }
             catch (ContractException error) when (error.Code == ErrorCode.Denied) { }
             Check(!File.Exists(Path.Combine(path, ReportFile)), "artifact opt-out never creates a report database");
+            Check(snapshot.Engineering.Decisions.IsEmpty && !Directory.EnumerateFiles(path, "synthetic-*").Any(),
+                "artifact opt-out offers no export and refuses an approval without writing anything");
             if (!loopback) return;
             var origin = new Uri($"https://127.0.0.1:{port}/");
             await host.StartAsync();
@@ -144,12 +147,13 @@ internal static class SyntheticWorkspaceChecks
     static void CheckDirectPublication(string path, ReportClock clock)
     {
         var actor = new Caller(Guid.NewGuid());
-        var origin = new ArtifactOrigin(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ArtifactKind.Report);
+        var source = SyntheticExportChecks.Source();
+        using var decisions = new PolicyDecisionChecks.Fixture();
         foreach (var answer in new[] { "   ", "-----BEGIN PRIVATE KEY-----" })
         {
             try
             {
-                SyntheticReport.Publish(path, actor, origin, answer, clock);
+                SyntheticReport.Publish(path, actor, source, answer, decisions.Log, clock, NullLogger.Instance);
                 throw new InvalidOperationException("An invalid report reached storage.");
             }
             catch (ContractException ex) when (ex.Code == ErrorCode.Denied)
@@ -275,7 +279,7 @@ internal static class SyntheticWorkspaceChecks
             clock.Now = clock.Now.AddMilliseconds(1);
             await Withheld("the one-day boundary hides the expired report");
             Check(initialHash.SequenceEqual(SHA256.HashData(File.ReadAllBytes(dbPath))), "overview and expiry reads leave storage unchanged");
-            ((PoeWin.SyntheticWorkspace)workspace).PublishReport(path);
+            ((PoeWin.SyntheticWorkspace)workspace).PublishReport(path, NullLogger.Instance);
             await Restored("publication of a fresh report");
 
             using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString());
@@ -376,7 +380,7 @@ internal static class SyntheticWorkspaceChecks
             var actor = new Caller(Guid.NewGuid());
             using var decisions = new PolicyDecisionChecks.Fixture();
             var workspace = await SyntheticWorkspace.StartAsync(actor, origin, decisions.Log, default);
-            workspace.PublishReport(reportData);
+            workspace.PublishReport(reportData, NullLogger.Instance);
             var digest = (await workspace.GetOverviewAsync(actor, default)).Engineering.Artifacts.Single().ContentDigest;
             var target = Path.Combine(root, "target");
             Directory.Move(alias, target);
@@ -414,7 +418,7 @@ internal static class SyntheticWorkspaceChecks
         }
     }
 
-    static void CreateHardLink(string link, string target)
+    internal static void CreateHardLink(string link, string target)
     {
         bool created = OperatingSystem.IsWindows() ? CreateHardLinkW(link, target, IntPtr.Zero) : Link(target, link) == 0;
         if (!created) throw new IOException("Could not create the report hard link.");

@@ -582,6 +582,29 @@ try {
       decisionLog.customHandler = null;
     }
 
+    // 2c-notice. A refused, withdrawn or cancelled decision tells the operator so, in words about the decision and not a room.
+    for (const [index, [status, data, text, buttons]] of [
+      [403, { code: 'denied', detail: 'Denied' }, 'The host refused this decision. If it saves a file, check that nothing in the data folder already has that name, and that the host can write to policy-decisions.sqlite there.', 2],
+      [404, { code: 'notFound', detail: 'NotFound' }, 'This decision is no longer offered. Review the refreshed page.', 2],
+      [200, { status: 'cancelled', reason: 'exportIncomplete' }, 'The host could not finish this, so the decision is cancelled. Nothing was saved. Restart the host to try again.', 0]
+    ].entries()) {
+      const id = `77000000-0000-4000-8000-0000000000a${index}`;
+      currentOverview = {
+        ...currentOverview,
+        engineering: {
+          ...currentOverview.engineering,
+          decisions: [{ decisionId: id, surface: 'engineering', title: 'Save one copy', digest: '7'.repeat(64), status: 'pending', actionAllowed: true }]
+        }
+      };
+      decisionLog.customHandler = () => ({ status, payload: { schemaVersion: 1, data: status === 200 ? { decisionId: id, ...data } : data } });
+      await browser.evalJs(`(async () => { const m = await import('/collaboration/workspace.mjs'); await m.getWorkspaceInstance().refreshOverview(); })()`);
+      await browser.evalJs(`document.querySelector('#panel-engineering button[data-decision-id="${id}"][data-action="approve"]').click()`);
+      await waitFor(browser, `document.getElementById('notice').textContent === ${JSON.stringify(text)} && document.getElementById('notice').getClientRects().length > 0`,
+        `timeout waiting for the notice after ${status} ${data.code ?? data.status}`);
+      await waitFor(browser, `document.querySelectorAll('#panel-engineering button').length === ${buttons}`, `${data.code ?? data.status} must leave ${buttons} decision controls`);
+      decisionLog.customHandler = null;
+    }
+
     // 2d. Double-click prevention in live DOM + external overview refresh settlement.
     const doubleClickDecisionId = '77000000-0000-4000-8000-000000000003';
     currentOverview = {

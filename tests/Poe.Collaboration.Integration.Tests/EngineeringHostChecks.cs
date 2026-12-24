@@ -130,13 +130,19 @@ internal static class EngineeringHostChecks
             await using (host)
             {
                 var overview = await workspace.GetOverviewAsync(owner, default);
-                Check(overview.Engineering is { Enabled: true, DisabledReason: "", Artifacts.Length: 1, Decisions.Length: 1 } && overview.Rooms.Single().ArtifactCount == 1,
+                Check(overview.Engineering is { Enabled: true, DisabledReason: "", Artifacts.Length: 1, Decisions.Length: 2 } && overview.Rooms.Single().ArtifactCount == 1,
                     "the plan and the report share the surface");
+                var planId = workspace.Engineering!.Plan.PlanId;
+                var exportId = overview.Engineering.Decisions.Single(d => d.DecisionId != planId).DecisionId;
+                Check((await Decide(host, peer, exportId, Guid.NewGuid(), "approve")).Status == 200 &&
+                    workspace.Engineering.Summary.Status == "pending", "approving export leaves engineering pending");
                 lost = true;
                 overview = await workspace.GetOverviewAsync(owner, default);
                 Check(overview.Engineering is { Enabled: true, Artifacts.Length: 0, Decisions.Length: 1 } && overview.Rooms.Single().ArtifactCount == 0 &&
                     Surface(overview) is { Enabled: true } surface && surface.Reason.Contains("could not be verified", StringComparison.Ordinal) &&
                     overview.Engineering.DisabledReason == surface.Reason, "a lost report clears its card, gives the page the reason and leaves the plan to decide");
+                Check((await Decide(host, peer, planId, Guid.NewGuid(), "reject")).Status == 200 &&
+                    workspace.Engineering.Summary.Status == "rejected", "remaining plan decision still works");
             }
         }
         finally { Directory.Delete(root, true); }
