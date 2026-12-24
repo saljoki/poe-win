@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Poe.Memory.Host;
 
 namespace PoeWin;
@@ -34,8 +35,10 @@ internal sealed class ProjectMemoryOperations(
 }
 
 // Registered only for ProjectMemory. The public Rooms API receives neither the mount nor the memory authority.
-internal sealed class ProjectMemoryRetention(ProjectMemoryOperations operations) : BackgroundService
+internal sealed class ProjectMemoryRetention(ProjectMemoryOperations operations, ILogger<ProjectMemoryRetention> logger,
+    TimeProvider clock) : BackgroundService
 {
+    internal static readonly TimeSpan ReportInterval = TimeSpan.FromHours(1);
     private WitnessedProjectMemory? mount;
     private Task? completion;
     internal Task Completion => completion ?? throw new InvalidOperationException("Project memory has not opened.");
@@ -48,9 +51,26 @@ internal sealed class ProjectMemoryRetention(ProjectMemoryOperations operations)
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await Completion.WaitAsync(stoppingToken);
+        var ended = Completion;
+        do
+        {
+            // The memory host tries again by itself. This only tells the operator.
+            if (OwesWipe())
+                logger.LogError(new EventId(5131, "ProjectMemoryWipe"),
+                    "Project memory has not erased the text of removed notes from its content file yet. It tries again within the hour.");
+            await Task.WhenAny(ended, Task.Delay(ReportInterval, clock, stoppingToken));
+        }
+        while (!ended.IsCompleted && !stoppingToken.IsCancellationRequested);
+        await ended.WaitAsync(stoppingToken);
         if (!stoppingToken.IsCancellationRequested)
             throw new InvalidOperationException("Project memory maintenance ended unexpectedly.");
+    }
+
+    // A stopped host cannot say. Completion then ends this service, and with it the Rooms host.
+    private bool OwesWipe()
+    {
+        try { return mount?.Host.ForgottenTextErased == false; }
+        catch (ObjectDisposedException) { return false; }
     }
 
     public override async Task StopAsync(CancellationToken cancellationToken)
