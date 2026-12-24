@@ -85,6 +85,9 @@ internal static partial class MemoryWitnessChecks
                     await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
                 }
                 Check(child.ExitCode != 0, "provision interrupted at " + stop);
+                // On Windows a lock file can stay open for a moment after its process has ended, and the next start then refuses it.
+                foreach (var path in new[] { content, control }.SelectMany(folder => Directory.GetFiles(folder, "*.lock")))
+                    await ReleasedAsync(path);
                 var blob = new Store { Bytes = bytes };
                 using var storage = new HttpMessageInvoker(blob);
                 var operations = new ProjectMemoryOperations((_, _) => Task.CompletedTask, d =>
@@ -134,6 +137,15 @@ internal static partial class MemoryWitnessChecks
                 Check(blob.Bytes == committed, "second reopen is stable after " + stop);
             }
             finally { Directory.Delete(root, true); }
+        }
+    }
+
+    static async Task ReleasedAsync(string path)
+    {
+        for (int tries = 200; ; tries--)
+        {
+            try { using var file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None); return; }
+            catch (IOException) when (tries > 0) { await Task.Delay(50); }
         }
     }
 }

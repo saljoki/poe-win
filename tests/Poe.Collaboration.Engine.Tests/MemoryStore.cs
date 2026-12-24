@@ -106,7 +106,8 @@ internal sealed class MemoryStore(TimeProvider clock,int pageSize=RoomApi.MaxPag
         var s=Get(roomId);
         if (s.Closed.TryGetValue(turnId,out var prior))
             return prior.Result==result && prior.Message==message ? Task.FromResult(prior.Ack):throw new ContractException(ErrorCode.Conflict);
-        var request=s.Open[turnId]; s.Open.Remove(turnId);
+        // Recovery settled the claim first, as in SQLite.
+        if (!s.Open.Remove(turnId,out var request)) throw new ContractException(ErrorCode.Conflict);
         bool interrupted=s.Interrupted.Remove(turnId);
         // Rule 2.6 as amended by Amendment 3: an interrupted or late Unknown stays Unknown.
         var settled=s.Current.State==RoomState.Running && !interrupted ? result:

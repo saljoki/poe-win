@@ -756,6 +756,15 @@ internal static class AttendedSeatChecks
         }
         {
             var rig = new Rig(family);
+            using var cts = new CancellationTokenSource();
+            rig.Runner.Turn = (_, _) => { cts.Cancel(); return Task.FromResult(Stopped(TurnStatus.UsageLimited, "provider.usage_limited")); };
+            var r = await rig.Build().InvokeAsync(Turn(rig.Agent), cts.Token);
+            var after = await rig.Build().InvokeAsync(Turn(rig.Agent), default);
+            check(r.Status == TurnStatus.Cancelled && rig.Store.Held && after.Status == TurnStatus.UsageLimited && after.DiagnosticCode == NativeSeats.HoldCode &&
+                rig.Runner.Turns == 1, f + " attended: a usage limit reported by a cancelled turn holds the seat; a restarted host starts nothing");
+        }
+        {
+            var rig = new Rig(family);
             rig.Runner.Turn = (_, _) => Task.FromResult(new TurnResult(TurnStatus.AuthRequired, null, null, null, []));
             var seat = rig.Build();
             await seat.InvokeAsync(Turn(rig.Agent), default);

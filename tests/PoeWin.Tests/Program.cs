@@ -195,6 +195,8 @@ try
     Check(SecretScan.Matches("x=" + ghp) && SecretScan.Matches(skAnt) && SecretScan.Matches("MY_" + ghp) && SecretScan.Matches("\\n" + ghp) &&
         SecretScan.Matches("-----BEGIN OPENSSH PRIVATE KEY-----") && SecretScan.Matches("{\"refresh_token\": \"" + new string('c', 24) + "\"}") &&
         SecretScan.Matches("%3D" + ghp), "credential patterns match Linux Poe §8");
+    // GitHub's own format since 2026 for app installation tokens and the Actions GITHUB_TOKEN: ghs_APPID_JWT.
+    Check(SecretScan.Matches("x=gh" + "s_1234567_eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJmaXh0dXJlIn0.c2lnbmF0dXJl"), "a GitHub installation token with its app id and JWT is a credential");
     Check(!SecretScan.Matches("task-list-" + new string('d', 30)) && !SecretScan.Matches("risk-" + new string('e', 30)) &&
         !SecretScan.Matches("xgh" + "p_" + new string('a', 30)) && !SecretScan.Matches("ghp_short"), "kebab-case and short tokens are not credentials");
     var parent = new Snapshot(new string('0', 40), new string('1', 40),

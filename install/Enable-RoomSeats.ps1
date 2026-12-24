@@ -2,7 +2,8 @@
 # Enrols the Rooms seats (Revision 2, decisions 15, 18 and 20). The operator creates the seat accounts
 # and signs in to each client inside its seat account. Nothing secret is written: Task Scheduler keeps
 # each seat's credential. Safe to re-run. -Remove deletes the seat tasks, tickets and enrolment records
-# and rooms-drill, the folder of drill windows and captures.
+# and rooms-drill, the folder of drill windows and captures. Nothing here clears or deletes a usage hold record.
+# -MoveSeatHolds moves the records of another Rooms host account to this one. Stop the Rooms host first.
 [CmdletBinding(DefaultParameterSetName='Enrol')]
 param(
     [Parameter(Mandatory,ParameterSetName='Enrol')][string]$RoomsHost,
@@ -14,12 +15,14 @@ param(
     [Parameter(ParameterSetName='Enrol')][string]$CodexExe,
     [Parameter(ParameterSetName='Enrol')][string]$CodexScript,
     [Parameter(ParameterSetName='Enrol')][ValidateLength(1,128)][string]$CodexModel='codex-cli',
+    [Parameter(ParameterSetName='Enrol')][switch]$MoveSeatHolds,
     [Parameter(Mandatory,ParameterSetName='Remove')][switch]$Remove
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PoeWin'
 $state = Join-Path $root 'state'
+$data = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'PoeWin'
 . (Join-Path $PSScriptRoot TaskOwnership.ps1)
 . (Join-Path $PSScriptRoot BatchLogon.ps1)
 . (Join-Path $PSScriptRoot RoomSeats.ps1)
@@ -40,7 +43,7 @@ try {
         }
         # Decision 25: rooms-drill goes with every window, capture folder and capture in it; links removed, never followed.
         Remove-PoeRoomDrillFolder (Get-PoeRoomDrillFolder $root)
-        Write-Output "Rooms seat tasks, tickets, enrolment records, drill windows and drill captures removed. The 'Log on as a batch job' right this installer granted to a seat account is released. Seat accounts and their profiles were not otherwise changed."
+        Write-Output "Rooms seat tasks, tickets, enrolment records, drill windows and drill captures removed. The 'Log on as a batch job' right this installer granted to a seat account is released. Seat accounts and their profiles were not otherwise changed. Usage hold records in $data\seat-holds were kept: they stop a paid or uncertain retry."
         return
     }
     if (-not $Claude -and -not $Codex) { throw 'Enrol at least one seat: -Claude with -ClaudeExe, or -Codex with -CodexExe.' }
@@ -113,6 +116,7 @@ try {
         }
         $createOpenAi = -not $evidence.Exists
     }
+    $oldHoldHost = Assert-PoeSeatHoldLocation $data $hostSid.Value $operator -Move:$MoveSeatHolds
     # Decision 25: an existing rooms-drill must be a plain folder.
     $drillFolder = Get-PoeRoomDrillFolder $root
     Assert-PoeRoomDrillFolder $drillFolder
@@ -128,6 +132,13 @@ try {
     # password, so a wrong password leaves no folder, record or task (the finally releases unused grants).
     foreach ($plan in $plans) { Enable-PoeBatchLogon $state $plan.Sid $plan.Credential }
     if ($createOpenAi) { New-PoeProgramDataGuard $openAi }
+    if ($oldHoldHost) { Move-PoeSeatHolds $image $data $oldHoldHost $hostSid.Value }
+    New-PoeSeatHoldFolder $state $data $hostSid.Value
+    $badHolds = [ordered]@{}
+    foreach ($plan in $plans) {
+        $problem = Initialize-PoeSeatHold $image $plan.Family $plan.Sid.Value $hostSid.Value
+        if ($problem) { $badHolds[$plan.Family] = $problem }
+    }
     $records = @()
     foreach ($plan in $plans) {
         $family = $plan.Family
@@ -200,6 +211,9 @@ Next steps for the operator:
     docs/collaboration/security.md.
  4. Restart the Rooms host. It refuses to start if a seat does not match this enrolment.
 "@
+    foreach ($family in $badHolds.Keys) {
+        Write-Warning "The $family seat was enrolled or used before, but its usage hold record in $data\seat-holds $($badHolds[$family]). Enrolment did not create or change it, so the seat stays held. Read 'A missing or damaged record' in docs/collaboration/alpha-providers.md."
+    }
 } finally {
     try { Remove-PoeBatchGrants $state -UnusedOnly } finally { $guard.Dispose() }
 }

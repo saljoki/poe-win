@@ -75,6 +75,7 @@ internal sealed class Fixture : IScenarioDriver,IRoomPolicy
         service=new(store,this,agents.Select(a=>(a,(IProviderAdapter)new Adapter(a,this))),"pilot-v1",c=>c==Operator,Prompt.ContainsCredential,clock);
     }
     public Task<bool> Step(Guid room)=>service.StepAsync(Operator,room,default);
+    internal Task SettlePending()=>service.SettlePendingAsync(Operator,default);
     public Task<bool> HostStop(Guid room)=>service.PauseForHostStopAsync(Operator,room,default);
     public void SeedPrivate(Guid room,string text)=>store.SeedPrivate(room,text);
     public void ReplayLast(Guid room,bool conflict)=>store.ReplayLast(room,conflict);

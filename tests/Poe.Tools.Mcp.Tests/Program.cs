@@ -29,6 +29,9 @@ foreach (var ping in new[]{"""{"jsonrpc":"2.0","id":"a","method":"ping"}""","""{
     Check(Value(await Frame(ping)).TryGetProperty("result",out var pong) && pong.EnumerateObject().Count()==0,"ping with optional params succeeds");
 var invalid=Value(await Frame("""{"jsonrpc":"2.0","id":"shape","method":"ping","extra":1}"""));
 Check(invalid.GetProperty("id").GetString()=="shape" && invalid.GetProperty("error").GetProperty("code").GetInt32()==-32600,"invalid request shape preserves correlation id");
+var half=Value(await Frame("""{"jsonrpc":"2.0","id":"\ud800","method":"ping"}"""));
+Check(half.GetProperty("id").ValueKind==JsonValueKind.Null && half.GetProperty("error").GetProperty("code").GetInt32()==-32600,"an id that is half a surrogate pair is refused, not echoed");
+Check(await Frame("""{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"\ud800"}}""")==null,"cancellation of such an id stays silent");
 Check(Error(await Rpc("tools/list",new {cursor=23}))==-32602,"cursor must be a string");
 var listing=Value(await Frame("""{"jsonrpc":"2.0","id":19,"method":"tools/list"}""")).GetProperty("result").GetProperty("tools");
 Check(listing.GetArrayLength()==4 && listing.EnumerateArray().All(t=>!t.GetProperty("inputSchema").GetProperty("additionalProperties").GetBoolean()),"discovery lists four strict read schemas");

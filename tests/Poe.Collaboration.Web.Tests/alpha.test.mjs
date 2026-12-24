@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApiError } from '../../src/Poe.Collaboration.Web/wwwroot/api.mjs';
 import {
-  AlphaAttempts, AlphaFeed, BLOCKED_TEXT, HOLDS_PATH, REASON_TEXT, RELEASE_ERROR_TEXT, RELEASE_PATH, actionsOf, alphaPrefix, alphaRequest, alphaRoomPath,
+  AlphaAttempts, AlphaFeed, BLOCKED_TEXT, HOLDS_PATH, PROVIDER_TEXT, REASON_TEXT, RELEASE_ERROR_TEXT, RELEASE_PATH, actionsOf, alphaPrefix, alphaRequest, alphaRoomPath,
   canSelect, commandPath, fixed, parseAccount, parseAccountHolds, parseMessage, parseReleaseReceipt, parseRoom, parseRoomList, parseStatus, releaseRequest,
   releasedRooms
 } from '../../src/Poe.Collaboration.Web/wwwroot/alpha.mjs';
@@ -64,9 +64,10 @@ test('room: invariants that stop a mislabelled, misattributed or impossible room
     r => { r.state = 'completed'; }, r => { r.allowedActions = ['launch']; }, r => { r.allowedActions = ['pause', 'pause']; },
     r => { r.disagreements[0].agentId = AGENTS.c; }, r => { r.revision = 0; }, r => { r.brief = 'x'.repeat(4097); }, r => { r.title = ''; },
     r => { r.reason = 'Paused By Host'; }, r => { r.deadlineUtc = 'soon'; }, r => { r.synthesis = 5; }, r => { r.participants[0].role = ''; },
-    r => { delete r.updatedAtUtc; }, r => { r.mode = 'Round Table'; }
+    r => { delete r.updatedAtUtc; }, r => { r.mode = 'Round Table'; }, r => { r.refusal = 'The note says no.'; }
   ];
   for (const change of breaks) { const r = room(); change(r); invalid(() => parseRoom(r, ROOM, syntheticCatalog())); }
+  const refused = room(); refused.refusal = 'policy.budget_exhausted'; parseRoom(refused, ROOM);
   const done = room(); done.state = 'completed'; done.allowedActions = []; parseRoom(done, ROOM);
   const draft = room(); draft.state = 'draft'; draft.deadlineUtc = null; draft.brief = ''; parseRoom(draft, ROOM);
   invalid(() => parseRoomList([room(), room()]));
@@ -218,6 +219,7 @@ test('account holds: every field is checked, and only a lone explained hold may 
   const breaks = [
     d => { d.extra = 1; }, d => { d.accounts[0].extra = 1; }, d => { d.accounts[0].accountKey = 'codex-S-1-5-21-1-2-3'; },
     d => { d.accounts[0].accountKey = 'claude-' + SIDS.one; }, d => { d.accounts[0].provider = 'grok'; }, d => { d.accounts[0].agentIds = []; },
+    d => { d.accounts[0].provider = ['codex']; }, d => { Object.assign(d.accounts[0], { provider: 'gemini', accountKey: 'gemini-' + SIDS.one }); },
     d => { d.accounts[0].agentIds = [AGENTS.b, AGENTS.b.toUpperCase()]; }, d => { d.accounts[0].agentIds = [AGENTS.a]; d.accounts.push({ ...account(), accountKey: 'claude-' + SIDS.one, provider: 'claude', agentIds: [AGENTS.a] }); },
     d => { d.accounts.push(account({ agentIds: [AGENTS.c] })); }, d => { d.accounts[0].seat.availability = 'fine'; }, d => { d.accounts[0].seat.code = '<b>'; },
     d => { d.accounts[0].seat.usageHold = 'maybe'; }, d => { delete d.accounts[0].seat.code; },
@@ -507,6 +509,8 @@ test('contract sample from the real hold route parses with the dashboard validat
   const sample = JSON.parse(readFileSync(new URL('./fixtures/account-holds.json', import.meta.url), 'utf8'));
   const native = { runtime: 'native', agents: [] };
   for (const name of ['usageHeld', 'usageReleased', 'signInNotReady', 'unknownHeld']) parseAccountHolds(sample[name].data, native);
+  // The host lists a seat of every provider the runtime knows. The page must accept and name each one, and no other.
+  assert.deepEqual(parseAccountHolds(sample.everyProvider.data, native).map(a => a.provider).sort(), Object.keys(PROVIDER_TEXT).sort());
   assert.equal(sample.usageHeld.data.accounts[0].holds[0].releasable, true);
   assert.equal(sample.signInNotReady.data.accounts[0].holds[0].blockedReason, 'seat.not_ready');
   assert.equal(sample.unknownHeld.data.accounts.find(a => a.provider === 'codex').holds[0].blockedReason, 'hold.unknown');

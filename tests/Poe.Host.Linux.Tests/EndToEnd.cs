@@ -69,6 +69,7 @@ internal static partial class HostChecks
                 var create = new CreateRoom(Guid.NewGuid(), null, "Linux offline room", RoomMode.Roundtable,
                     [new(LauncherProtocol.Registration.AgentId, "Author"), new(LinuxRoomsHost.Synthetic.Agent, "Reviewer")], RoomLimits.Pilot, Classification.NonSensitive);
                 await Post(http, rooms, create with { Title = "ghp_" + new string('g', 30) }, HttpStatusCode.Forbidden);
+                await Post(http, rooms, create with { Title = "ghs_1234567_eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJmaXh0dXJlIn0.c2lnbmF0dXJl" }, HttpStatusCode.Forbidden);
                 await Post(http, rooms, create with { Classification = Classification.Private }, HttpStatusCode.Forbidden);
                 room = Wire.Decode<Room>(await Post(http, rooms, create, HttpStatusCode.Created));
                 string path = rooms + "/" + room.RoomId;

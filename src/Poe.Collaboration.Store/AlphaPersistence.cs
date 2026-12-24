@@ -288,7 +288,8 @@ public sealed partial class SqliteRoomStore
         return room.Participants.Any(p => p.AgentId == seat) && !AlphaSeatQuarantined(q, room, seat);
     }).GetAwaiter().GetResult();
 
-    internal Task AlphaRecoverAsync(DateTimeOffset now, CancellationToken ct) => Transaction(ct, true, q =>
+    // schedule must only compute: it runs inside the transaction.
+    internal Task AlphaRecoverAsync(Func<AlphaRoomCreate, PeerState, PeerSchedule?> schedule, DateTimeOffset now, CancellationToken ct) => Transaction(ct, true, q =>
     {
         // Earlier Alpha builds only indexed Unknown. Rebuild missing holds from
         // retained history, including cancelled rooms, before admitting any work.
@@ -298,20 +299,20 @@ public sealed partial class SqliteRoomStore
             var prior = AlphaLoad(q, Guid.Parse((string)row[0]), Guid.Parse((string)row[1]), ct: ct);
             foreach (var entry in prior.Events) AlphaRecordHold(q, prior.Room, prior.State, entry);
             if ((long)row[2] == 0) continue;
-            var recovery = PeerCoordinator.RecoveryEvents(prior.State, now, pauseBetweenClaims: true);
+            var recovery = PeerCoordinator.RecoveryEvents(prior.State, now, state => schedule(prior.Room, state));
             if (!recovery.IsEmpty) AlphaAppend(q, prior, recovery);
         }
         return true;
     });
 
-    internal Task AlphaPauseForHostStopAsync(DateTimeOffset now, CancellationToken ct) => Transaction(ct, true, q =>
+    internal Task AlphaPauseForHostStopAsync(Func<AlphaRoomCreate, PeerState, PeerSchedule?> schedule, DateTimeOffset now, CancellationToken ct) => Transaction(ct, true, q =>
     {
         var row = q.One("SELECT owner,id FROM alpha_rooms WHERE holds=1");
         if (row is null) return true;
         var prior = AlphaLoad(q, Guid.Parse((string)row[0]), Guid.Parse((string)row[1]), ct: ct);
         Require(prior.State.OpenClaim is null, ErrorCode.InvalidState);
-        if (prior.State.State == PeerRoomState.Running)
-            AlphaAppend(q, prior, [new(0, PeerEventKind.Paused, now, Reason: PeerReasons.HostStopped)]);
+        var stop = PeerCoordinator.RecoveryEvents(prior.State, now, state => schedule(prior.Room, state));
+        if (!stop.IsEmpty) AlphaAppend(q, prior, stop);
         return true;
     });
 

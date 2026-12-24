@@ -35,7 +35,7 @@ export function seatAccount(provider, sid, agentIds, seat = {}) {
   return { accountKey: provider + '-' + sid, provider, agentIds, legacy: false,
     seat: { availability: 'ready', code: null, usageHold: 'clear', ...seat } };
 }
-const HOLD_KEY = /^(claude|codex|antigravity)-S-1-5-21-(?:[1-9][0-9]{0,9}-){3}[1-9][0-9]{0,9}$/;
+const HOLD_KEY = /^(claude|codex|antigravity|grok)-S-1-5-21-(?:[1-9][0-9]{0,9}-){3}[1-9][0-9]{0,9}$/;
 const HOLD_OF = { 'peer.usageLimited': 'usageLimited', 'peer.authRequired': 'authRequired', 'peer.turnUnknown': 'unknown' };
 void randomUUID;
 
@@ -70,7 +70,8 @@ export function alphaService(options = {}) {
     return [...controls, r.state === 'draft' ? 'start' : 'resume'];
   }
   function view(r) {
-    return { id: r.id, title: r.title, mode: 'roundtable', execution, state: r.state, reason: r.reason, allowedActions: allowed(r), brief: r.brief,
+    return { id: r.id, title: r.title, mode: 'roundtable', execution, state: r.state, reason: r.reason, refusal: r.refusal ?? null,
+      allowedActions: allowed(r), brief: r.brief,
       deadlineUtc: r.deadlineUtc, revision: r.revision, participants: r.participants.map(p => ({ ...p })), synthesis: r.synthesis,
       disagreements: r.disagreements.map(d => ({ ...d })), updatedAtUtc: r.updatedAtUtc };
   }
@@ -89,6 +90,7 @@ export function alphaService(options = {}) {
       // agentStaysAvailable mirrors the #184 defect: the catalog keeps the seat available and resume stays listed.
       if (!options.agentStaysAvailable) Object.assign(a, { quota: reason === 'peer.authRequired' ? 'unverified' : 'held', selectable: false, eligibility: 'blocked',
         authorization: 'unverified', reason: reason === 'peer.authRequired' ? 'authRequired' : reason === 'peer.turnUnknown' ? 'peer.turnUnknown' : 'usageHeld' });
+      if (reason === 'peer.dispatchDenied') r.refusal = options.refusal;
       pause(r, reason);
       // The settlement holds the seat's account in the same transaction (#176), and the A02 seat record follows.
       const account = store.accounts.find(x => x.agentIds.includes(seat.agentId));

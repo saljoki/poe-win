@@ -98,6 +98,7 @@ public sealed class ChannelStore : IDisposable
         return SchemaObjects(memory);
     });
 
+    // SQLite keeps the text with the line endings of the checkout it was built from. They are not part of the schema.
     static string[] SchemaObjects(SqliteConnection connection)
     {
         using var list = Command(connection, "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name");
@@ -107,7 +108,7 @@ public sealed class ChannelStore : IDisposable
         {
             string name = reader.GetString(1);
             if (name.StartsWith("sqlite_", StringComparison.Ordinal)) continue;
-            objects.Add(string.Join('\0', reader.GetString(0), name, reader.GetString(2), reader.IsDBNull(3) ? "" : reader.GetString(3)));
+            objects.Add(string.Join('\0', reader.GetString(0), name, reader.GetString(2), reader.IsDBNull(3) ? "" : reader.GetString(3).ReplaceLineEndings("\n")));
         }
         return [.. objects];
     }

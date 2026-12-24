@@ -152,19 +152,19 @@ export function createMemoryFeature({
   let controller = null;
 
   return {
-    mount(slotEl, memState) {
+    mount(slotEl) {
       if (controller) controller.unmount();
-      controller = createController(slotEl, memState, { apiPrefix, fetcher, idGenerator });
+      controller = createController(slotEl, { apiPrefix, fetcher, idGenerator });
       controller.start();
     },
-    update(slotEl, memState) {
+    update(slotEl) {
       if (!controller || controller.slotEl !== slotEl) {
         if (controller) controller.unmount();
-        controller = createController(slotEl, memState, { apiPrefix, fetcher, idGenerator });
+        controller = createController(slotEl, { apiPrefix, fetcher, idGenerator });
         controller.start();
         return;
       }
-      controller.updateExternalState(memState);
+      controller.checkForChanges();
     },
     unmount(slotEl) {
       if (controller) {
@@ -176,14 +176,13 @@ export function createMemoryFeature({
   };
 }
 
-function createController(slotEl, initialMemState, config) {
+function createController(slotEl, config) {
   const lifecycleAbort = new AbortController();
   let refreshAbort = null;
   let refreshGeneration = 0;
   const tracker = new MemoryMutationTracker(config.idGenerator);
 
   const state = {
-    memState: initialMemState ?? { enabled: false },
     activeScope: 'personal',
     query: '',
     conflictsOnly: false,
@@ -222,6 +221,9 @@ function createController(slotEl, initialMemState, config) {
   };
 
   let mounted = false;
+  let checking = false;
+  // What the list was last asked for. A search still being typed is not part of it.
+  let shown = { query: '', conflictsOnly: false };
 
   const call = (path, opts = {}) => memoryRequest(path, {
     ...opts,
@@ -251,9 +253,9 @@ function createController(slotEl, initialMemState, config) {
     }
   }
 
+  // An error stays beside it: the change was made, but the refresh after it failed.
   function setStatus(msg) {
     state.statusMessage = msg;
-    state.errorMessage = '';
     render();
   }
 
@@ -263,20 +265,24 @@ function createController(slotEl, initialMemState, config) {
     render();
   }
 
+  // Clears the last error. The answer is true when the host's state was read, so that it covers the change just made.
   async function refreshAll() {
-    if (!mounted) return;
+    if (!mounted) return false;
     if (refreshAbort) refreshAbort.abort();
     refreshAbort = new AbortController();
     const signal = refreshAbort.signal;
     const gen = ++refreshGeneration;
     const requestedScope = state.activeScope;
+    let read = false;
 
+    state.errorMessage = '';
     state.loading = true;
     render();
     try {
       const serverState = await call('/state', { signal });
-      if (!mounted || gen !== refreshGeneration || requestedScope !== state.activeScope) return;
+      if (!mounted || gen !== refreshGeneration || requestedScope !== state.activeScope) return false;
       state.serverState = serverState;
+      read = true;
       await refreshNotesOnly(gen, requestedScope, signal);
     } catch (err) {
       if (!signal.aborted && !lifecycleAbort.signal.aborted && mounted && gen === refreshGeneration) {
@@ -288,20 +294,73 @@ function createController(slotEl, initialMemState, config) {
         render();
       }
     }
+    return read;
+  }
+
+  function notesPath(scope, filter) {
+    const params = new URLSearchParams({ scope });
+    if (filter.query) params.set('q', filter.query);
+    if (filter.conflictsOnly) params.set('conflictsOnly', 'true');
+    return `/notes?${params.toString()}`;
+  }
+
+  const requestExport = () => call('/export', { method: 'POST', body: { scope: 'personal' } });
+  // An export without the time it was made.
+  const exportContent = exported => JSON.stringify({ ...exported, exportedUtc: null });
+
+  // A note deleted or expired elsewhere must not stay on this page. A shown export is compared with a new one, because it
+  // holds notes that the list may not. Nothing is redrawn while nothing has changed, and a failed check changes nothing:
+  // the next one is seconds away.
+  async function checkForChanges() {
+    if (!mounted || checking || state.loading || slotEl.closest?.('[hidden]')) return;
+    checking = true;
+    const gen = refreshGeneration;
+    const scope = state.activeScope;
+    const exported = state.exportJson;
+    try {
+      const serverState = await call('/state');
+      const rawNotes = await call(notesPath(scope, shown));
+      const outdated = exported && exportContent(await requestExport()) !== exportContent(JSON.parse(exported));
+      if (!mounted || gen !== refreshGeneration || scope !== state.activeScope) return;
+      const notes = Array.isArray(rawNotes) ? rawNotes.filter(n => n && n.scope === scope) : [];
+      if (!outdated && JSON.stringify([serverState, notes]) === JSON.stringify([state.serverState, state.notes])) return;
+      state.serverState = serverState;
+      if (outdated && state.exportJson === exported) state.exportJson = '';
+      showNotes(notes, true);
+      render();
+    } catch {
+      // The workspace itself reports a lost connection or a refused certificate.
+    } finally {
+      checking = false;
+    }
   }
 
   async function refreshNotesOnly(gen, requestedScope, signal) {
-    const params = new URLSearchParams({ scope: requestedScope });
-    if (state.query.trim()) params.set('q', state.query.trim());
-    if (state.conflictsOnly) params.set('conflictsOnly', 'true');
-    const rawNotes = await call(`/notes?${params.toString()}`, { signal });
+    const filter = { query: state.query.trim(), conflictsOnly: state.conflictsOnly };
+    const rawNotes = await call(notesPath(requestedScope, filter), { signal });
     if (!mounted || gen !== refreshGeneration || requestedScope !== state.activeScope) return;
+    shown = filter;
 
     // Defense-in-depth: never render rows whose declared scope differs from the active tab.
-    state.notes = Array.isArray(rawNotes) ? rawNotes.filter(n => n && n.scope === requestedScope) : [];
+    showNotes(Array.isArray(rawNotes) ? rawNotes.filter(n => n && n.scope === requestedScope) : [], false);
+  }
+
+  // The note is gone, but the host could not yet wipe its text from the file.
+  const notErased = () => state.serverState?.forgottenTextErased === false;
+
+  function editing() {
+    const n = state.selectedNote;
+    return Boolean(n) && (state.editTitle !== (n.title || '') || state.editBody !== (n.body || '') || state.editTopicKey !== (n.topicKey || '') ||
+      state.editValidUntil !== n.validUntil || state.editRetainUntil !== n.retainUntil || state.editDisclosureMode !== n.disclosureMode);
+  }
+
+  function showNotes(notes, keepEdit) {
+    state.notes = notes;
     if (state.selectedNoteId) {
       const found = state.notes.find(n => n.noteId === state.selectedNoteId);
-      if (found) {
+      if (found && keepEdit && state.selectedNoteVersion !== found.version && editing()) {
+        // Saving the operator's unsaved edit is then refused, because it was made on an older version.
+      } else if (found) {
         const versionChanged = state.selectedNoteVersion !== found.version;
         state.selectedNote = found;
         if (versionChanged) {
@@ -453,9 +512,9 @@ function createController(slotEl, initialMemState, config) {
       state.selectedNoteVersion = null;
       state.pendingDeleteId = null;
       state.exportJson = '';
-      await refreshAll();
+      const erased = await refreshAll() && state.serverState.forgottenTextErased === true;
       if (!mounted) return;
-      setStatus('Personal note permanently deleted and tombstoned.');
+      setStatus(erased ? 'Personal note permanently deleted and tombstoned.' : 'Personal note deleted and tombstoned.');
     } catch (err) {
       if (mounted) setError(err);
     }
@@ -574,12 +633,10 @@ function createController(slotEl, initialMemState, config) {
 
   async function handleExport() {
     try {
-      const exported = await call('/export', {
-        method: 'POST',
-        body: { scope: 'personal' }
-      });
+      const exported = await requestExport();
       if (!mounted) return;
       state.exportJson = JSON.stringify(exported, null, 2);
+      state.errorMessage = '';
       setStatus(`Exported ${exported.notes?.length ?? 0} personal note(s).`);
     } catch (err) {
       if (mounted) setError(err);
@@ -605,6 +662,8 @@ function createController(slotEl, initialMemState, config) {
     scopeTabs.setAttribute('role', 'tablist');
     scopeTabs.setAttribute('aria-label', 'Knowledge scope');
     for (const [scopeId, label] of [['personal', 'Personal knowledge'], ['project', 'Project knowledge (C14)']]) {
+      // A host without project memory does not list that scope, so its tab is not offered.
+      if (scopeId === 'project' && !state.serverState?.scopes?.includes('project')) continue;
       const btn = el('button', label, state.activeScope === scopeId ? 'primary' : '');
       btn.type = 'button';
       btn.setAttribute('role', 'tab');
@@ -642,6 +701,12 @@ function createController(slotEl, initialMemState, config) {
     consentRow.append(consentLabel, consentBtn);
     header.append(consentRow);
 
+    if (notErased()) {
+      const notice = el('p', 'Text of a deleted, expired or changed note is not yet erased from the notes file. The host tries every hour and when it starts. If this stays longer, another program may be using that file.', 'memory-error');
+      notice.setAttribute('role', 'status');
+      notice.dataset.memoryStatus = 'notErased';
+      header.append(notice);
+    }
     if (state.statusMessage) {
       const banner = el('p', state.statusMessage, 'memory-status');
       banner.setAttribute('role', 'status');
@@ -703,7 +768,7 @@ function createController(slotEl, initialMemState, config) {
         btn.dataset.selectNote = note.noteId;
         const badge = note.conflictState === 'conflicting'
           ? ` [CONFLICT: ${note.conflictingNoteIds?.length ?? 0}]`
-          : '';
+          : note.conflictState === 'superseded' ? ' [SUPERSEDED]' : '';
         btn.textContent = `${note.title} (${note.kind} · v${note.version} · ${note.disclosureMode})${badge}`;
         btn.addEventListener('click', () => selectNote(note));
         li.append(btn);
@@ -739,6 +804,10 @@ function createController(slotEl, initialMemState, config) {
       bodyPre.dataset.noteBody = '1';
       insp.append(bodyPre);
 
+      const superseded = n.conflictState === 'superseded';
+      if (superseded) {
+        insp.append(el('p', 'Another note on this topic was kept instead. This one can no longer be edited, but it stays stored until its retention day or until you delete it.', 'placeholder'));
+      }
       if (n.scope === 'personal') {
         const editForm = el('form', '');
         editForm.dataset.editNoteForm = '1';
@@ -784,7 +853,7 @@ function createController(slotEl, initialMemState, config) {
         saveBtn.type = 'submit';
         editForm.addEventListener('submit', handleUpdateNote);
         editForm.append(tIn, topIn, bIn, vIn, rIn, dSel, saveBtn);
-        insp.append(editForm);
+        if (!superseded) insp.append(editForm);
 
         const delBox = el('div', '', 'actions');
         if (state.pendingDeleteId !== n.noteId) {
@@ -945,8 +1014,6 @@ function createController(slotEl, initialMemState, config) {
     slotEl.replaceChildren(root);
   }
 
-  let lastExternalStamp = JSON.stringify(initialMemState ?? { enabled: false });
-
   return {
     slotEl,
     start() {
@@ -954,14 +1021,8 @@ function createController(slotEl, initialMemState, config) {
       render();
       refreshAll();
     },
-    updateExternalState(memState) {
-      const next = memState ?? { enabled: false };
-      const stamp = JSON.stringify(next);
-      if (stamp === lastExternalStamp) return;
-      lastExternalStamp = stamp;
-      state.memState = next;
-      render();
-    },
+    // The workspace calls this after each of its own refreshes, and when the operator opens the surface.
+    checkForChanges,
     unmount() {
       mounted = false;
       refreshGeneration++;
