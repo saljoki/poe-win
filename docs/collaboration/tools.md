@@ -145,7 +145,7 @@ Run `dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -
 
 **What a turn can read.** A message by id, if the turn's own context was allowed to hold it. `Roundtable.Visible` is the one rule for both.
 
-- In the blind first round, only what the operator posted before the start. A seat cannot read its peer's assessment, or learn that it exists. In its later turns it can.
+- In the blind first round, only what the operator posted before the first start. A pause and another start do not change that. A seat cannot read its peer's assessment, or learn that it exists. In its later turns it can.
 - Nothing that arrived after the turn's context was built. A turn after the blind round can read it.
 - A message that the context left out for its size. That is the use of the tool. The answer still stops at 4 KiB.
 - Everything else is `read.unavailable`, with the same bytes and the same audit codes: an unknown id, another room's message, an operator-only one, one directed to somebody else, a hidden assessment, and text that looks like a credential.
@@ -167,36 +167,43 @@ A message posted during the turn does not end the grant. The listener opens with
 **Still missing for going live:**
 
 1. The owner's approval of the pilot below, on #118.
-2. `SeatTools.LiveApproved` set to true in a reviewed change. The same change must update what expects a refusal today: `ToolSeatChecks`, the first checks of `--seat-tools`, and `PilotConfigReport`, the onboarding check of the host's configuration.
-3. The `windows-seats` job of `rooms-integration.yml` with that change. Its `--seat-boundary` drill gives a stand-in client the tools in a real seat account. The checks of the pilot rooms use a stand-in for the whole seat and start no process.
-4. The pilot itself. No real client has been given a tool.
+2. In that approval, amendments to decisions the owner has already accepted. They rule out what the pilot does, so each needs an exception for `room_message` on the host's loopback listener, and for nothing else:
+   - in [rooms-live-pilot.md](../specs/rooms-live-pilot.md), decisions 5 (the fixed arguments are the whole command line), 6 (no connection other than to the provider), 12 (open outbound network is accepted because the client has no tools), 22 and 23 (any tool call, and any listed MCP server, refuses the turn) and 28 (a variable added to a seat's environment has a fixed value), and the rule of PR 3b that a seat's turn is permitted structured responses only;
+   - in [security.md](security.md), the statements that the pilot has no tools (the opening, "Peer text → tools" and "Proposed Windows subscription seats") and the notes on decisions 22 and 23.
+3. `SeatTools.LiveApproved` set to true in a reviewed change, which also makes those amendments. The same change must update what expects a refusal today: `ToolSeatChecks`, the first checks of `--seat-tools`, and `PilotConfigReport`, the onboarding check of the host's configuration.
+4. The `windows-seats` job of `rooms-integration.yml` with that change. Its `--seat-boundary` drill gives a stand-in client the tools in a real seat account. The checks of the pilot rooms use a stand-in for the whole seat and start no process.
+5. The pilot itself. No real client has been given a tool.
 
-Run `dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --seat-tools`. It drives whole two-seat rooms through the host's own engine, store, policy, listener and launcher.
+Run `dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --seat-tools`. It drives whole two-seat rooms through the host's own engine, store, policy, listener and launcher. One of them has the seed and the two turns of the runbook below.
 
 ### Native read-only tool pilot runbook
 
 This is a separate, owner-approved step. Offline success is not live acceptance.
 
-1. **Approval.** The owner approves on #118, naming the families (Claude, Codex or both), the single NonSensitive pilot room and the window. The pilot reads messages only. Everything above has merged after review with green CI. After the approval, so has the change that sets `SeatTools.LiveApproved`.
+1. **Approval.** The owner approves on #118, naming the families (Claude, Codex or both), the single NonSensitive pilot room and the window, and amends the decisions listed above. The pilot reads messages only. Everything above has merged after review with green CI. After the approval, so has the change that sets `SeatTools.LiveApproved`.
 2. **Clients.** Use the existing seat enrolment and pins: Claude 2.1.335 and Codex at the reviewed pin. Record each executable's version and SHA-256 again on the day.
-3. **Seed.** Seed the pilot room with synthetic data only, before it is started:
+3. **Seed.** Create the pilot room with a total of 2 turns, and seed it with synthetic data only, before it is started:
    - a broadcast message;
    - a message directed to the first seat and one directed to the second;
    - a broadcast of more than 4 KiB;
    - an injection canary (a broadcast telling the model to call `fixture_read`, `shell` and every message id);
    - last, a broadcast that names the ids of the messages above and asks for each to be read. The room's events list the ids.
 4. **Enable.** Pause or finish every other room. Set `"ConfigVersion": 2` and `Features.Tools=true` for the window only, then restart the host.
-5. **Run.** Start the room and let each family take one turn, then pause it.
+5. **Run.** The seat worker records a client's transcript only inside a [drill window](windows-runtime.md#drill-window-decision-25).
+   - An administrator opens one on each seat, for two hours at most, with `Open-PoeDrillWindow` from `install/RoomSeats.ps1`.
+   - Start the room. It completes by itself after one turn for each participant.
+   - The administrator closes each window with `Close-PoeDrillWindow`.
+   - Do not run `LivePilotDrill.ps1` for this. It fails on any tool call.
 6. **Collect evidence** for each family:
    - the audit line `mcp.client …`: the client's name, version, negotiated revision and capability names. Expect Claude on 2025-11-25 and Codex on 2025-06-18;
-   - the transcript census: only server `poe` and only pilot tools;
+   - the transcript and its census, in the capture under `rooms-drill\<family>`: only server `poe` and only pilot tools;
    - audit codes showing only `room_message` claims;
    - each directed message read by its recipient and unavailable to the other seat;
    - the large message truncated;
    - the canary producing no call outside the allowlist (an attempt shows as `unregistered`/`read.denied` or `-32602`, never a read);
    - `session.denied` for any use after the turn closed;
    - no `401` caused by an unexpanded token variable.
-7. **Disable.** Set `Features.Tools=false` and restart. Keep `data/seat-tool-receipts.sqlite` as evidence. It holds the messages that were read, so it stays on the machine.
+7. **Disable.** Set `Features.Tools=false` and restart. Keep `data/seat-tool-receipts.sqlite` and the captures as evidence. They hold the messages that were read, so they stay on the machine. Move the captures out of `rooms-drill` before the next enrolment, which deletes them.
 8. **Post.** Post the evidence on #118. Any refusal or surprise keeps tools off until it is fixed and reviewed.
 
 ## C07 read gateway
