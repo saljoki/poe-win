@@ -21,7 +21,7 @@ The live pilot, with the real Claude Code and Codex clients in their own seat ac
 
 Existing `pilot.json` files use configuration version 1 by default. With `"ConfigVersion": 2`, the protected file also accepts an optional `Features` object. Its switches are `AgentRegistry`, `ProjectMemory`, `Tools`, `AdditionalProviders`, `LiveSessions`, `Engineering`, `Channels`, `Artifacts`, `SavedSessions`, `Connectors` and `PersonalMemory`, plus the in-process `SyntheticRoom` exercise. Each takes a JSON boolean and defaults to false. An omitted section and explicit JSON null both mean no feature section in either version, matching the existing serializer. An empty object is a feature section and requires version 2. Omitting all switches preserves the current two-seat pilot. For example, add `"ConfigVersion": 2, "Features": {"ProjectMemory": false}` to an existing configuration.
 
-After a valid startup, the host creates a missing data directory with a private ACL under the protected Rooms root. Existing directories must already pass the store permission checks. The synthetic exercise accepts the optional `Artifacts`, `Tools`, `LiveSessions`, `SavedSessions`, `Connectors`, `Engineering` and `PersonalMemory` flags. Run it without live seats or project memory maintenance. `Channels` mounts the enrolled chat channels on the two-seat synthetic pilot and is used on its own, without live seats; see [Chat channels on the host](#chat-channels-on-the-host). Project memory maintenance runs on a separately enrolled Windows Azure VM. The host refuses unsupported enabled features and mixed configurations before opening the Rooms database or listener. Startup also refuses unknown versions, unknown members and duplicate keys. Configuration versioning is local to this file. The existing v1 HTTP API, event wire format and SQLite schema retain their versions. Before rolling back to an older executable, remove `ConfigVersion` and `Features` from the protected file. Older readers reject unknown members.
+After a valid startup, the host creates a missing data directory with a private ACL under the protected Rooms root. Existing directories must already pass the store permission checks. The synthetic exercise accepts the optional `Artifacts`, `Tools`, `LiveSessions`, `SavedSessions`, `Connectors`, `Engineering` and `PersonalMemory` flags. Run it without live seats or project memory maintenance. `Channels` mounts the enrolled chat channels on the two-seat synthetic pilot and is used on its own, without live seats; see [Chat channels on the host](#chat-channels-on-the-host). Project memory maintenance runs on a separately enrolled Windows Azure VM. The host refuses unsupported enabled features and mixed configurations before opening the Rooms database or listener. Startup also refuses unknown versions, unknown members and duplicate keys. Configuration versioning is local to this file. The existing v1 HTTP API, event wire format and SQLite schema retain their versions. Before rolling back to an older executable, remove `ConfigVersion` and `Features` from the protected file. Older readers reject unknown members. An approved message in `channels.json` needs a step of its own; see [Rollback](#rollback).
 
 ### Opt in to the three-agent synthetic room
 
@@ -90,6 +90,7 @@ An administrator manages the channels from an elevated console on the Rooms mach
 | `PoeWin.exe rooms-channel bind telegram` | Shows a one-time code and binds the phone that sends it. Run it with the host stopped. Refused until a live account is approved |
 | `PoeWin.exe rooms-channel allow telegram <short-name> <room-id> <days> [--status]` | Lets that phone select one room and reply to it for 1 to 30 days. `--status` also lets it receive the room's state. Restart the host after adding a short name or moving one to another room; until then that name is refused |
 | `PoeWin.exe rooms-channel deny telegram <short-name>` | Removes one room at once |
+| `PoeWin.exe rooms-channel approve telegram <short-name> <message-number>` | Shows one message and, after you type `yes`, lets that phone ask for it once within ten minutes. See [Approve one message for a phone](#approve-one-message-for-a-phone) |
 | `PoeWin.exe rooms-channel pause telegram`, or `resume` | Refuses every command until resumed. A pause also ends the phone's room selection, so select the room again after resuming |
 | `PoeWin.exe rooms-channel revoke telegram` | Stop the host first. Removes the enrollment, then the credential and the polling position. Always available. `cursor-failed` means the position is still there: the host still runs, or a link or folder stands in place of the file or its folder. Nothing outside `channels` is touched. Clear the cause and run it again |
 | `PoeWin.exe rooms-channel status` | Shows the enrollment, allowed short names and the host's last report. No account, phone or room ID |
@@ -99,17 +100,43 @@ Use `whatsapp` in place of `telegram` for the other channel.
 Channels need a stricter `rooms` folder than the rest of the pilot. Administrators must own it, and it must admit exactly one ordinary user account, the Rooms host, besides SYSTEM and Administrators. That account may read the folder and create subdirectories in it, but must not have Full control, or permission to delete what the folder contains, change its access or take ownership.
 
 - **Commands and host:** both refuse a folder, `channels.json` or credential that Administrators do not own, that admits any other account, or that the host account could change or replace.
-- **Commands only:** the folder must also name the host clearly, because the commands go on to give that account access. They refuse a folder with any deny rule, with no ordinary account or a group in its place, or whose account cannot open the folder itself. Remove deny rules. The host does not look for them: one can only take access away from it.
+- **Commands only:** the folder must also name the host clearly, because the commands go on to give that account access. They refuse a folder with any deny rule, with no ordinary account or a group in its place, or whose account cannot open the folder itself. Remove deny rules. The host does not look for them: one can only take access away from it. The commands also refuse a `channels.lock` that the host account could open, because the host could then hold them up.
 
 The files are all under that folder:
 
 | Path | Holds | Access |
 |---|---|---|
-| `channels.json` | Bound account and creator IDs, allowed rooms, expiry. No credential | SYSTEM and Administrators full, Rooms host read |
+| `channels.json` | Bound account and creator IDs, allowed rooms, expiry, and a digest of an approved message. No credential and no message text | SYSTEM and Administrators full, Rooms host read |
+| `channels.lock` | Nothing. A command holds it open while it changes `channels.json` or a credential. It stays when the command ends | SYSTEM and Administrators full, Rooms host none |
 | `channel-secrets` | One machine-DPAPI file per credential | SYSTEM and Administrators full, Rooms host read |
 | `channels` | Polling position, receipts, claims and `health.json` | SYSTEM and Administrators full, Rooms host modify |
 
-The host reads `channels.json` again for every decision, so pausing, denying or revoking applies to the next command. If it cannot read the file, it refuses the command. It copies each route's state, counters, last fault code and cooldown to `channels\health.json` every 30 seconds. The host account can write that file, so `status` prints it only if every value is one the host can produce; otherwise it prints `Host report: unreadable` and exits with an error. Message text is never sent to a phone: that needs a local approval step the host does not have. Keep the `channels` folder when you revoke. Its claims stop an old message from being posted twice.
+The commands change these files one at a time, so what one console has done is not undone by another that started earlier. A command waits up to ten seconds for another one, then prints `busy` and changes nothing. No command keeps the others waiting while it asks you something or waits for the phone or the provider. If you revoke a channel or change its credential while `bind` waits, `bind` ends with `credential-changed` and binds nothing, unless the same credential is stored again by then. After that, or if `bind` ends with `busy`, revoke before you start again: `bind` may have left a polling position.
+
+The host reads `channels.json` again for every decision, so pausing, denying or revoking applies to the next command. If it cannot read the file, it refuses the command. It copies each route's state, counters, last fault code and cooldown to `channels\health.json` every 30 seconds. The host account can write that file, so `status` prints it only if every value is one the host can produce; otherwise it prints `Host report: unreadable` and exits with an error. Keep the `channels` folder when you revoke. Its claims stop an old message from being posted twice, and an approved one from being sent twice.
+
+#### Approve one message for a phone
+
+Message text goes to a phone only after an approval at the console, one message at a time. Start the Rooms host first. Run the command from an elevated console whose account holds the operator certificate in its Personal store: the command reads the message from the running host with it, as the browser does.
+
+1. Find the message's number on the Rooms page, for example 12, and run `PoeWin.exe rooms-channel approve telegram pilot 12`. The command shows the whole text, the channel, when the phone was bound and the last three digits of its ID. Every line of the text starts with a bar (`|`). A line too long for the window goes on in rows that start with a colon (`:`). A row with neither is the command's own.
+2. Read it, then type `yes`. The prompt gives the number of rows and characters: if you see fewer rows, scroll up first. Do not make the window narrower before you answer, because its rows would then wrap without a mark. Anything else approves nothing. Redirected input or output and a window narrower than 40 columns are refused.
+3. Before the time that the command prints, send `/room select pilot` and then `/room show 12` from the phone. The host sends the text once, to that phone only.
+
+The command refuses a message that does not exist, is longer than 4,096 bytes, is addressed to one participant, looks like a credential, or contains control characters or hidden formatting characters, such as those that reorder text. The command also refuses a paused channel and a room that is not allowed.
+
+Two different messages never give the same rows. A character that you could miss or mistake is shown as its number, and the phone gets the character itself:
+
+- one that takes no space of its own, such as a separate accent (`<U+0301>`) or an emoji's variation selector;
+- a blank that is not a plain space, such as a tab (`<U+0009>`) or a no-break space (`<U+00A0>`);
+- the last space of a row (`<U+0020>`), and the extra character of a Windows line end (`<U+000D>`);
+- a `<` in the text that would read as the start of such a number (`<U+003C>`).
+
+Letters that look alike in the console's font, such as a Latin and a Cyrillic a, still look alike, and so do characters that the font does not have.
+
+An approval lasts ten minutes, or until the room's own permission ends if that is sooner. It is stored in `channels.json`, which the host can read but not change, as a digest of the phone, the room's grant and the exact message. It fits no other message, text, phone or grant. Approving another message on the same channel replaces it. `pause`, `deny`, `revoke` or allowing the room again removes it. The host checks the message, the phone and the approval again just before it sends.
+
+The host records the use of the approval in its own store before the provider gets the text. If the send fails, its answer is lost or the host stops at that moment, the host does not send it again. Look at the phone, then approve the message again if it did not arrive. `status` cannot see this record, so it shows an approval until it expires.
 
 ## Scheduler operation
 
@@ -122,6 +149,8 @@ A host stopping with a turn in flight records the turn as Cancelled and pauses t
 ## Rollback
 
 Stop the Rooms process, disable the flag, and keep the private data directory and its ACLs. A missing configuration does not create any state. The existing installer and scheduled tasks keep their original entry points. Re-enable only with a version supporting the saved SQLite schema. Back up the entire private data directory with the host stopped before changing versions ([commands](alpha-onboarding.md#h1-upgrade-owner-action-owner-gate)). The pilot keeps Rooms history until you delete it, never deletes or exports it automatically, and leaves backups to you; see "Pilot retention and export defaults" in `storage.md`. The v1 wire version is unchanged. Rolling back past Amendment 2 requires a database containing no `hostStopped` or `turnUnknown` state event; older binaries reject these reasons. Retain a protected pre-amendment backup if such a rollback may be needed. A binary rollback alone cannot undo a schema migration.
+
+A build without `rooms-channel approve` cannot read a `channels.json` that holds an approval, even an expired one: its host does not start with `Channels` on, and its `rooms-channel` commands fail. Before rolling back to such a build, run `rooms-channel pause` with the current build for each enrolled channel. That removes the approval. Afterwards, `resume` works with either build. A file without an approval needs no change.
 
 The Rooms integration matrix reopens the same synthetic SQLite database with the candidate, compatible predecessor `b736de6`, and candidate again on Windows Server 2025 and Linux. It compares the paused room, all four ordered events and the original Start receipt byte for byte, including after replay of that receipt. Run `pwsh -File tests/RoomStoreRollback/Run.ps1` from a checkout containing the predecessor in its Git history, with the .NET 10 SDK. The drill creates and removes its own temporary database. This check covers the Rooms store and engine with bundled SQLite. The Windows package drill separately exercises the installed executable and Windows SQLite.
 

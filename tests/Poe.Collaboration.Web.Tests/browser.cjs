@@ -25,10 +25,14 @@ const {chromium}=require('playwright');
         await page.getByRole('textbox',{name:'Message',exact:true}).fill(injected);
         await page.getByLabel('Message type').selectOption('evidence');
         await page.getByLabel('Send to').selectOption({label:'Reviewer'});
+        const posted=page.waitForResponse(r=>r.request().method()==='POST' && r.url().endsWith('/messages'));
         await page.getByRole('button',{name:'Send message'}).click();
         await page.getByText(injected,{exact:true}).waitFor();
         assert.equal(await page.locator('#messages img').count(),0);
         assert.match(await page.locator('article').filter({hasText:injected}).innerText(),/Operator[\s\S]*Evidence/);
+        // The number that rooms-channel approve and /room show use.
+        const number=(await (await posted).json()).data.version;
+        assert.equal(await page.locator('article').filter({hasText:injected}).getByText(new RegExp('^Message '+number+' · ')).count(),1);
         assert.equal(await page.getByText('to Reviewer',{exact:true}).count(),1);
         assert.match(await page.locator('#budget').innerText(),/72/);
         await page.route('**/api/v1/collaboration/rooms/*/pause', async route=>{
