@@ -7,6 +7,7 @@
 | Claude Code seat | Seam done (`NativeSeats.Activated`) over the unchanged #63/#64 activated seat. Live use needs every owner step in section 3 and the two-seat drill (G2). |
 | Codex seat | Same as Claude Code. The `codex.apply_patch_reads` risk must still be accepted in writing (decision 17). |
 | Antigravity seat | **Blocked.** `NativeSeats.Antigravity` always refuses. There is no reviewed client pin (`AntigravityClientPin.Pinned` is null), no contained Antigravity seat launcher (the #63/#64 seat worker runs only `claude`/`codex`), and no C27 runtime review (`AntigravityApprovals.Current.RuntimeReview` is null). It stays off until all three exist and the owner runs the separate pilot (G3). |
+| Grok Build seat | **Blocked** for the same reasons. `NativeSeats.Grok` always refuses: there is no reviewed client pin (`GrokClientPin.Pinned` is null), no contained Grok seat launcher and no C27 runtime review (`GrokApprovals.Current.RuntimeReview` is null). Its usage hold uses the same store, under the key `grok-<SID>`. |
 | Usage hold storage | `SeatUsageHoldFile` is fixture-grade. It survives a host restart and a Rooms restore. It does **not** survive a whole-machine rollback. Native readiness is not marked until step 3.9 is done. |
 
 ## 1. Runtime seam (A01 calls this)

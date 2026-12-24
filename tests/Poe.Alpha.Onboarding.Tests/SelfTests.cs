@@ -304,6 +304,15 @@ internal static class SelfTests
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"Telepathy\":true}}").Code == "config.features", "an unknown switch refuses");
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"Tools\":1}}").Code == "config.features", "a non-boolean switch refuses");
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"Tools\":false}}").Valid, "switches set to false are accepted");
+        // HostFeatureChecks compares every combination with the host. These run where the host is not built.
+        const string v2 = ",\"ConfigVersion\":2,\"Features\":";
+        foreach (var extra in new[] { "Tools", "LiveSessions", "SavedSessions", "Connectors", "Engineering", "PersonalMemory" })
+            Check(R(basic + v2 + $"{{\"SyntheticRoom\":true,\"{extra}\":true}}}}").Valid && R(basic + v2 + $"{{\"{extra}\":false}}}}").Valid &&
+                  R(basic + v2 + $"{{\"{extra}\":true}}}}").Code == "config.features", $"{extra} is accepted beside SyntheticRoom and refused without it");
+        Check(R(basic + v2 + "{\"Channels\":true}}").Valid && R(basic + v2 + "{\"Channels\":true,\"SyntheticRoom\":true}}").Code == "config.features", "Channels is accepted alone");
+        string off = basic.Replace("true", "false");
+        Check(R(off + "}").Code == "config.disabled" && R(off + v2 + "{\"SyntheticRoom\":true}}") is { Valid: true, Enabled: false } &&
+              R(off + v2 + "{\"Tools\":true}}").Code == "config.features", "a host that is switched off still refuses switches it does not accept");
         // Codex #185 finding 2: #184's documented AlphaRoom profile.
         var alpha = R(basic + ",\"ConfigVersion\":2,\"Features\":{\"AlphaRoom\":true}}");
         Check(alpha.Valid && alpha.EnabledFeatures.SequenceEqual(["AlphaRoom"]) && alpha.Detail.Contains("#184"), "the #184 AlphaRoom profile is accepted and named");
@@ -313,7 +322,12 @@ internal static class SelfTests
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"AlphaRoom\":true,\"SyntheticRoom\":true}}").Detail.Contains("AlphaRoom must be the only switch"),
             "the AlphaRoom conflict names the host's own rule");
         Check(R(basic + ",\"Features\":{\"AlphaRoom\":true}}").Code == "config.features", "AlphaRoom without ConfigVersion 2 refuses");
-        Check(R(basic + $",\"ConfigVersion\":2,\"Features\":{{\"AlphaRoom\":true}},\"Seats\":[{Seat("claude")}]}}").Code == "config.mixed", "AlphaRoom with live seats refuses");
+        Check(R(basic + $",\"ConfigVersion\":2,\"Features\":{{\"AlphaRoom\":true}},\"Seats\":[{Seat("claude")}]}}").Code == "config.mixed", "AlphaRoom with one live seat refuses");
+        string pair = $",\"Seats\":[{Seat("claude")},{Seat("codex").Replace("1001", "1002")}]}}";
+        Check(R(basic + v2 + "{\"AlphaRoom\":true}" + pair) is { Valid: true, Seats: 2 } both && both.Detail.Contains("cannot be used"), "AlphaRoom with one claude and one codex seat is accepted, and the seats are said to be unusable");
+        Check(R(basic + v2 + "{\"AlphaRoom\":true}" + pair.Replace("1002", "1001")).Code == "config.mixed" &&
+              R(basic + v2 + "{\"AlphaRoom\":true}" + pair.Replace(Guid.Empty.ToString(), "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1")).Code == "config.mixed",
+            "AlphaRoom refuses seats that share an account or use a synthetic agent's ID");
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"AlphaRoom\":\"true\"}}").Code == "config.features", "a quoted AlphaRoom refuses");
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"alpharoom\":true}}").Code == "config.features", "AlphaRoom is case-sensitive");
         Check(R(basic + ",\"ConfigVersion\":2,\"Features\":{\"AlphaRoom\":true}}").ServerPin == S, "the server pin is kept for the local trust lookup only");

@@ -139,7 +139,15 @@ The exact contract is posted on [#126](https://github.com/saljoki/poe-win/issues
 
 `RoomTools.ForSeats` gives a seat's launcher the tools of one turn, only for a grant that names that turn, room and agent. The client is told of the tools that grant names and no others, and its reads stop as soon as the turn is cancelled or out of time, even if the seat takes longer to stop. The seat's side is [room tools in a seat](windows-runtime.md#room-tools-in-a-seat-118).
 
-**Used today:** only by the synthetic Planner's one read, with the host itself as the client. The listener exists only during that turn. **Still missing for a live seat:** the owner's approval of the pilot below, and then two reviewed changes: `SeatTools.LiveApproved`, and the live rooms' grant feed for `ForSeats`. The host still refuses `Tools` together with seats.
+**Used today:** only by the synthetic Planner's one read, with the host itself as the client. The listener exists only during that turn. The host still refuses `Tools` together with seats.
+
+**Still missing for a live seat:**
+
+- **The room source.** No store backs the read tools yet. `room_message` has only the synthetic source, which holds one message. `room_evidence` has no possible source today: an artifact in `ArtifactStore` has no visibility and no recipients, and every room message is written with an empty artifact list.
+- **The grant feed** of the live rooms, for `ForSeats`.
+- **The owner's approval** of the pilot below, and after it `SeatTools.LiveApproved` in a reviewed change.
+
+`PilotTools.Reader` checks visibility only and does not know the turn's purpose, so a source built from the room store alone would show a seat its peer's answer during the blind first round. The source must be built for each turn and use the same cutoff as `Roundtable.Context`. A room that is not in the store must read exactly like a missing message (`read.unavailable`). The store throws for such a room, and passing that on would answer `read.failed`.
 
 Run `dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --tool-listener`.
 
@@ -147,7 +155,7 @@ Run `dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -
 
 This is a separate, owner-approved step. Offline success is not live acceptance.
 
-1. **Approval.** The owner approves on #118, naming the families (Claude, Codex or both), the single NonSensitive pilot room, the window and the C28 profile. Every C27 piece above has merged after review, and the C16 and C27 heads have green CI.
+1. **Approval.** The owner approves on #118, naming the families (Claude, Codex or both), the single NonSensitive pilot room, the window and the C28 profile. Every C27 piece above that is built has merged after review, and the C16 and C27 heads have green CI. The room source and the grant feed are not built. The owner decides on #118 whether they come before or after the approval of this scope.
 2. **Clients.** Use the existing seat enrolment and pins: Claude 2.1.335 and Codex at the reviewed pin. Record each executable's version and SHA-256 again on the day.
 3. **Seed.** Seed the pilot room with synthetic data only:
    - a broadcast message;

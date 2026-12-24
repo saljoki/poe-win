@@ -40,6 +40,7 @@ This document describes the C23 collaborative engineering workflow (`src/Poe.Eng
 ## 3. Integration Requirements (C27 / C24)
 
 - **C27 host composition:** Implement `IOvernightQueueGateway` (bridging to `QueueStore`), `IWorktreeIsolationCoordinator`, and `IDraftPrAuthority` with durable plan-bound idempotency-key lookup and active-resource listing, and supply a durable `IEngineeringWorkflowStateStore` (`FileEngineeringWorkflowStateStore` or SQLite-backed store supporting transactional `Update` and monotonic versioning), keeping `EngineeringFeatureOptions.Default` disabled until owner opt-in. Authenticate `Caller` principals at the host boundary before calling `RecordTestEvidence` and `SubmitIndependentReview`.
+- **In this build:** the `Engineering` flag of the synthetic room mounts one simulated plan (`src/PoeWin/SyntheticEngineering.cs`; see [release.md](release.md#decide-on-a-simulated-engineering-plan)). It uses the in-memory authorities and no journal, because a journal would outlive them. A real handoff still needs all three authorities. The overnight pipeline builds only specs that are already committed to an enrolled repository, so a queue bridge also needs the owner to allow the host to commit one.
 - **C24 workspace surface:** Pending plan approvals map to C24's `EngineeringSummary.Decisions` (`Digest = plan.PlanDigest`) so operators approve exact plan digests from the local loopback console.
 
 ## 4. Limitations

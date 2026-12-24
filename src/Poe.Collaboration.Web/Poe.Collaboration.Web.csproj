@@ -8,5 +8,6 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="../Poe.Contracts/Poe.Contracts.csproj" />
     <EmbeddedResource Include="wwwroot/*" LogicalName="Rooms/%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Features/Memory/*.mjs" LogicalName="Rooms/%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

@@ -113,6 +113,7 @@ internal static class ActivationChecks
             "AttendedSeats.Create(AttendedSeatOptions,ISeatUsageHold,AttendedApproval,Func`2,TimeProvider)",
             "NativeSeats.Activated(SeatActivation,ISeatUsageHold,TimeProvider)",
             "NativeSeats.Antigravity(AgentRegistration,AntigravityRoutineEnrollment,Func`2,ISeatUsageHold,TimeProvider)",
+            "NativeSeats.Grok(AgentRegistration,GrokEnrollment,Func`2,ISeatUsageHold,TimeProvider)",
             "WindowsTurnLauncher..ctor(TimeProvider)",
             "WindowsTurnLauncher.CreateActivatedAdapter(SeatActivation,AgentRegistration,Boolean,TimeProvider)",
             "WindowsTurnLauncher.CreateEnrolledAdapter(WindowsSeat,AgentRegistration,Boolean,TimeProvider)",
