@@ -51,6 +51,7 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
    After a non-success turn settlement (`peer.turnUnknown`, `engine.recoveredUnknown`, `peer.usageLimited`,
    `peer.authRequired`, `provider.failure`, and the other policy or outcome refusals), the dashboard offers **only
    Cancel** and no steering. It does this even if the host still lists resume, because the next claim would be refused.
+   If a turn was refused, a second line gives the host's reason code as a neutral label.
    After `peer.usageLimited` or `peer.authRequired`, that room's seats stay unselectable for the rest of the page
    session, even if `/agents` still reports them available. Any agent `reason` code also blocks selection.
 6. **Outcome.** The synthesis and any disagreements appear above the conversation. Each disagreement names

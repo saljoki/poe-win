@@ -31,13 +31,21 @@ The host pins the registry revision, each enrolled provider identity and its gra
 
 The host console prints the synthesis with each of the three role-labelled assessments. With the enrolled operator certificate, GET `/api/v1/collaboration/workspace` on the same loopback origin for the room ID, completed round and four completed turns. The Collaborate page shows the registered-agent count and usage. The existing Rooms list and mutation API continue to handle the two-seat v1 pilot. The exercise keeps its room, grants, usage receipts and overview in process memory. Restart runs a new synthetic exercise. Removing the switch restores the original host on the next start.
 
+Every answer from policy is kept in the private `data/policy-decisions.sqlite`, also when the exercise fails. A row holds the time, the question's kind, the outcome, a reason code, the policy version and grant revision, and the operator, room, turn and agent IDs. It holds no message, tool argument or destination. The file keeps the newest 100,000 decisions, about 25 MB. The two-seat pilot has no such file.
+
+If policy or the host refuses a turn, startup reports “The synthetic room did not complete. A turn was refused:” and the reason code. A refusal by policy is also in the file. A `host.*` code comes from the host's own checks: the file has no row for it, and may say that policy permitted the turn. `policy.decision_unrecorded` means that the decision could not be written, so there is no row either.
+
+If a tool or connector read is refused, startup reports only the first sentence. The file gives the reason only when policy refused the read and the row could be written. When its row cannot be written, the gateway itself refuses or the deadline passes, the file does not say why. A saved session whose decision cannot be written is not used. The turn runs fresh and unsaved, and nothing reports it.
+
+The host does not start if the file was altered, belongs to something else or is damaged, and the message names the file. Move it, with any `-wal` and `-shm` file beside it, somewhere safe. The next start creates a new one.
+
 To keep the synthetic synthesis as a local C30 report, set both `SyntheticRoom` and `Artifacts` to true. The Engineering surface then shows the verified report text, digest and room. Each overview reads the stored bytes under the current operator and room grant. When the report is retired, unavailable or fails verification, the host returns an overview that clears its card and count. The private `data/synthetic-reports.sqlite` stores the reports for up to a day of readable lifetime; starting another report-enabled exercise sweeps expired content. Earlier rooms have no read grant in a new host process. Removing the switch leaves the database in place. To remove stored reports immediately, stop the Rooms host and delete `data/synthetic-reports.sqlite` and any matching `-journal`, `-wal` and `-shm` files. If report publication is refused at startup, the host exits before opening the listener. This stage exposes no export or engineering decision.
 
 ### Exercise synthetic tools and interactive sessions
 
 Set either or both optional flags in the protected configuration alongside `"SyntheticRoom": true` and omit seats. `Tools` gives the Planner's admitted synthesis turn a C28 grant for `room_message`. The host sends the MCP initialize, initialized and read requests to its own tool listener, which is open on a loopback port only for that turn. Its sole readable message is the built-in brief. The Planner receives the returned text with the three assessments after the host revokes the grant and closes the turn token. The broker records the completed read and audit in private `data/synthetic-tool-receipts.sqlite`. Disabling `Tools` leaves existing receipts on disk. They contain fixture content and are retained until the operator removes the file while the host is stopped, together with any associated SQLite sidecars.
 
-If startup reports “The synthetic room did not complete.” with `Tools` enabled, check `data/synthetic-tool-receipts.sqlite` and its SQLite sidecars for damage, links or permissions that allow other accounts to access them. The same message appears if the tool listener cannot open a port on `127.0.0.1`, which leaves that file intact. Keep the host stopped and preserve the audit files while investigating.
+If startup reports only “The synthetic room did not complete.” with `Tools` enabled, check `data/synthetic-tool-receipts.sqlite` and its SQLite sidecars for damage, links or permissions that allow other accounts to access them. The same message appears if the tool listener cannot open a port on `127.0.0.1`, which leaves that file intact. Keep the host stopped and preserve the audit files while investigating.
 
 `LiveSessions` exposes a synthetic lifecycle under `/api/v1/collaboration/workspace/live` on the existing loopback Rooms listener. Use the pinned operator certificate. For each POST, send the listener origin in `Origin` and `X-Poe-Operator: 1` with an empty body.
 
@@ -46,7 +54,7 @@ If startup reports “The synthetic room did not complete.” with `Tools` enabl
 3. POST `/launch/{approvalId}` within two minutes. Read `data.sessionId` and `data.revision` from the response.
 4. POST `/{sessionId}/probe` for fixture status, `/{sessionId}/reconnect/{revision}` to exercise reconnect, or `/{sessionId}/stop/{revision}` to stop. Use the revision returned by the previous successful operation. GET the Live path to see the inventory and current revisions.
 
-The host allows one interactive fixture session per startup. Its ten-minute lease bounds reconnect, and a subsequent probe reaps an expired fixture. Session state lives in memory. The adapter simulates the lifecycle without starting a process, and opens no listener. Mounting the tools on a real seat, official interactive transports and saved native turn resume remain gated by the reviewed provider interfaces, runtime containment and the owner's separate approvals in #74, #118, #120 and #121.
+The host allows one interactive fixture session per startup. A launch that is refused before a session exists does not use it up: confirm again. Its ten-minute lease bounds reconnect, and a subsequent probe reaps an expired fixture. Session state lives in memory. The adapter simulates the lifecycle without starting a process, and opens no listener. Mounting the tools on a real seat, official interactive transports and saved native turn resume remain gated by the reviewed provider interfaces, runtime containment and the owner's separate approvals in #74, #118, #120 and #121.
 
 ### Exercise saved sessions
 
@@ -58,7 +66,7 @@ The private `data/saved-sessions.sqlite` records each session's state and turn c
 
 Set `Connectors` alongside `"SyntheticRoom": true` and omit seats. Just before the Planner's synthesis, the host reads one page of built-in repository metadata through the [connector gateway](connectors.md), under an owner confirmation, entitlement and grant that last for that turn only, and the policy engine's tool and egress checks. The Planner alone receives the page, in the gateway's untrusted envelope. The console synthesis then says "The Planner read one untrusted connector page." and repeats none of its text. The Connect surface names the connector as synthetic and keeps remote access off.
 
-The transport is built in: it opens no connection and the vault holds no credential. The exercise writes no file. If the read is refused, the synthetic room does not complete and the host does not start. A live connector still needs the owner's approval, a real vault and transport, and its own review; no setting in this build allows one.
+The transport is built in: it opens no connection and the vault holds no credential. The exercise writes no file besides the policy decisions. If the read is refused, the synthetic room does not complete and the host does not start. A live connector still needs the owner's approval, a real vault and transport, and its own review; no setting in this build allows one.
 
 ### Decide on a simulated engineering plan
 

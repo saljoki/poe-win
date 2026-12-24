@@ -22,13 +22,13 @@ internal sealed class SyntheticSavedSessions : IDisposable
     readonly AgentPolicyPin pin;
     readonly string digest;
     readonly SessionBinding binding;
-    readonly CapabilityPolicyEngine policy;
+    readonly RecordedPolicyEngine policy;
     readonly InMemoryGrantAuthority grants = new();
     readonly RoomSessions sessions;
     bool said;
 
     internal SyntheticSavedSessions(string directory, Caller owner, RoomSpec room, AgentRegistration registration,
-        long enrollmentRevision, DateTimeOffset deadline, TimeProvider clock)
+        long enrollmentRevision, SqlitePolicyDecisionLog decisions, DateTimeOffset deadline, TimeProvider clock)
     {
         this.owner = owner;
         this.room = room;
@@ -43,8 +43,7 @@ internal sealed class SyntheticSavedSessions : IDisposable
             BillingMode.Fixture, false, IsolationTier.PerPairEgressFiltered, true, []);
         digest = pin.ComputeIdentityDigest();
         binding = new(registration.ProviderId, Account, registration.AgentId, room.RoomId, registration.ExecutionProfile);
-        policy = new(new(PolicyProfile.V2BoundedExtension, room.PolicyVersion, owner.ActorId,
-            [new(owner, PrincipalRole.Operator, [project], CanApproveActions: true)], []), grants, clock);
+        policy = HostPolicy.Engine(decisions, owner, project, room.PolicyVersion, grants, clock);
         grants.Issue(new(room.RoomId, null, pin.AgentId), Capabilities, [], room.PolicyVersion, deadline);
         // Not an owner's decision about a real client: it names this room's own random provider ID, which nothing else has.
         var enabled = new NativeResumeEnablement(registration.ProviderId, registration.ExecutionProfile, SyntheticSessionAdapter.Mechanism,

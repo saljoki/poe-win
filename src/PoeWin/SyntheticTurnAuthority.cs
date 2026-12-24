@@ -19,7 +19,7 @@ internal class RoomTurnAuthority
     readonly AgentInventory registry;
     readonly UsageLedger usage;
     readonly IGrantAuthority grants;
-    readonly CapabilityPolicyEngine policy;
+    readonly RecordedPolicyEngine policy;
     readonly Func<AgentRegistration, long, AgentPolicyPin> policyPin;
     readonly TimeProvider clock;
     readonly int turnTokenReservation, roomBudget, providerBudget;
@@ -30,8 +30,8 @@ internal class RoomTurnAuthority
 
     internal RoomTurnAuthority(Caller owner, RoomSpec spec, AgentInventory registry, UsageLedger usage,
         IEnumerable<(InventoryEntry Entry, AgentRegistration Pin)> enrolled, IGrantAuthority grants,
-        DateTimeOffset deadline, TimeProvider clock, Func<AgentRegistration, long, AgentPolicyPin> policyPin,
-        int turnTokenReservation, int? maxAttempts = null, int maxProviderAttempts = 2)
+        SqlitePolicyDecisionLog decisions, DateTimeOffset deadline, TimeProvider clock,
+        Func<AgentRegistration, long, AgentPolicyPin> policyPin, int turnTokenReservation, int? maxAttempts = null, int maxProviderAttempts = 2)
     {
         this.owner = owner;
         this.spec = spec;
@@ -42,8 +42,7 @@ internal class RoomTurnAuthority
         this.policyPin = policyPin;
         this.turnTokenReservation = turnTokenReservation;
         var project = spec.ProjectId ?? throw Denied();
-        policy = new(new(PolicyProfile.V2BoundedExtension, spec.PolicyVersion, owner.ActorId,
-            [new(owner, PrincipalRole.Operator, [project], CanApproveActions: true)], []), grants, clock);
+        policy = HostPolicy.Engine(decisions, owner, project, spec.PolicyVersion, grants, clock);
         selections = [.. spec.Seats.Select(s => new AgentSelection(new(s.AgentId, s.Role),
             s.ExpectedEnrollmentRevision, [Capability.StructuredResponse]))];
         var entries = enrolled.ToDictionary(item => item.Entry.AgentId);
@@ -87,6 +86,7 @@ internal class RoomTurnAuthority
         Func<CancellationToken, Task>? checkSeatReadiness = null)
     {
         bool reserved = false;
+        string? refusal = null;
         try
         {
             cancellation.ThrowIfCancellationRequested();
@@ -112,7 +112,12 @@ internal class RoomTurnAuthority
                 providers, Capabilities, Capabilities, new(roomBudget, (long)roomUse.BudgetConsumed,
                     providerBudget, (long)providerUse.BudgetConsumed, turnTokenReservation, turnTokenReservation, 0, spec.Limits.TurnTimeoutSeconds,
                     roomUse.UnavailableTurns != 0)));
-            if (!decision.IsPermitted || decision.GrantRevision != seat.GrantRevision ||
+            if (!decision.IsPermitted)
+            {
+                refusal = decision.ReasonCode;
+                throw Denied();
+            }
+            if (decision.GrantRevision != seat.GrantRevision ||
                 grants.CurrentRevision(scope.Room, agentId) != seat.GrantRevision) throw Denied();
             cancellation.ThrowIfCancellationRequested();
             lock (outstanding)
@@ -131,7 +136,7 @@ internal class RoomTurnAuthority
         {
             if (reserved) Settle(attemptToken, null);
             cancellation.ThrowIfCancellationRequested();
-            throw Denied();
+            throw Denied(refusal);
         }
     }
 
@@ -148,13 +153,16 @@ internal class RoomTurnAuthority
         }
     }
 
-    static ContractException Denied() => new(ErrorCode.Denied);
+    // The code recorded with a refused turn: policy's own reason, or the host's when one of its other checks refused.
+    internal static string Refusal(ContractException error) => error.Data[nameof(Refusal)] as string ?? "host.admission_refused";
+
+    static ContractException Denied(string? reason = null) => new(ErrorCode.Denied) { Data = { [nameof(Refusal)] = reason } };
 }
 
 internal sealed class SyntheticTurnAuthority(Caller owner, RoomSpec spec, AgentInventory registry, UsageLedger usage,
-    IEnumerable<(InventoryEntry Entry, AgentRegistration Pin)> enrolled, IGrantAuthority grants, DateTimeOffset deadline,
-    TimeProvider clock, int? maxAttempts = null, int maxProviderAttempts = 2)
-    : RoomTurnAuthority(owner, spec, registry, usage, enrolled, grants, deadline, clock, FixturePin, TokenReservation, maxAttempts,
+    IEnumerable<(InventoryEntry Entry, AgentRegistration Pin)> enrolled, IGrantAuthority grants, SqlitePolicyDecisionLog decisions,
+    DateTimeOffset deadline, TimeProvider clock, int? maxAttempts = null, int maxProviderAttempts = 2)
+    : RoomTurnAuthority(owner, spec, registry, usage, enrolled, grants, decisions, deadline, clock, FixturePin, TokenReservation, maxAttempts,
         maxProviderAttempts)
 {
     internal const int TokenReservation = 256;

@@ -400,6 +400,18 @@ const shots = process.env.ALPHA_SHOTS;
       pass('non-success settlement (' + holdReason + '): cancel only, seats withheld despite the catalog');
     }
 
+    // 4c. A turn that the host refused shows the host's own reason code, as a neutral label.
+    {
+      const { page, close } = await open(1280, { holdAt: 1, agentStaysAvailable: true, holdReason: 'peer.dispatchDenied', refusal: 'policy.budget_exhausted' });
+      await createRoom(page, { title: 'Refused', brief: 'Check a refused turn.', seats: two });
+      await start(page).click();
+      await tick(page, 3);
+      await page.locator('#room-hold').getByText('can only be cancelled', { exact: false }).waitFor();
+      assert.match(await page.locator('#room-hold').innerText(), /^Paused: the host refused to dispatch a turn\. Refused because: Policy budget exhausted\. A turn did not settle/);
+      await close();
+      pass('refused turn: the reason is shown');
+    }
+
     // 5. Authorization loss, malformed data, 503 and transport loss withhold every protected item; recovery reloads.
     for (const failure of ['401', 'malformedRoom', 'malformedMessage', 'wrongExecution', 'roomExecution', '503', 'abort', 'staleReceipt', 'featureRemoved']) {
       const { page, close } = await open(1280);

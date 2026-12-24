@@ -21,6 +21,7 @@ using Poe.Collaboration.Engine;
 using Poe.Collaboration.Store;
 using Poe.Collaboration.Web;
 using Poe.Collaboration.Web.Features.Memory;
+using Poe.Policy;
 using Poe.Providers;
 using Poe.Runtime.Windows.Collaboration;
 using System.Diagnostics;
@@ -755,10 +756,16 @@ internal static class RoomsPilot
             registrations.Add((await adapter.DiscoverAsync(default), adapter));
         }
         builder.Services.AddSingleton<RoomService>(sp => ActivatorUtilities.CreateInstance<RoomService>(sp, registrations, PolicyVersion));
+        // Opened only by the features that ask policy anything. The two-seat pilot does not.
+        builder.Services.AddSingleton(_ =>
+        {
+            CreatePrivateDirectory(new DirectoryInfo(data));
+            return HostPolicy.OpenLog(data);
+        });
         if (alphaEnabled)
         {
             builder.Services.AddSingleton(sp => new AlphaRooms(actor, origin, data,
-                (SqliteRoomStore)sp.GetRequiredService<IRoomStore>(), alphaHooks, alphaNative));
+                (SqliteRoomStore)sp.GetRequiredService<IRoomStore>(), sp.GetRequiredService<SqlitePolicyDecisionLog>(), alphaHooks, alphaNative));
             builder.Services.AddSingleton<AlphaRoomsPump>();
             builder.Services.AddHostedService(sp => sp.GetRequiredService<AlphaRoomsPump>());
         }
@@ -800,7 +807,8 @@ internal static class RoomsPilot
                     _ = app.Services.GetRequiredService<IRoomStore>();
                     return data;
                 }
-                workspace = await SyntheticWorkspace.StartAsync(actor, origin, syntheticCancellation, syntheticHooks,
+                workspace = await SyntheticWorkspace.StartAsync(actor, origin, app.Services.GetRequiredService<SqlitePolicyDecisionLog>(),
+                    syntheticCancellation, syntheticHooks,
                     openToolDirectory: syntheticFeatures.Tools ? OpenDataDirectory : null,
                     liveDirectory: syntheticFeatures.LiveSessions ? data : null,
                     openSessionDirectory: syntheticFeatures.SavedSessions ? OpenDataDirectory : null,

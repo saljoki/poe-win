@@ -125,6 +125,13 @@ internal static class Integration
             await SavedSessionChecks.Run(server, peer);
             return;
         }
+        if (args is ["--policy-decisions"])
+        {
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            await PolicyDecisionChecks.Run(server, peer);
+            return;
+        }
         if (args is ["--personal-memory"])
         {
             using var server = Certificate(true);
@@ -451,6 +458,7 @@ internal static class Integration
         await ChannelHostChecks.Run(server, peer, !offlineOnly);
         await ToolListenerChecks.Run();
         await SavedSessionChecks.Run(server, peer);
+        await PolicyDecisionChecks.Run(server, peer);
         await ConnectorHostChecks.Run(server, peer);
         await EngineeringHostChecks.Run(server, peer, stranger);
         await PersonalMemoryChecks.Run(server, peer, stranger);

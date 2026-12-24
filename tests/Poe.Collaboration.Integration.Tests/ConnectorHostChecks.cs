@@ -97,7 +97,8 @@ internal static class ConnectorHostChecks
         var seat = room.Seats[0];
         var registration = dispatch.Enrollments[seat.AgentId].Approved;
         long version = dispatch.ClaimVersion;
-        SyntheticConnector Open(AgentRegistration agent, long revision) => new(owner, room, agent, revision, TimeProvider.System);
+        using var decisions = new PolicyDecisionChecks.Fixture();
+        SyntheticConnector Open(AgentRegistration agent, long revision) => new(owner, room, agent, revision, decisions.Log, TimeProvider.System);
         var connector = Open(registration, seat.ExpectedEnrollmentRevision);
         var turn = sample with { RoomId = room.RoomId, AgentId = seat.AgentId, TurnId = Guid.NewGuid(), DeadlineUtc = DateTimeOffset.UtcNow.AddMinutes(1) };
         async Task<bool> Refused(TurnRequest asked, Func<long> current, int toolCalls = 0)
@@ -116,8 +117,10 @@ internal static class ConnectorHostChecks
         Check(await Refused(turn with { DeadlineUtc = DateTimeOffset.UtcNow.AddSeconds(-1) }, () => version), "a turn past its deadline is refused");
         // The room version is asked for just before the query, so the confirmation and grants end between their issue and the read.
         var late = new Late();
-        connector = new(owner, room, registration, seat.ExpectedEnrollmentRevision, late);
-        Check(await Refused(turn, () => { late.Offset = TimeSpan.FromMinutes(2); return version; }), "a read that the gateway refuses gives the turn nothing");
+        connector = new(owner, room, registration, seat.ExpectedEnrollmentRevision, decisions.Log, late);
+        long before = decisions.Last;
+        Check(await Refused(turn, () => { late.Offset = TimeSpan.FromMinutes(2); return version; }) && decisions.Last == before,
+            "a read that the gateway refuses gives the turn nothing, and policy is not asked");
         connector = Open(registration, seat.ExpectedEnrollmentRevision);
         using var stopped = new CancellationTokenSource();
         stopped.Cancel();

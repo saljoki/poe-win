@@ -353,6 +353,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     const cancelOnly = room.state === 'paused' && STUCK_REASONS.has(room.reason);
     const lines = [];
     if (room.reason && ['paused', 'failed', 'cancelled'].includes(room.state)) lines.push(humanize(room.state) + ': ' + fixed(REASON_TEXT, room.reason) + '.');
+    if (cancelOnly && room.refusal) lines.push('Refused because: ' + fixed(REASON_TEXT, room.refusal) + '.');
     if (cancelOnly) lines.push(REASON_TEXT.stuck);
     if (!closed) {
       for (const p of room.participants) {

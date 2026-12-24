@@ -321,7 +321,7 @@ Stop the host. Change `pilot.json` to the following (keep its owner), then start
 {"Enabled":true,"Port":8741,"ServerCertificate":"<server pin>","OperatorCertificate":"<operator pin>","ConfigVersion":2,"Features":{"SyntheticRoom":true}}
 ```
 
-At start-up, the host runs one fixed three-agent room by itself and prints a synthesis with three role-labelled assessments. It keeps nothing after a restart. This exercise is **not** the Alpha journey.
+At start-up, the host runs one fixed three-agent room by itself and prints a synthesis with three role-labelled assessments. After a restart it keeps only its policy decisions, in `rooms\data\policy-decisions.sqlite`. This exercise is **not** the Alpha journey.
 
 ### D3. Alpha Rooms: operator-created rooms with synthetic agents (Owner action, OWNER GATE)
 
