@@ -122,7 +122,7 @@ function Test-DrillCredential([string]$Text) {
     $host_ = '(?:^|[^A-Za-z0-9]|\\[nrt]|%[0-9A-Fa-f]{2}|\\x[0-9A-Fa-f]{2})'
     $hostSk = '(?:^|[^A-Za-z0-9_-]|\\[nrt]|%[0-9A-Fa-f]{2}|\\x[0-9A-Fa-f]{2})'
     $patterns = @(
-        ($host_ + 'gh[pousr]_[A-Za-z0-9]{20,}'), ($host_ + 'github_pat_[A-Za-z0-9_]{20,}'), ($hostSk + 'sk-[A-Za-z0-9_-]{20,}'),
+        ($host_ + 'gh[pousr]_[A-Za-z0-9_.-]{20,}'), ($host_ + 'github_pat_[A-Za-z0-9_]{20,}'), ($hostSk + 'sk-[A-Za-z0-9_-]{20,}'),
         '-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----', '\b(?:xai-[a-zA-Z0-9_-]{20,}|AIza[a-zA-Z0-9_-]{35})',
         'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*',
         '(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}',

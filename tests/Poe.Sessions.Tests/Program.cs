@@ -40,6 +40,24 @@ string? StoredHandle(string path, Guid id)
     q.Parameters.AddWithValue("$id", id.ToString("D"));
     return q.ExecuteScalar() as string;
 }
+byte[] Bytes(string path)
+{
+    using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+    var bytes = new byte[file.Length];
+    file.ReadExactly(bytes);
+    return bytes;
+}
+bool Readable(string path, string conversation) => new[] { path, path + "-wal" }.Where(File.Exists).Any(f => Bytes(f).AsSpan().IndexOf(System.Text.Encoding.ASCII.GetBytes(conversation)) >= 0);
+// Another connection in the middle of reading the sessions, until the returned action is called.
+Action Reading(string path)
+{
+    var raw = new SqliteConnection("Data Source=" + path + ";Pooling=False");
+    raw.Open();
+    var query = raw.CreateCommand(); query.CommandText = "SELECT native_handle FROM sessions";
+    var row = query.ExecuteReader();
+    if (!row.Read()) throw new InvalidOperationException("Nothing to read.");
+    return () => { row.Dispose(); query.Dispose(); raw.Dispose(); };
+}
 string root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "poe-sessions-" + Guid.NewGuid().ToString("N"))).FullName;
 Guid G(string tail) => Guid.Parse("00000000-0000-4000-8000-" + tail);
 var clock = new Clock();
@@ -118,7 +136,7 @@ try
     var at = Guid.NewGuid(); reg.BeginTurn(acct1, binding, at); reg.CompleteTurn(acct1, at, TurnEnding.Success, "conv-a");
     var otherAcct = binding with { ProviderAccountRef = "acct-other" };
     var acct2 = reg.OpenSession(otherAcct, policy);
-    Check(reg.RevokeAccount("acct-owner") >= 2 && reg.BeginTurn(acct1, binding, Guid.NewGuid()).Code == "session.revoked" &&
+    Check(reg.RevokeAccount("acct-owner") is { Sessions: >= 2, Erased: true } && reg.BeginTurn(acct1, binding, Guid.NewGuid()).Code == "session.revoked" &&
           reg.Find(acct2) is { State: SessionState.Active }, "revoking an account (sign-out) revokes all its sessions and no other account's");
     using (var raw = new SqliteConnection("Data Source=" + db + ";Mode=ReadOnly;Pooling=False"))
     {
@@ -136,6 +154,149 @@ try
     Check(reg.BeginTurn(fb, binding, Guid.NewGuid()).Kind == TurnStartKind.Refused, "a revoked session never falls back to a fresh turn");
     Check(reg.BeginTurn(fb, binding with { AgentId = G("0000000000a9") }, Guid.NewGuid()) is { Kind: TurnStartKind.Refused, Code: "session.binding-mismatch" },
         "a binding mismatch is refused even where fresh fallback is allowed");
+
+    Section("erased", () =>
+    {
+        foreach (bool each in new[] { true, false })
+        {
+            string path = Path.Combine(root, $"erased-{each}.db");
+            using var registry = SessionRegistry.Open(path, clock);
+            var open = Enumerable.Range(0, 120).Select(_ =>
+            {
+                Guid id = registry.OpenSession(binding, policy), turn = Guid.NewGuid();
+                string conversation = Guid.NewGuid().ToString("D");
+                registry.BeginTurn(id, binding, turn);
+                registry.CompleteTurn(id, turn, TurnEnding.Success, conversation);
+                return (Id: id, Conversation: conversation);
+            }).ToArray();
+            int OnDisk() => open.Count(s => Readable(path, s.Conversation));
+            int before = OnDisk();
+            bool erased = each ? open.All(s => registry.Revoke(s.Id) == new SessionsEnded(1, true)) : registry.CloseAll() == new SessionsEnded(120, true);
+            Check(before == 120 && erased && OnDisk() == 0, $"no ended conversation ID can be read from the files while they are open ({(each ? "one at a time" : "all at once")})");
+        }
+    });
+
+    // A turn that ends the conversation erases its ID there and then, without waiting for the session to be closed.
+    foreach (var ending in new[] { TurnEnding.Unknown, TurnEnding.Cancelled, TurnEnding.Failed })
+        Section("erased by its turn: " + ending, () =>
+        {
+            string path = Path.Combine(root, $"turn-{ending}.db"), conversation = Guid.NewGuid().ToString("D");
+            using var registry = SessionRegistry.Open(path, clock);
+            Guid id = registry.OpenSession(binding, policy), turn = Guid.NewGuid();
+            registry.BeginTurn(id, binding, turn);
+            registry.CompleteTurn(id, turn, TurnEnding.Success, conversation);
+            registry.BeginTurn(id, binding, turn = Guid.NewGuid());
+            bool before = Readable(path, conversation);
+            registry.CompleteTurn(id, turn, ending, null);
+            Check(before && Readable(path, conversation) == (ending == TurnEnding.Failed),
+                ending == TurnEnding.Failed ? "a failed turn keeps the conversation ID it may resume" : $"a turn that ends {ending} leaves no conversation ID in the files");
+        });
+
+    // Another connection that is still reading keeps the write-ahead log, and the ID in it, alive. The session ends all the
+    // same, nothing claims the ID is erased, and every later chance tries again.
+    foreach (var (name, state, refusal, end) in new (string, SessionState, string, Func<SessionRegistry, Guid, Guid, SessionsEnded?>)[]
+    {
+        ("closing", SessionState.Closed, "session.closed", (r, id, _) => r.Close(id)),
+        ("closing all", SessionState.Closed, "session.closed", (r, _, _) => r.CloseAll()),
+        ("revoking", SessionState.Revoked, "session.revoked", (r, id, _) => r.Revoke(id)),
+        ("revoking the account", SessionState.Revoked, "session.revoked", (r, _, _) => r.RevokeAccount(binding.ProviderAccountRef)),
+        ("an Unknown turn", SessionState.Unknown, "session.unknown-outcome", (r, id, turn) => { r.CompleteTurn(id, turn, TurnEnding.Unknown, null); return null; }),
+        ("a cancelled turn", SessionState.Interrupted, "session.interrupted", (r, id, turn) => { r.CompleteTurn(id, turn, TurnEnding.Cancelled, null); return null; }),
+    })
+        foreach (string finish in new[] { "the same call", "a retry", "a new start" })
+            Section($"erased later: {name}, {finish}", () =>
+            {
+                string folder = Directory.CreateDirectory(Path.Combine(root, Guid.NewGuid().ToString("N"))).FullName, path = Path.Combine(folder, "s.db");
+                string conversation = Guid.NewGuid().ToString("D");
+                using var registry = SessionRegistry.Open(path, clock);
+                Guid id = registry.OpenSession(binding, policy), turn = Guid.NewGuid();
+                registry.BeginTurn(id, binding, turn);
+                registry.CompleteTurn(id, turn, TurnEnding.Success, conversation);
+                registry.BeginTurn(id, binding, turn = Guid.NewGuid());
+                bool Refused(SessionRegistry r) => r.Find(id)?.State == state && r.BeginTurn(id, binding, Guid.NewGuid()) is { Kind: TurnStartKind.Refused, NativeHandle: null } start && start.Code == refusal;
+
+                var reader = Reading(path);
+                var ended = end(registry, id, turn);
+                Check(ended is null or { Sessions: 1, Erased: false } && Refused(registry) && Readable(path, conversation),
+                    $"{name} while the file is being read ends the session and does not claim the ID is erased");
+                // The process stops here: what is on disk is all the next start has.
+                string copy = Path.Combine(folder, "copy.db");
+                foreach (string suffix in new[] { "", "-wal" }) File.WriteAllBytes(copy + suffix, Bytes(path + suffix));
+                Check(!registry.EraseForgotten() && registry.CloseAll() is { Sessions: 0 or 1, Erased: false } && Readable(path, conversation),
+                    $"after {name}, trying again while the file is still being read still says so");
+                reader();
+                if (finish == "a new start")
+                {
+                    Check(Readable(copy, conversation), $"after {name}, a crash leaves the ID in the files");
+                    using var next = SessionRegistry.Open(copy, clock);
+                    Check(!Readable(copy, conversation) && Refused(next) && next.EraseForgotten(), $"after {name}, the next start erases the ID and resumes nothing");
+                    return;
+                }
+                bool erased = finish == "a retry" ? registry.EraseForgotten() : registry.CloseAll() is { Erased: true };
+                Check(erased && !Readable(path, conversation), $"after {name}, {finish} erases the ID once nobody reads the file");
+            });
+    // A caller repeats the call until the ID is erased. Only the first call ended anything.
+    foreach (var (name, state, end) in new (string, SessionState, Func<SessionRegistry, Guid, SessionsEnded>)[]
+    {
+        ("closing", SessionState.Closed, (r, id) => r.Close(id)), ("closing all", SessionState.Closed, (r, _) => r.CloseAll()),
+        ("revoking", SessionState.Revoked, (r, id) => r.Revoke(id)), ("revoking the account", SessionState.Revoked, (r, _) => r.RevokeAccount(binding.ProviderAccountRef)),
+    })
+        Section("counted once: " + name, () =>
+        {
+            string path = Path.Combine(root, Guid.NewGuid().ToString("N") + ".db"), conversation = Guid.NewGuid().ToString("D");
+            using var registry = SessionRegistry.Open(path, clock);
+            Guid id = registry.OpenSession(binding, policy), turn = Guid.NewGuid();
+            registry.BeginTurn(id, binding, turn);
+            registry.CompleteTurn(id, turn, TurnEnding.Success, conversation);
+            var reader = Reading(path);
+            SessionsEnded first = end(registry, id), again = end(registry, id);
+            reader();
+            var last = end(registry, id);
+            Check(first == new SessionsEnded(1, false) && again == new SessionsEnded(0, false) && last == new SessionsEnded(0, true) && !Readable(path, conversation) &&
+                registry.Find(id)?.State == state, $"{name} again counts no session, and still erases the ID once it can");
+
+            var open = registry.OpenSession(binding, policy);
+            var closed = registry.OpenSession(binding, policy);
+            registry.Close(closed);
+            var ended = end(registry, name == "closing" ? open : closed);
+            Check(ended == new SessionsEnded(name == "revoking" ? 0 : 1, true) &&
+                registry.Find(closed)?.State == state, $"{name} does not count a session that was closed before" + (state == SessionState.Revoked ? ", but revokes it" : ""));
+        });
+    Section("a locked file", () =>
+    {
+        string path = Path.Combine(root, "locked.db");
+        using var registry = SessionRegistry.Open(path, clock);
+        var id = registry.OpenSession(binding, policy);
+        using var other = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
+        other.Open();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        using (other.BeginTransaction())
+        {
+            bool refused = false;
+            try { registry.Close(id); } catch (SqliteException e) { refused = e.SqliteErrorCode == 5; }
+            Check(refused && watch.Elapsed < TimeSpan.FromSeconds(15) && registry.Find(id) is { State: SessionState.Active }, "an ending that another writer blocks gives up after a short wait and ends nothing");
+        }
+        Check(registry.Close(id) == new SessionsEnded(1, true), "it ends the session once the file is free");
+    });
+    Section("erase fails", () =>
+    {
+        // Any other failure of the checkpoint, here a statement still open on the registry's own connection, is reported the same way.
+        string path = Path.Combine(root, "erase-fails.db"), conversation = Guid.NewGuid().ToString("D");
+        using var registry = SessionRegistry.Open(path, clock);
+        Guid id = registry.OpenSession(binding, policy), turn = Guid.NewGuid();
+        registry.BeginTurn(id, binding, turn);
+        registry.CompleteTurn(id, turn, TurnEnding.Success, conversation);
+        var own = (SqliteConnection)typeof(SessionRegistry).GetField("connection", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(registry)!;
+        own.DefaultTimeout = 1;
+        using (var query = own.CreateCommand())
+        {
+            query.CommandText = "SELECT key FROM meta";
+            using var row = query.ExecuteReader();
+            Check(row.Read() && registry.Close(id) == new SessionsEnded(1, false) && registry.Find(id) is { State: SessionState.Closed },
+                "an ending whose erasure fails still ends the session and says so");
+        }
+        Check(registry.Close(id) is { Erased: true } && !Readable(path, conversation), "the next ending erases it");
+    });
 
     Section("S1", () =>
     {

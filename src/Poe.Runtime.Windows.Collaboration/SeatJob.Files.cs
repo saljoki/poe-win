@@ -147,7 +147,7 @@ internal static partial class SeatJob
             catch{handle.Dispose();throw;}
         }
 
-        internal void Remove()=>RemoveScratch(Path,CheckOriginal);
+        internal Task RemoveAsync()=>SeatEnding.RemoveAsync(()=>RemoveScratch(Path,CheckOriginal));
         public void Dispose()=>original.Dispose();
     }
 
@@ -173,10 +173,19 @@ internal static partial class SeatJob
         // itself, and unlink by handle. Even a read-only hard link is removed without changing
         // the attributes of the underlying file or traversing a junction.
         int count=0;
+        // Windows removes a read-only entry this way only through a handle that may also write attributes ([MS-FSA] 2.1.5.15.4).
+        // An entry whose own rules refuse that right is still opened as before.
+        static SafeFileHandle OpenEntry(string entry)
+        {
+            var handle=CreateFileW(entry,0x10180,(uint)FileShare.Read,0,3,0x02200000,0);
+            if(!handle.IsInvalid || Marshal.GetLastPInvokeError()!=5)return handle;
+            handle.Dispose();
+            return CreateFileW(entry,0x10080,(uint)FileShare.Read,0,3,0x02200000,0);
+        }
         void RemoveEntry(string entry,int depth)
         {
             if(depth>64 || ++count>16384)throw new IOException("Scratch exceeds cleanup budget");
-            using var handle=CreateFileW(entry,0x10080,(uint)FileShare.Read,0,3,0x02200000,0);
+            using var handle=OpenEntry(entry);
             Require(!handle.IsInvalid,"open cleanup entry");
             if(depth==0)checkOriginal(handle);
             Require(GetFileInformationByHandleEx(handle,9,out var info,Marshal.SizeOf<FileTag>()),"inspect cleanup entry");

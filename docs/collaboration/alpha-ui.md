@@ -174,8 +174,8 @@ reasons, the release guards and their order, replay and conflict, a failure afte
 releases that survive a restart.
 
 The hold routes have a contract sample, `tests/Poe.Collaboration.Web.Tests/fixtures/account-holds.json`. It holds the
-real route's JSON from the `--alpha-holds` integration run: list, release, refusal and stale cases. That run fails if
-the route's property names, value kinds, status or codes drift from the sample, and `alpha.test.mjs` fails if the
+real route's JSON from the `--alpha-holds` integration run: list, release, refusal and stale cases, and an account of
+every provider the runtime knows. That run fails if the route's property names, value kinds, status or codes drift from the sample, and `alpha.test.mjs` fails if the
 dashboard's validators stop accepting it. After a reviewed contract change, regenerate it with
 `POE_ALPHA_HOLD_SAMPLE=<file> dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --alpha-holds`. `alpha-host-browser.cjs` drives the real
 host over mTLS. It fails if the dashboard does not discover the alpha routes. `ALPHA_CONTROLS=1` requires steering,
