@@ -70,7 +70,7 @@ The host-owned references (`GrokApprovals.Current`, changed only by a reviewed c
 | --- | --- |
 | Owner decision | `https://github.com/saljoki/poe-win/issues/114#issuecomment-7508029456`, 2026-12-08T06:17:32Z |
 | C28 policy | `https://github.com/saljoki/poe-win/pull/136#pullrequestreview-6222226234` (approved at `c676935`) |
-| C27 seat runtime | none reviewed. `NativeSeats.Grok` composes the adapter and the durable usage hold, and refuses every turn (below). The contained launcher exists for the drill's stand-in only: [windows-runtime.md](windows-runtime.md#grok-and-antigravity-seats-114-164) |
+| C27 seat runtime | none reviewed. `NativeSeats.Grok` composes the adapter and the durable usage hold, and refuses every turn (below). The contained launcher exists for the drill's stand-in only: [windows-runtime.md](windows-runtime.md#grok-and-antigravity-seats-114-164). The Alpha host runs that stand-in in a [three-provider room](alpha-host.md#native-seat-composition), in tests only |
 
 Each review must match its own role exactly; one review never satisfies both roles. With no C27 review, containment stays off. With no reviewed client pin, `VerifiedClientVersion` stays null. **So the native route stays off** until both exist. The decision still allows no bypass: no credential extraction, browser automation or unofficial auth.
 

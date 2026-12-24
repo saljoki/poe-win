@@ -93,10 +93,10 @@ public static class NativeSeats
         return new UnlaunchedSeat(registration.AgentId, file.Key, adapter, adapter.Refusal);
     }
 
-    static AgentRegistration Registration(WindowsSeat seat) => new(seat.AgentId, seat.ProviderId, seat.ModelId,
+    internal static AgentRegistration Registration(WindowsSeat seat) => new(seat.AgentId, seat.ProviderId, seat.ModelId,
         [Capability.StructuredResponse], "native." + seat.FamilyName, true, Entitlement.Permitted);
 
-    static NativeSeatProvider Provider(NativeFamily family) => family switch {
+    internal static NativeSeatProvider Provider(NativeFamily family) => family switch {
         NativeFamily.Claude => NativeSeatProvider.Claude, NativeFamily.Codex => NativeSeatProvider.Codex,
         _ => throw new ArgumentOutOfRangeException(nameof(family))
     };

@@ -14,7 +14,7 @@ using Poe.Runtime.Windows.Collaboration;
 using Poe.Usage;
 using PoeWin;
 
-internal static class AlphaHostNativeChecks
+internal static partial class AlphaHostNativeChecks
 {
     const string HostSid = "S-1-5-21-100-200-300-1000";
     const string Install = @"C:\Fixture\PoeWin";
@@ -28,6 +28,7 @@ internal static class AlphaHostNativeChecks
         string data = Integration.PrivateDirectory(), directory = Integration.PrivateDirectory();
         try { await RunAsync(server, peer, data, directory); }
         finally { Directory.Delete(data, true); Directory.Delete(directory, true); }
+        await RunThreeProvidersAsync(server, peer);
     }
 
     static async Task RunAsync(X509Certificate2 server, X509Certificate2 peer, string data, string directory)
@@ -317,6 +318,8 @@ internal static class AlphaHostNativeChecks
                 Interlocked.CompareExchange(ref turnTimer, timer, null);
             return timer;
         }
+
+        internal void Advance(TimeSpan by) => Interlocked.Add(ref utcTicks, by.Ticks);
 
         internal void ExpireTurn(DateTimeOffset deadline)
         {
