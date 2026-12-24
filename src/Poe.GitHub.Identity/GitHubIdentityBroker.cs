@@ -400,8 +400,16 @@ public sealed class GitHubIdentityBroker : IDisposable
         return Answer(await CheckHeadAsync(agent, Settle(store!.Get(id)!, effect), token).ConfigureAwait(false));
     }
 
-    // An operation already on record: its result, or for one without a result, what GitHub shows.
+    // An operation already on record, unless the agent was revoked while GitHub was asked. What was found stays recorded.
     async Task<BrokerResult<OperationReceipt>> SettledAsync(Enrolment agent, StoredOperation op, CancellationToken cancellation)
+    {
+        var answer = await FoundAsync(agent, op, cancellation).ConfigureAwait(false);
+        NotRevoked(agent.AgentId);
+        return answer;
+    }
+
+    // Its result, or for an operation without one, what GitHub shows.
+    async Task<BrokerResult<OperationReceipt>> FoundAsync(Enrolment agent, StoredOperation op, CancellationToken cancellation)
     {
         if (op.State == OperationState.Done) return Answer(await CheckHeadAsync(agent, op, null).ConfigureAwait(false));
         if (op.State is not (OperationState.Intended or OperationState.Unknown)) return Answer(op);
@@ -524,7 +532,7 @@ public sealed class GitHubIdentityBroker : IDisposable
         };
     }
 
-    // Asked again after the wait for the agent's turn. An agent enrolled again meanwhile may go on: its old writes are still
+    // Asked again after each wait: for the agent's turn and for GitHub. An agent enrolled again meanwhile may go on: its old writes are still
     // its own, and a new one needs an assignment for the new enrolment.
     void NotRevoked(Guid agent)
     {

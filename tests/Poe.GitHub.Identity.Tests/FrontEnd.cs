@@ -647,6 +647,28 @@ internal static class FrontEnd
             That(queued.GitHub.Calls == asked && queued.GitHub.Writes.Length == 2, "a waiting call of a revoked agent reached GitHub");
         }
 
+        // Nor is what a look-up finds, if the agent is revoked while GitHub is asked. It is still recorded.
+        foreach (string tool in new[] { "github_check_operation", "github_comment" })
+        {
+            using var asking = new World();
+            await using var agent = await Session.OpenAsync(asking, Codex, asking.Assign(asking.Builder()));
+            asking.GitHub.After = (seen, _) => seen is { Method: "POST", App: not null } ? throw new HttpRequestException("reset") : Task.FromResult<HttpResponseMessage?>(null);
+            string lost = (await agent.CallAsync(Codes.OperationUnknown, BrokerStatus.Unknown, "github_comment", ("on", "issue"), ("text", "lost")))!["operationId"]!.GetValue<string>();
+            asking.GitHub.After = (seen, _) =>
+            {
+                if (seen.Method != "GET" || !seen.Path.Contains("/comments", StringComparison.Ordinal)) return Task.FromResult<HttpResponseMessage?>(null);
+                asking.GitHub.After = null;
+                Code(asking.Broker.Revoke(Owner, Codex.ActorId).Code);
+                return Task.FromResult<HttpResponseMessage?>(null);
+            };
+            That(await (tool == "github_comment" ? agent.CallAsync(Codes.Revoked, BrokerStatus.Refused, tool, ("on", "issue"), ("text", "lost"))
+                : agent.CallAsync(Codes.Revoked, BrokerStatus.Refused, tool, ("operationId", lost))) is null && asking.GitHub.After is null, tool + " answered a revoked agent");
+            Done(asking.Broker.Enrol(Owner, asking.Enrolment(Codex, asking.CodexApp, AgentRoles.Builder, revision: 2)));
+            int asked = asking.GitHub.Calls;
+            await agent.DoneAsync("github_check_operation", ("operationId", lost));
+            That(asking.GitHub.Calls == asked && asking.GitHub.Writes.Length == 1, "what the look-up found was not recorded");
+        }
+
         using var late = new World();
         late.Pull();
         await using var expiring = await Session.OpenAsync(late, Claude, late.Assign(late.Reviewer(40, life: TimeSpan.FromMinutes(5))));

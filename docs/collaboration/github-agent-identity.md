@@ -72,7 +72,7 @@ Real use needs all of this first:
 - The same request is not posted twice. The answer is then the earlier result, with a `note` that says so. To say the same thing again in the same place, the agent has to word it differently.
 - Text from GitHub comes back under `untrusted`, with a note that it is data. Hidden characters are removed, and a text that looks like it holds a credential is withheld. A text over 32,832 characters is cut, and `textCut` is then `true` for that pull request or review. The longest review an agent can submit fits whole.
 - Reviews stop at 64 Ki characters in all: the newest are kept, and `olderReviewsLeftOut` counts the rest.
-- When the assignment ends, an open session lists no tools, and reads and new writes are refused with the broker's code. That includes a read that was under way: what it found is not handed over. The agent can still look up what it already wrote. A revoked agent cannot do that either, even if it asked before the revocation and was waiting for another write of its own. Only a look-up that is already asking GitHub is still answered.
+- When the assignment ends, an open session lists no tools, and reads and new writes are refused with the broker's code. That includes a read that was under way: what it found is not handed over. The agent can still look up what it already wrote. A revoked agent cannot do that either, even if it asked before the revocation and its look-up was still waiting or under way.
 - Recording evidence for the report is the host's job, so agents have no tool for it.
 
 ## What it refuses
