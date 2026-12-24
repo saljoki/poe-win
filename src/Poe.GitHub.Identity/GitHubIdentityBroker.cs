@@ -194,6 +194,7 @@ public sealed class GitHubIdentityBroker : IDisposable
             await gate.WaitAsync(cancellation).ConfigureAwait(false);
             try
             {
+                NotRevoked(enrolment.AgentId);
                 if (operationId is null || store!.Get(operationId) is not { } op || op.AgentId != enrolment.AgentId ||
                     assignmentId is { } only && op.AssignmentId != only) throw new Refusal(Codes.OperationUnknownId);
                 return await SettledAsync(enrolment, op, cancellation).ConfigureAwait(false);
@@ -281,6 +282,7 @@ public sealed class GitHubIdentityBroker : IDisposable
             await gate.WaitAsync(cancellation).ConfigureAwait(false);
             try
             {
+                NotRevoked(enrolment.AgentId);
                 var assignment = Given(enrolment, wanted, approvalDigest);
                 var operation = describe(assignment, enrolment);
                 string id = operation.Id(wanted);
@@ -520,6 +522,13 @@ public sealed class GitHubIdentityBroker : IDisposable
             OperationState.Intended or OperationState.Unknown => new(BrokerStatus.Unknown, Codes.OperationUnknown, receipt, retryAfter),
             _ => new(BrokerStatus.Refused, op.Code, receipt, retryAfter)
         };
+    }
+
+    // Asked again after the wait for the agent's turn. An agent enrolled again meanwhile may go on: its old writes are still
+    // its own, and a new one needs an assignment for the new enrolment.
+    void NotRevoked(Guid agent)
+    {
+        if (store!.Current(agent) is not { Revoked: false }) throw new Refusal(Codes.Revoked);
     }
 
     SemaphoreSlim Writer(Guid agent) => writers.GetOrAdd(agent, _ => new(1, 1));

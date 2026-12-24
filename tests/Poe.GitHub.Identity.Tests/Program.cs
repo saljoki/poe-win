@@ -473,7 +473,7 @@ static async Task RevocationStopsAnAgentAtOnce()
     int sent = queued.GitHub.Calls;
     release.SetResult();
     Done(await first);
-    Code(await second, Codes.OperationUnknown, BrokerStatus.Unknown);
+    Code(await second, Codes.Revoked);
     That(queued.GitHub.Calls == sent, "a revoked agent's waiting call reached GitHub");
     // And while the last read before a write was running.
     using var closer = new World();
@@ -1579,6 +1579,41 @@ static async Task RateLimitsHoldTheAgentWithoutRetry()
     int before = plain.GitHub.Calls;
     Code(await plain.Comment(job, "hello"), Codes.Forbidden);
     That(plain.GitHub.Calls == before + 2, "a plain 403 is a refusal, not a limit");
+
+    // Two requests are under way when the limits come. The later time stands, whichever answer is last.
+    foreach (bool longFirst in new[] { true, false })
+    {
+        using var crossed = new World();
+        crossed.Pull();
+        var now = crossed.Clock.GetUtcNow();
+        DateTimeOffset soon = now.AddSeconds(5), late = now.AddMinutes(20);
+        HttpResponseMessage Soon() => FakeGitHub.Respond(429, "{}", ("Retry-After", "5"));
+        HttpResponseMessage Late() => FakeGitHub.Respond(403, "{}", ("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", reset.ToString()));
+        var answers = new List<TaskCompletionSource<HttpResponseMessage?>>();
+        var both = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        crossed.GitHub.Before = (seen, _) =>
+        {
+            if (!seen.Path.EndsWith("/pulls/40", StringComparison.Ordinal)) return Task.FromResult<HttpResponseMessage?>(null);
+            var answer = new TaskCompletionSource<HttpResponseMessage?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (answers) { answers.Add(answer); if (answers.Count == 2) both.SetResult(); }
+            return answer.Task;
+        };
+        Task<BrokerResult<PullRequestView>> one = crossed.Broker.ReadPullRequestAsync(Codex, 40), two = crossed.Broker.ReadPullRequestAsync(Codex, 40);
+        await both.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        answers[0].SetResult(longFirst ? Late() : Soon());
+        var first = await Task.WhenAny(one, two).WaitAsync(TimeSpan.FromSeconds(30));
+        answers[1].SetResult(longFirst ? Soon() : Late());
+        var second = await (first == one ? two : one).WaitAsync(TimeSpan.FromSeconds(30));
+        Code(await first, Codes.RateLimited);
+        Code(second, Codes.RateLimited);
+        That((await first).RetryAfterUtc == (longFirst ? late : soon) && second.RetryAfterUtc == late, $"long first {longFirst}: told {(await first).RetryAfterUtc:O}, then {second.RetryAfterUtc:O}");
+        crossed.GitHub.Before = null;
+        int calls = crossed.GitHub.Calls;
+        crossed.Clock.Advance(TimeSpan.FromMinutes(2));
+        That((await crossed.Broker.ReadPullRequestAsync(Codex, 40)).RetryAfterUtc == late && crossed.GitHub.Calls == calls, $"long first {longFirst}: let through early");
+        crossed.Clock.Advance(TimeSpan.FromMinutes(18));
+        Done(await crossed.Broker.ReadPullRequestAsync(Codex, 40));
+    }
 }
 
 static async Task TheTransportStaysOnOneOriginAndBounded()

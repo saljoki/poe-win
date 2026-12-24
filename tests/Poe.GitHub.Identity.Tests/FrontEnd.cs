@@ -609,6 +609,44 @@ internal static class FrontEnd
             }
         static void Code(string code) => That(code == Codes.Ok, code);
 
+        // Nor is what the agent asks for while a write of its own is on the way and holds it up. Enrolled again in the
+        // meantime, it may still look up its old writes.
+        foreach (bool again in new[] { false, true })
+        {
+            using var queued = new World();
+            await using var agent = await Session.OpenAsync(queued, Codex, queued.Assign(queued.Builder()));
+            string done = (await agent.DoneAsync("github_comment", ("on", "issue"), ("text", "done")))["operationId"]!.GetValue<string>();
+            queued.GitHub.Before = (seen, _) => seen is { Method: "POST", App: not null } ? throw new HttpRequestException("reset") : Task.FromResult<HttpResponseMessage?>(null);
+            string lost = (await agent.CallAsync(Codes.OperationUnknown, BrokerStatus.Unknown, "github_comment", ("on", "issue"), ("text", "lost")))!["operationId"]!.GetValue<string>();
+            TaskCompletionSource sending = new(TaskCreationOptions.RunContinuationsAsynchronously), release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            queued.GitHub.Before = async (seen, _) =>
+            {
+                if (seen is { Method: "POST", App: not null }) { sending.TrySetResult(); await release.Task; }
+                return null;
+            };
+            static string Call(int id, string tool, string arguments) =>
+                $$$"""{"jsonrpc":"2.0","id":{{{id}}},"method":"tools/call","params":{"name":"{{{tool}}}","arguments":{{{arguments}}}}}""" + "\n";
+            await agent.SendAsync(Call(601, "github_comment", """{"on":"issue","text":"held"}"""));
+            await sending.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            await agent.SendAsync(Call(602, "github_check_operation", $$"""{"operationId":"{{done}}"}""") + Call(603, "github_check_operation", $$"""{"operationId":"{{lost}}"}""") +
+                Call(604, "github_comment", """{"on":"issue","text":"done"}"""));
+            await agent.AskAsync("ping");       // by now all three wait
+            Done(queued.Broker.Revoke(Owner, Codex.ActorId));
+            if (again) Done(queued.Broker.Enrol(Owner, queued.Enrolment(Codex, queued.CodexApp, AgentRoles.Builder, revision: 2)));
+            int asked = queued.GitHub.Calls;
+            release.SetResult();
+            var answers = new SortedDictionary<int, string>();
+            for (int i = 0; i < 4; i++)
+            {
+                var reply = (await agent.ReceiveAsync())!;
+                var body = JsonNode.Parse(reply["result"]!["content"]![0]!["text"]!.GetValue<string>())!;
+                answers.Add(reply["id"]!.GetValue<int>(), body["code"]!.GetValue<string>() + (body["result"] is null ? "" : " with a result"));
+            }
+            That(answers.Values.SequenceEqual(again ? ["ok with a result", "ok with a result", "operation.unknown with a result", "ok with a result"]
+                : ["ok with a result", Codes.Revoked, Codes.Revoked, Codes.Revoked]), $"enrolled again {again}: {string.Join(", ", answers)}");
+            That(queued.GitHub.Calls == asked && queued.GitHub.Writes.Length == 2, "a waiting call of a revoked agent reached GitHub");
+        }
+
         using var late = new World();
         late.Pull();
         await using var expiring = await Session.OpenAsync(late, Claude, late.Assign(late.Reviewer(40, life: TimeSpan.FromMinutes(5))));
@@ -705,10 +743,10 @@ internal static class FrontEnd
         That(world.GitHub.Writes.Length == 4, "a write was not on record");
     }
 
-    // A real pipe, as the host would use. Closing it is how the host ends a session, whatever the session is doing.
+    // A real pipe, as the host would use. Closing or disconnecting it is how the host ends a session, whatever the session is doing.
     public static async Task TheHostMayCloseTheStreamAtAnyTime()
     {
-        foreach (string point in new[] { "idle", "reading", "writing", "cancelled" })
+        foreach (string point in new[] { "idle", "reading", "writing", "disconnected", "cancelled" })
         {
             using var world = new World();
             var work = world.Assign(world.Builder());
@@ -732,7 +770,9 @@ internal static class FrontEnd
                 await client.SendAsync("""{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"github_claim","arguments":{}}}""" + "\n");
                 await waiting.Task.WaitAsync(TimeSpan.FromSeconds(30));
             }
-            if (point == "cancelled") await stop.CancelAsync(); else await host.DisposeAsync();
+            if (point == "cancelled") await stop.CancelAsync();
+            else if (point == "disconnected") host.Disconnect();
+            else await host.DisposeAsync();
             That(point == "idle" || !serving.IsCompleted, point + ": the session ended while its call ran");
             release.SetResult();
             bool cancelled = false;
@@ -747,7 +787,7 @@ internal static class FrontEnd
     }
 
     // Tools and a stream that do as a test tells them.
-    sealed class Stub(Func<CancellationToken, Task<McpReply>> call) : IMcpTools
+    sealed class Stub(Func<CancellationToken, Task<McpReply>> call, Action? audit = null) : IMcpTools
     {
         public string ServerName => "stub";
         public int MaxFrameBytes => 4096;
@@ -755,7 +795,7 @@ internal static class FrontEnd
         public Task<IReadOnlyList<McpTool>> ListAsync(CancellationToken cancellation) => Task.FromResult<IReadOnlyList<McpTool>>([]);
         public bool Has(string tool) => true;
         public Func<CancellationToken, Task<McpReply>> Bind(string tool, JsonElement? arguments) => call;
-        public void Audit(string tool, string code) { }
+        public void Audit(string tool, string code) => audit?.Invoke();
     }
 
     sealed class Odd(Func<Task> use) : MemoryStream
@@ -776,7 +816,8 @@ internal static class FrontEnd
     // Only the stream can say that the other end has gone. The same exception out of a tool is a fault, and the host hears of it.
     public static async Task AFaultIsNotTakenForAnEnding()
     {
-        Exception[] endings = [new IOException("x"), new ObjectDisposedException("x"), new OperationCanceledException("x")];
+        // The last is what a pipe throws after the host has called Disconnect.
+        Exception[] endings = [new IOException("x"), new ObjectDisposedException("x"), new OperationCanceledException("x"), new InvalidOperationException("x")];
         var limit = TimeSpan.FromSeconds(30);
         foreach (var fault in new[] { endings[0], endings[2], new NotSupportedException("x") })
         {
@@ -790,6 +831,10 @@ internal static class FrontEnd
             release.SetResult(new("", false));
             That(await CaughtAsync(serving) == fault, "the host does not hear of " + fault.GetType().Name);
         }
+        // McpPeer answers some of them itself when a call throws them. Out of the audit every one gets through.
+        foreach (var fault in endings)
+            That(await CaughtAsync(GitHubAgentTools.ServeAsync(new Stub(null!, () => throw fault), new MemoryStream("{}\n"u8.ToArray()), new MemoryStream(), default)) == fault,
+                "taken for an ending: " + fault.GetType().Name);
         foreach (var ending in endings)
         {
             That(await CaughtAsync(GitHubAgentTools.ServeAsync(new Stub(null!), new Odd(() => Task.FromException(ending)), new MemoryStream(), default)) is null, "input: " + ending.GetType().Name);

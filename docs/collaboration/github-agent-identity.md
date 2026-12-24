@@ -67,12 +67,12 @@ Real use needs all of this first:
 - Messages follow the MCP stdio framing, one JSON message to a line, up to 256 KiB. A longer one ends the session. So does the 5,000th message, and the host decides whether to open another session.
 - Up to 32 calls run at once, and answers come in the order the calls finish. The broker still makes an agent's writes one after another.
 - A cancelled call gets no answer. Cancelling stops a write that has not been sent yet. One that is on its way is finished and recorded. An agent that wants it after all makes the same request again: that posts it if it was never sent, and otherwise returns the earlier result.
-- Either end may close the stream at any time. Calls that are running then finish first, so an agent that hangs up during a write does not undo it: the same request in the next session returns the recorded result.
-- `ServeAsync` returns normally when the stream is closed, and throws `OperationCanceledException` when the host cancels it. Any other exception is a fault for the host to log.
+- Either end may close the stream at any time, and the host may also disconnect its pipe. Calls that are running then finish first, so an agent that hangs up during a write does not undo it: the same request in the next session returns the recorded result.
+- `ServeAsync` returns normally when the stream is closed or disconnected, and throws `OperationCanceledException` when the host cancels it. Any other exception is a fault for the host to log. A pipe that nobody has connected to yet counts as closed, so the host waits for the connection first.
 - The same request is not posted twice. The answer is then the earlier result, with a `note` that says so. To say the same thing again in the same place, the agent has to word it differently.
 - Text from GitHub comes back under `untrusted`, with a note that it is data. Hidden characters are removed, and a text that looks like it holds a credential is withheld. A text over 32,832 characters is cut, and `textCut` is then `true` for that pull request or review. The longest review an agent can submit fits whole.
 - Reviews stop at 64 Ki characters in all: the newest are kept, and `olderReviewsLeftOut` counts the rest.
-- When the assignment ends, an open session lists no tools, and reads and new writes are refused with the broker's code. That includes a read that was under way: what it found is not handed over. The agent can still look up what it already wrote. A revoked agent cannot do that either.
+- When the assignment ends, an open session lists no tools, and reads and new writes are refused with the broker's code. That includes a read that was under way: what it found is not handed over. The agent can still look up what it already wrote. A revoked agent cannot do that either, even if it asked before the revocation and was waiting for another write of its own. Only a look-up that is already asking GitHub is still answered.
 - Recording evidence for the report is the host's job, so agents have no tool for it.
 
 ## What it refuses
@@ -101,7 +101,7 @@ A review is stricter: an agent gives one verdict on a commit, whichever assignme
 
 A lost draft is looked for by its branch, whatever base it has by then. If the base was changed, or a review has no time of submission, the result is `effect.mismatch`. Nothing is sent again, under any assignment, until you have looked at it and called `ClearMismatch` with the operation's id. That does not apply to a review, which needs a new commit.
 
-A rate limit stops that agent until the time GitHub gives, up to an hour, or for a minute if it gives none. Nothing is retried. [GitHub's rate limit rules](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api?apiVersion=2022-11-28)
+A rate limit stops that agent until the time GitHub gives, up to an hour, or for a minute if it gives none. If GitHub gives several times, the latest counts. Nothing is retried. [GitHub's rate limit rules](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api?apiVersion=2022-11-28)
 
 ## Owner setup
 

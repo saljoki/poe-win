@@ -252,6 +252,8 @@ public sealed class GitHubAgentTools : IMcpTools
         }
 
         // What a stream throws once either end has closed it, or its use was cancelled. Which one depends on the platform.
-        static bool Closed(Exception e) => e is IOException or ObjectDisposedException or OperationCanceledException;
+        // InvalidOperationException is a pipe that the host has disconnected, or as ObjectDisposedException one it has closed.
+        // Only for what the stream itself throws: out of the tools, each of these is a fault.
+        static bool Closed(Exception e) => e is IOException or InvalidOperationException or OperationCanceledException;
     }
 }
