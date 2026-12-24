@@ -45,6 +45,15 @@ static EngineeringWorkflowCoordinator OpenCoordinator(string path, InMemoryWorkt
         new EngineeringFeatureOptions(Enabled: true, OwnerActorIds: FixtureOwners()), new MutableTimeProvider(FixedNow()),
         new FileEngineeringWorkflowStateStore(path));
 
+static async Task ReleasedAsync(string path)
+{
+    for (int tries = 200; ; tries--)
+    {
+        try { using var file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None); return; }
+        catch (IOException) when (tries > 0) { await Task.Delay(50); }
+    }
+}
+
 static async Task CrossProcessOwnerAsync()
 {
     var id = Guid.NewGuid();
@@ -81,6 +90,8 @@ static async Task CrossProcessOwnerAsync()
             await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
         }
         var interrupted = store.Load()!;
+        // On Windows the lease can stay open for a moment after its process has ended, and recovery then takes the owner for alive.
+        await ReleasedAsync($"{path}.{interrupted.Plans.Single().PlanId:N}.lease");
         _ = Rig(store, EngineeringFeatureOptions.Default);
         Assert(store.Load()!.Version == interrupted.Version && store.Load()!.Plans.Single().QueueingInFlight,
             "disabled startup cannot recover a journal");
