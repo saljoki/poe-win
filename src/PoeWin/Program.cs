@@ -760,7 +760,8 @@ internal static class RoomsPilot
         }
         if (options.Features?.ProjectMemory == true)
         {
-            builder.Services.AddSingleton(_ => new ProjectMemoryRetention(memoryOperations ?? ProjectMemoryOperations.AzureVm));
+            builder.Services.AddSingleton(sp => new ProjectMemoryRetention(memoryOperations ?? ProjectMemoryOperations.AzureVm,
+                sp.GetRequiredService<ILogger<ProjectMemoryRetention>>(), TimeProvider.System));
             builder.Services.AddHostedService(sp => sp.GetRequiredService<ProjectMemoryRetention>());
         }
         SyntheticWorkspace? workspace = null;

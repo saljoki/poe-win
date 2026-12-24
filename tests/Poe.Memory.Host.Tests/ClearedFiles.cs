@@ -1,5 +1,6 @@
 using System.Text;
 using Microsoft.Data.Sqlite;
+using Poe.Memory;
 using Poe.Memory.Host;
 
 // #116: after a stop, neither store file still holds a retired note: its excerpt in the content file, or the project the
@@ -52,5 +53,154 @@ internal static class ClearedFiles
             using var again = f.Start(f.Source);
             check(f.Recall(again).Items.Count == 0 && again.Export(f.Session).Length == 1, "the cleared pair reopens with the other note, and the deleted one stays retired");
         }
+        foreach (string how in new[] { "deletion", "replacement", "explicit sweep", "midnight sweep", "sweep at a start", "restore" }) Wiped(check, how);
+        OutsideATurn(check);
+        RefusedWipe(check);
+        UnpublishedDeletion(check);
+        FailedSweep(check);
+    }
+
+    // Seventeen notes of alike words. The search index marks where its pages begin with some of them, and the sixth note
+    // owns one of those, so an ordinary deletion alone leaves that word in the content file.
+    sealed class Alike : IDisposable
+    {
+        internal readonly Fixture F = new();
+        internal readonly MemoryRevision[] Sources;
+        readonly Candidate[] notes;
+        internal Candidate Gone => notes[6];
+        internal string Content => Path.Combine(F.DirectoryPath, MemoryDirectory.Database);
+
+        internal Alike()
+        {
+            var observed = Enumerable.Range(0, 17).Select(n => F.Source with
+            {
+                Message = F.Source.Message with { MessageId = Guid.NewGuid(), Sequence = n + 2, Content = string.Join(' ', Enumerable.Range(0, 200).Select(i => $"salary{n + 17 * i:00000}")) }
+            }).ToArray();
+            notes = [.. observed.Select((o, n) => F.Candidate with
+            {
+                Note = Guid.NewGuid(), Source = o.Message.MessageId, Excerpt = o.Message.Content, RetainUntil = n == 6 ? F.Candidate.ValidUntil : F.Candidate.RetainUntil
+            })];
+            Sources = [F.Source, .. observed];
+            using var host = Start();
+            foreach (var note in notes) F.Publish(host, note);
+        }
+
+        internal ProjectMemoryHost Start() => F.Start(Sources);
+        // Every file in the content directory, also while the host has it open.
+        internal bool Holds() => Directory.GetFiles(F.DirectoryPath).Where(f => !f.EndsWith(".lock", StringComparison.Ordinal)).Any(f =>
+        {
+            using var file = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var bytes = new byte[file.Length];
+            file.ReadExactly(bytes);
+            var text = Encoding.Latin1.GetString(bytes);
+            return Gone.Excerpt.Split(' ').Any(word => text.Contains(word, StringComparison.Ordinal));
+        });
+        public void Dispose() => F.Dispose();
+    }
+
+    static void Wiped(Action<bool, string> check, string how)
+    {
+        using var a = new Alike();
+        using var backup = new Fixture();
+        RestoreControls.CopyClosed(a.F.DirectoryPath, backup.DirectoryPath);
+        var host = a.Start();
+        try
+        {
+            check(a.Holds() && host.ForgottenTextErased, "a live note is in the content file before its " + how);
+            if (how is "deletion" or "restore") host.Delete(a.F.Session, a.Gone.Note, 1);
+            if (how == "replacement") a.F.Publish(host, a.Gone with { Source = a.F.Candidate.Source, Excerpt = a.F.Candidate.Excerpt, ExpectedVersion = 1 });
+            if (how.Contains("sweep", StringComparison.Ordinal)) a.F.Clock.Now = a.F.Clock.Now.AddDays(5);
+            if (how == "explicit sweep") host.ExpireRetainedNotes();
+            if (how == "midnight sweep") a.F.Clock.Timer!.FireQueued();
+            if (how is "sweep at a start" or "restore")
+            {
+                host.Dispose();
+                if (how == "restore")
+                {
+                    foreach (var file in Directory.GetFiles(a.F.DirectoryPath)) File.Delete(file);
+                    RestoreControls.CopyClosed(backup.DirectoryPath, a.F.DirectoryPath);
+                }
+                check(a.Holds(), "the content file holds the note again before the " + how);
+                host = a.Start();
+            }
+            check(!a.Holds() && host.ForgottenTextErased && host.Export(a.F.Session).Length == (how == "replacement" ? 17 : 16),
+                "no word of a note stays in the content folder after its " + how + ", and the other notes stay");
+        }
+        finally { host.Dispose(); }
+        using var again = a.Start();
+        check(again.Export(a.F.Session).Length == (how == "replacement" ? 17 : 16), "the control file and the witness accept the wiped file after a " + how);
+    }
+
+    // The first use on a later day removes the notes that are due. That use may be a turn, so the timer does the wipe.
+    static void OutsideATurn(Action<bool, string> check)
+    {
+        using var a = new Alike();
+        using var host = a.Start();
+        var timer = a.F.Clock.Timer!;
+        a.F.Clock.Now = a.F.Clock.Now.AddDays(5);
+        _ = a.F.Recall(host);
+        check(!host.ForgottenTextErased && timer.Due == TimeSpan.Zero, "a recall that sweeps leaves the wipe to the timer, at once");
+        timer.FireQueued();
+        check(host.ForgottenTextErased && !a.Holds() && timer.Due == TimeSpan.FromDays(1), "the timer wipes the file and waits for midnight again");
+    }
+
+    // SQLite cannot rewrite the file, here because of an index that it cannot sort.
+    static void RefusedWipe(Action<bool, string> check)
+    {
+        using var a = new Alike();
+        using var host = a.Start();
+        var timer = a.F.Clock.Timer!;
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = a.Content, Pooling = false }.ToString());
+        db.Open();
+        db.CreateCollation("ELSEWHERE", string.CompareOrdinal);
+        using var block = db.CreateCommand();
+        block.CommandText = "CREATE TABLE blocker(text TEXT); CREATE INDEX blocker_text ON blocker(text COLLATE ELSEWHERE)";
+        block.ExecuteNonQuery();
+        host.Delete(a.F.Session, a.Gone.Note, 1);
+        check(!host.ForgottenTextErased && !host.Completion.IsCompleted && host.Export(a.F.Session).Length == 16, "a refused wipe does not stop the host, and the host says so");
+        check(timer.Due == TimeSpan.FromHours(1), "a refused wipe is tried again after an hour");
+        a.F.Clock.Now = a.F.Clock.Now.AddHours(23.5);
+        timer.FireQueued();
+        check(!host.ForgottenTextErased && timer.Due == TimeSpan.FromMinutes(30), "a refused wipe does not put off the sweep at midnight");
+        block.CommandText = "DROP TABLE blocker";
+        block.ExecuteNonQuery();
+        timer.FireQueued();
+        check(host.ForgottenTextErased && !a.Holds() && timer.Due == TimeSpan.FromMinutes(30), "the next try wipes the file");
+    }
+
+    // The sweep rolls back whole. The host stops, so nothing claims that the text of the hidden note is erased.
+    static void FailedSweep(Action<bool, string> check)
+    {
+        using var a = new Alike();
+        void Raw(string sql) => ClearedFiles.Raw(a.Content, sql);
+        using (var host = a.Start())
+        {
+            a.F.Clock.Now = a.F.Clock.Now.AddDays(5);
+            check(!host.ForgottenTextErased, "a note past its retention day by the trusted clock counts as not erased before the sweep");
+            Raw("CREATE TRIGGER refuse_sweep BEFORE DELETE ON notes BEGIN SELECT RAISE(ABORT,'refused'); END");
+            a.F.Clock.Timer!.FireQueued();
+            check(host.Completion.IsFaulted && a.Holds(), "a sweep that fails stops the host with the text still in the file");
+            RetentionLifecycle.Refuses<ObjectDisposedException>(() => _ = host.ForgottenTextErased, check, "a host stopped by a failed sweep does not say that the text is erased");
+        }
+        RetentionLifecycle.Refuses<SqliteException>(() => a.Start().Dispose(), check, "a start whose sweep fails refuses");
+        Raw("DROP TRIGGER refuse_sweep");
+        using var next = a.Start();
+        check(next.ForgottenTextErased && !a.Holds() && next.Export(a.F.Session).Length == 16, "the next start that succeeds erases the text");
+    }
+
+    // The deletion is made and its checkpoint is not confirmed. The host stops, and nothing rewrites the file before the next start.
+    static void UnpublishedDeletion(Action<bool, string> check)
+    {
+        using var a = new Alike();
+        using (var host = a.Start())
+        {
+            a.F.Freshness.FailFinalize = true;
+            RetentionLifecycle.Refuses<IOException>(() => host.Delete(a.F.Session, a.Gone.Note, 1), check, "a deletion whose checkpoint is not confirmed is not acknowledged");
+            RetentionLifecycle.Refuses<ObjectDisposedException>(() => _ = host.ForgottenTextErased, check, "a stopped host does not say that the text is erased");
+        }
+        check(a.Holds(), "its text is still in the content file");
+        a.F.Freshness.FailFinalize = false;
+        using var next = a.Start();
+        check(next.ForgottenTextErased && !a.Holds() && next.Export(a.F.Session).Length == 16, "the next start confirms the deletion and then wipes the file");
     }
 }

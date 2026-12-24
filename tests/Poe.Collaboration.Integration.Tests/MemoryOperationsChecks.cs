@@ -4,9 +4,12 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using System.Threading.Channels;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Poe.Collaboration.Web;
 using Poe.Contracts;
 using Poe.Memory;
@@ -67,6 +70,40 @@ internal static partial class MemoryWitnessChecks
             public bool Change(TimeSpan dueTime, TimeSpan period) => !Disposed;
             public void Dispose() => Disposed = true;
             public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
+    }
+
+    sealed class WipeReports : ILoggerProvider, ILogger<ProjectMemoryRetention>
+    {
+        internal readonly Channel<string> Seen = Channel.CreateUnbounded<string>();
+        internal async Task<string> Next() => await Seen.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        public ILogger CreateLogger(string category) => this;
+        public IDisposable? BeginScope<T>(T state) where T : notnull => null;
+        public bool IsEnabled(LogLevel level) => true;
+        public void Log<T>(LogLevel level, EventId id, T state, Exception? exception, Func<T, Exception?, string> format)
+        {
+            if (level == LogLevel.Error && id.Id == 5131) Seen.Writer.TryWrite(format(state, exception));
+        }
+        public void Dispose() { }
+    }
+
+    // An hour passes when the check says so.
+    sealed class ReportHours : TimeProvider
+    {
+        readonly Channel<Action> waits = Channel.CreateUnbounded<Action>();
+        internal async Task Waiting() => await waits.Reader.WaitToReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        internal async Task Pass() => (await waits.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)))();
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            if (dueTime != ProjectMemoryRetention.ReportInterval) throw new InvalidOperationException("Unexpected report interval");
+            waits.Writer.TryWrite(() => callback(state));
+            return new Wait();
+        }
+        sealed class Wait : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+            public void Dispose() { }
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         }
     }
 
@@ -202,6 +239,43 @@ internal static partial class MemoryWitnessChecks
             else Check(completion.IsFaulted, "scheduled witness failure faults the existing mount");
             return result;
         }
+        // SQLite cannot rewrite the content file here, because of an index that it cannot sort.
+        async Task ReportOwedWipe(string contentDb)
+        {
+            using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = contentDb, Pooling = false }.ToString());
+            db.Open();
+            db.CreateCollation("ELSEWHERE", string.CompareOrdinal);
+            using var block = db.CreateCommand();
+            block.CommandText = "UPDATE wipe SET owed=1; CREATE TABLE blocker(text TEXT); CREATE INDEX blocker_text ON blocker(text COLLATE ELSEWHERE)";
+            block.ExecuteNonQuery();
+            var reports = new WipeReports();
+            await using (var app = await RoomsPilot.BuildAsync(config, server, Path.Combine(root, "data"), memoryOperations: operations))
+            {
+                app.Services.GetRequiredService<ILoggerFactory>().AddProvider(reports);
+                var composed = app.Services.GetRequiredService<ProjectMemoryRetention>();
+                await composed.StartAsync(default);
+                Check((await reports.Next()).Contains("has not erased the text of removed notes", StringComparison.Ordinal) && !composed.Completion.IsCompleted,
+                    "the Rooms host keeps running and reports text that it could not erase yet");
+                await composed.StopAsync(default);
+            }
+            var hours = new ReportHours();
+            using var retention = new ProjectMemoryRetention(operations, reports, hours);
+            await retention.ReopenAsync(root, default);
+            await retention.StartAsync(default);
+            _ = await reports.Next();
+            await hours.Pass();
+            _ = await reports.Next();
+            Check(!retention.Completion.IsCompleted, "it reports that again each hour");
+            block.CommandText = "DROP TABLE blocker";
+            block.ExecuteNonQuery();
+            clock.NextDay();
+            await hours.Pass();
+            await hours.Waiting();
+            block.CommandText = "SELECT owed FROM wipe";
+            Check(!reports.Seen.Reader.TryRead(out _) && Equals(block.ExecuteScalar(), 0L), "it stops reporting once the timer has erased the text");
+            await retention.StopAsync(default);
+            Check(retention.Completion.IsCompletedSuccessfully, "retention still stops cleanly after a refused wipe");
+        }
         try
         {
             MakePrivateDirectory(content);
@@ -315,6 +389,7 @@ internal static partial class MemoryWitnessChecks
             await Reopen();
             Check(verified > 1 && tokenRequests.Last() == TokenFor(principal),
                 "a fresh supervised reopen reacquires the enrolled principal after the failed run releases its resources");
+            await ReportOwedWipe(contentDb);
         }
         finally
         {
