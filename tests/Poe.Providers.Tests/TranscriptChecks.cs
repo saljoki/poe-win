@@ -132,6 +132,50 @@ internal static class TranscriptChecks
             check(Is(Claude(text, name.StartsWith("a failing", StringComparison.Ordinal) ? 1 : 0), NativeTranscript.Failure),
                 "decision 27: " + name + " stays Failed / provider.failure");
 
+        // A refused reply keeps the tokens a verified client reported for the turn. Anything else reports none, so the turn
+        // stays charged at its whole reservation.
+        const string Counts = "\"usage\":{\"input_tokens\":30,\"cache_creation_input_tokens\":4,\"cache_read_input_tokens\":6,\"output_tokens\":9}";
+        var counted = new TokenUsage(40, 9);
+        string claudeResult = Result.Replace("\"usage\":{\"output_tokens\":2}", Counts, StringComparison.Ordinal);
+        string claudeError = claudeResult.Replace("\"is_error\":false", "\"is_error\":true", StringComparison.Ordinal);
+        string claudeStopped = """{"type":"result","subtype":"error_during_execution","is_error":true,""" + Counts + "}";
+        string tooLong = new('x', Wire.MaxTextBytes + 1);
+        string codexEnd = "{\"type\":\"turn.completed\"," + Counts + "}", codexLong = message.Replace("final", tooLong, StringComparison.Ordinal);
+        var codexCounted = new TokenUsage(30, 9);
+        check(claudeResult != Result && claudeError != claudeResult && codexLong != message, "refused usage: control: the edited transcripts differ");
+        check(Claude(Lines(ClaudeInit, Text, claudeResult)) is { Status: TurnStatus.Success } read && read.Usage == counted &&
+            Codex(head + message + codexEnd) is { Status: TurnStatus.Success } other && other.Usage == codexCounted, "refused usage: control: both answers are read with these counts");
+        foreach (var (name, result, usage) in new (string, TurnResult, TokenUsage)[] {
+            ("a Claude result marked is_error", Claude(Lines(ClaudeInit, Text, claudeError)), counted),
+            ("a Claude error_during_execution result", Claude(Lines(ClaudeInit, Text, claudeStopped)), counted),
+            ("a Claude error result with a failing exit", Claude(Lines(ClaudeInit, Text, claudeStopped) + "\n", 1), counted),
+            ("a Claude answer with a failing exit", Claude(Lines(ClaudeInit, Text, claudeResult), 1), counted),
+            ("a blank Claude answer", Claude(Lines(ClaudeInit, Text, claudeResult.Replace("\"answer\"", "\" \"", StringComparison.Ordinal))), counted),
+            ("an overlong Claude answer", Claude(Lines(ClaudeInit, Text, claudeResult.Replace("\"answer\"", "\"" + tooLong + "\"", StringComparison.Ordinal))), counted),
+            ("a Codex turn with no answer", Codex(head + codexEnd), codexCounted),
+            ("an overlong Codex answer", Codex(head + codexLong + codexEnd), codexCounted),
+            ("a Codex answer with a failing exit", Codex(head + message + codexEnd, 1), codexCounted) })
+            check(Is(result, NativeTranscript.Failure) && result.Usage == usage, "refused usage: " + name + " is refused and keeps its reported tokens");
+        foreach (var (name, result, code) in new (string, TurnResult, string)[] {
+            ("a Claude init that is not verified", Claude(Lines(Init("apiKeySource", "\"env\""), Text, claudeResult)), NativeTranscript.ClientUnverified),
+            ("a Claude init that is not verified, with a failing exit", Claude(Lines(Init("apiKeySource", "\"env\""), Text, claudeResult), 1), NativeTranscript.Failure),
+            ("no Claude init", Claude(Lines(Text, claudeError)), NativeTranscript.ClientUnverified),
+            ("a second Claude result", Claude(Lines(ClaudeInit, Text, claudeResult, claudeResult)), NativeTranscript.ClientUnverified),
+            ("a second result after a Claude error", Claude(Lines(ClaudeInit, Text, claudeError, claudeResult)), NativeTranscript.Failure),
+            ("a Claude result without its answer", Claude(Lines(ClaudeInit, Text, claudeResult.Replace("\"result\":\"answer\",", "", StringComparison.Ordinal))), NativeTranscript.ClientUnverified),
+            ("a Claude tool call", Claude(Lines(ClaudeInit, """{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t"}]}}""", claudeError)), NativeTranscript.ToolCall),
+            ("a negative count in a Claude error", Claude(Lines(ClaudeInit, Text, claudeError.Replace("30", "-1", StringComparison.Ordinal))), NativeTranscript.Failure),
+            ("a Claude total that is too large", Claude(Lines(ClaudeInit, Text, claudeError.Replace("30", "9007199254740991", StringComparison.Ordinal))), NativeTranscript.Failure),
+            ("a Claude total that is too large, with an answer", Claude(Lines(ClaudeInit, Text, claudeResult.Replace("30", "9007199254740991", StringComparison.Ordinal))), NativeTranscript.Failure),
+            ("a Codex event after the turn ended", Codex(head + message + codexEnd + "\n" + message), NativeTranscript.Failure),
+            ("a Codex turn that never ended", Codex(head + message, 1), NativeTranscript.Failure),
+            ("a Codex tool call", Codex(head + "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\"}}\n" + codexEnd), NativeTranscript.ToolCall),
+            ("output over the limit", Codex(head + codexEnd.PadRight(NativeTranscript.MaxOutputBytes)), NativeTranscript.Failure) })
+            check(Is(result, code) && result.Usage == null, "refused usage: " + name + " reports no tokens");
+        foreach (var row in new[] { "{\"type\":\"fixture.error\",\"code\":\"quota_exhausted\"}", "{\"type\":\"fixture.error\",\"code\":\"login_required\"}" })
+            check(Claude(Lines(row, ClaudeInit, Text, claudeError), 1) is { Usage: null } late && Is(late, NativeTranscript.Failure),
+                "refused usage: a stop code followed by more output is neither a stop nor a count");
+
         foreach (var family in Enum.GetValues<NativeFamily>())
             check(Is(NativeTranscript.Read(family, "{\"type\":\"fixture.error\",\"code\":\"other\"}", 2), NativeTranscript.Failure),
                 $"decision 27: {family} non-zero exit with a fixture.error of unknown code => Failed / provider.failure");
