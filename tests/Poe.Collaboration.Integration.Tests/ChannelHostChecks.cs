@@ -516,6 +516,11 @@ internal static class ChannelHostChecks
                     revoked == 0 && files.Load().Channels.IsEmpty, "a phone that is bound while the channel is revoked stays out");
                 Check((await Do("revoke telegram")).Code == 0 && !File.Exists(files.Cursor(ChatChannel.Telegram)), "revoking again clears what that binding left");
                 await Do("store telegram");
+                using var another = new ChannelSecret(Token[..^1] + (Token[^1] == '9' ? '8' : '9'));
+                Check(await Interrupted(() => store.Write(Telegram, another)) is (1, var swapped) && swapped.Contains("credential-changed") && files.Load().Channels.IsEmpty,
+                    "a phone that is bound while the credential is replaced stays out");
+                await Do("revoke telegram");
+                await Do("store telegram");
                 var elsewhere = ChannelSettings.Empty.With(ChatChannel.Telegram, new(enrolled, true, []));
                 Check(await Interrupted(() => files.Save(elsewhere)) is (1, var twice) && twice.Contains("already-enrolled") && files.Load().Channels.Single() is { Paused: true } there &&
                     there.Enrollment == enrolled, "a phone that is bound in the meantime, and paused, is not replaced");
