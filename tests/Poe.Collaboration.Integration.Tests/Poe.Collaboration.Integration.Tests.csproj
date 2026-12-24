@@ -16,6 +16,7 @@
     <Compile Include="../Poe.Alpha.Onboarding.Tests/PilotConfigReport.cs" Link="Onboarding/PilotConfigReport.cs" />
     <Compile Include="../Poe.Alpha.Onboarding.Tests/CandidatePackage.cs" Link="Onboarding/CandidatePackage.cs" />
   </ItemGroup>
+  <ItemGroup><Compile Include="../Poe.Providers.Additional.Tests/LocalHttpStream.cs" Link="LocalHttpStream.cs" /></ItemGroup>
   <!-- #177: the dashboard's committed contract sample for the #199 hold routes (AlphaHoldContractSample). -->
   <ItemGroup><None Include="../Poe.Collaboration.Web.Tests/fixtures/account-holds.json" Link="fixtures/account-holds.json" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>
 </Project>

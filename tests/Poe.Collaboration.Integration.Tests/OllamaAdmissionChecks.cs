@@ -12,13 +12,13 @@ using PoeWin;
 
 internal static class OllamaAdmissionChecks
 {
-    static void Check(bool pass, string name)
+    internal static void Check(bool pass, string name)
     {
         if (!pass) throw new InvalidOperationException("FAIL " + name);
         Console.WriteLine("PASS " + name);
     }
 
-    static void Write<T>(string path, T value)
+    internal static void Write<T>(string path, T value)
     {
         var options = new FileStreamOptions { Access = FileAccess.Write, Mode = FileMode.Create };
         if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
@@ -28,7 +28,7 @@ internal static class OllamaAdmissionChecks
 
     internal static void Run()
     {
-        foreach (var context in new[] { "room", "directed", "credential", "role", "notice", "private", "provider", "capability", "revoke-during-reservation", "revoke-during-approval", "replace-during-approval" })
+        foreach (var context in new[] { "room", "directed", "credential", "role", "notice", "private", "provider", "capability", "revoke-during-reservation", "revoke-during-approval", "replace-during-approval", "expire-during-approval" })
         {
             var root = Integration.PrivateDirectory();
             var policies = Integration.PrivateDirectory();
@@ -98,8 +98,10 @@ internal static class OllamaAdmissionChecks
         var approvalPath = Path.Combine(policies, turn.TurnId.ToString("N") + ".approval.json");
         Check(Inspect() == null, "absent operator Ollama records refuse inspection");
         Write(enrollmentPath, config);
+        // Sooner than the approval, so that only the grant is over.
+        var granted = now.AddMinutes(context == "expire-during-approval" ? 2 : 15);
         PolicyGrant Issue() => grants.Issue(new(room.RoomId, turn.TurnId, agent.AgentId), [PolicyCapabilities.NetworkEgress],
-            [new(ResourceKind.Destination, OllamaTurnAdmission.Destination, ResourceEffect.Export)], room.PolicyVersion, now.AddMinutes(15));
+            [new(ResourceKind.Destination, OllamaTurnAdmission.Destination, ResourceEffect.Export)], room.PolicyVersion, granted);
         var grant = Issue();
         long rev = grants.CurrentRevision(room.RoomId, agent.AgentId);
         OllamaTurnConsent Consent(Room target) => new(1, target.Version, 17,
@@ -117,7 +119,8 @@ internal static class OllamaAdmissionChecks
             usage.SetBudget(project, BudgetDimension.Provider, agent.ProviderId, installation.ContextTokens);
             var purported = new OllamaAdmission(installation, new(installation.EnrollmentId, installation.Revision, room.RoomId,
                 turn.TurnId, agent.AgentId, agent.ProviderId, digest, room.Classification, consent.OutputTokens, consent.Decision.ExpiresUtc),
-                new(project, room.RoomId, agent.ProviderId), rev, installation.ContextTokens);
+                new(project, room.RoomId, agent.ProviderId), rev, installation.ContextTokens, consent,
+                PolicyEvaluation.Allow("policy.permitted", [], [], rev), PolicyEvaluation.Allow("policy.approval_valid", [], [], rev));
             bool refusedInspection = Inspect() is null;
             bool refusedReservation = !gate.ReserveFixtureDispatch(purported);
             var roomUsage = usage.Totals(project, BudgetDimension.Room, room.RoomId);
@@ -296,10 +299,11 @@ internal static class OllamaAdmissionChecks
         var checkedAt = fx.Clock.UtcNow;
         Check(!AdmittedAlthough(() => fx.Clock.UtcNow = consent.Decision.ExpiresUtc), "an approval that expires while it is recorded refuses the turn");
         fx.Clock.UtcNow = checkedAt;
-        if (context is "revoke-during-approval" or "replace-during-approval")
+        if (context is "revoke-during-approval" or "replace-during-approval" or "expire-during-approval")
         {
             Check(!AdmittedAlthough(() =>
             {
+                if (context == "expire-during-approval") { fx.Clock.UtcNow = granted; return; }
                 grants.RevokeGrant(grant.GrantId);
                 if (context == "replace-during-approval") Issue();
             }), $"the turn is refused: {context}");

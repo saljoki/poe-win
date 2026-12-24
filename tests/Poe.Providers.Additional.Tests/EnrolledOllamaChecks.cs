@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Poe.Contracts;
 using Poe.Providers.Additional;
 
@@ -70,8 +71,11 @@ internal static class EnrolledOllamaChecks
     static string Http(string body,string code="200 OK",string headers="") =>
         $"HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {Encoding.UTF8.GetByteCount(body)}\r\n{headers}\r\n{body}";
     static string Tags(string digest) => JsonSerializer.Serialize(new { models=new[]{new { name=Tag,model=Tag,digest }} });
-    static string GoodReply(string request) => request.StartsWith("GET ",StringComparison.Ordinal) ? Http(Tags(Model)) :
-        Http(JsonSerializer.Serialize(new { model=Tag,done=true,done_reason="stop",message=new { role="assistant",content="synthetic answer" },eval_count=4 }));
+    static readonly JsonSerializerOptions OmitNull = new() { DefaultIgnoreCondition=JsonIgnoreCondition.WhenWritingNull };
+    static string GoodReply(string request) => Counted(request,new(null,4));
+    internal static string Counted(string request,TokenUsage usage) => request.StartsWith("GET ",StringComparison.Ordinal) ? Http(Tags(Model)) :
+        Http(JsonSerializer.Serialize(new { model=Tag,done=true,done_reason="stop",message=new { role="assistant",content="synthetic answer" },
+            prompt_eval_count=usage.InputTokens,eval_count=usage.OutputTokens },OmitNull));
 
     public static async Task Run(AgentRegistration fixtureAgent, TurnRequest turn, FixtureClock clock, Action<bool,string> check)
     {

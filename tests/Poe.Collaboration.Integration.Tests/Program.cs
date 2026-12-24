@@ -96,6 +96,7 @@ internal static class Integration
         {
             RoomsPilot.SelectHostSqlite();
             OllamaAdmissionChecks.Run();
+            await OllamaTurnChecks.RunAsync();
             return;
         }
         if (args is ["--provider-commands"])
@@ -446,6 +447,7 @@ internal static class Integration
         catch (InvalidDataException ex) { Check(ex.Message.Contains(missingPin, StringComparison.Ordinal), "absent pinned server certificate identifies the requested SHA-256"); }
         await CheckStoreRecovery(server,peer);
         OllamaAdmissionChecks.Run();
+        await OllamaTurnChecks.RunAsync();
         MemoryWitnessChecks.Run();
         ProviderCommandChecks.Run();
         await MemoryDeploymentChecks.Run();
