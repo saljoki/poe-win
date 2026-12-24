@@ -101,9 +101,10 @@ export async function launchChrome({ command = [chromePath], temp = tmpdir(), re
   }
 
   try {
+    // A first start on a fresh CI runner has taken 15 seconds.
     return await Promise.race([
       connect(),
-      delay(15000, null, { ref: false }).then(() => { throw new Error('Chrome startup timeout: ' + stderr); })
+      delay(60000, null, { ref: false }).then(() => { throw new Error('Chrome startup timeout: ' + stderr); })
     ]);
   } catch (e) {
     await stop(e);
