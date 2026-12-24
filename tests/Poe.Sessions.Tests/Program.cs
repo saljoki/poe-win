@@ -262,6 +262,22 @@ try
             Check(ended == new SessionsEnded(name == "revoking" ? 0 : 1, true) &&
                 registry.Find(closed)?.State == state, $"{name} does not count a session that was closed before" + (state == SessionState.Revoked ? ", but revokes it" : ""));
         });
+    Section("a locked file", () =>
+    {
+        string path = Path.Combine(root, "locked.db");
+        using var registry = SessionRegistry.Open(path, clock);
+        var id = registry.OpenSession(binding, policy);
+        using var other = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
+        other.Open();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        using (other.BeginTransaction())
+        {
+            bool refused = false;
+            try { registry.Close(id); } catch (SqliteException e) { refused = e.SqliteErrorCode == 5; }
+            Check(refused && watch.Elapsed < TimeSpan.FromSeconds(15) && registry.Find(id) is { State: SessionState.Active }, "an ending that another writer blocks gives up after a short wait and ends nothing");
+        }
+        Check(registry.Close(id) == new SessionsEnded(1, true), "it ends the session once the file is free");
+    });
     Section("erase fails", () =>
     {
         // Any other failure of the checkpoint, here a statement still open on the registry's own connection, is reported the same way.

@@ -29,6 +29,7 @@ public sealed class PersonalMemoryStore : IDisposable
     readonly FileStream? directoryLease;
     readonly Func<DateTimeOffset> utcNow;
     readonly PersonalMemoryFeatureOptions options;
+    readonly CancellationToken stopping;
     bool disposed;
 
     public bool IsEnabled => options.Enabled;
@@ -37,7 +38,7 @@ public sealed class PersonalMemoryStore : IDisposable
         string dataSource,
         PersonalMemoryFeatureOptions? options = null,
         Func<DateTimeOffset>? utcNow = null)
-        : this(dataSource, directoryLease: null, options, utcNow)
+        : this(dataSource, directoryLease: null, options, utcNow, stopping: default)
     {
     }
 
@@ -45,7 +46,8 @@ public sealed class PersonalMemoryStore : IDisposable
         string dataSource,
         FileStream? directoryLease,
         PersonalMemoryFeatureOptions? options,
-        Func<DateTimeOffset>? utcNow)
+        Func<DateTimeOffset>? utcNow,
+        CancellationToken stopping)
     {
         if (string.IsNullOrWhiteSpace(dataSource))
             throw new ArgumentException("Data source is required.", nameof(dataSource));
@@ -53,6 +55,7 @@ public sealed class PersonalMemoryStore : IDisposable
         this.options = options ?? PersonalMemoryFeatureOptions.Default;
         this.utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
         this.directoryLease = directoryLease;
+        this.stopping = stopping;
 
         // Default-off posture: do not create or open SQLite files on disk when disabled.
         if (!this.options.Enabled)
@@ -65,7 +68,9 @@ public sealed class PersonalMemoryStore : IDisposable
         db = new SqliteConnection(new SqliteConnectionStringBuilder
         {
             DataSource = dataSource,
-            Pooling = false
+            Pooling = false,
+            // The wait for a file that another program uses. The default of 30 seconds is the whole time a host has to stop.
+            DefaultTimeout = 5
         }.ToString());
         db.Open();
         try
@@ -86,12 +91,15 @@ public sealed class PersonalMemoryStore : IDisposable
     /// Opens a file-backed personal memory store inside a verified private local directory,
     /// enforcing non-overlapping storage with C14 project memory when <paramref name="projectMemoryDirectory"/> is provided.
     /// When disabled (default), validates directory separation without creating any files on disk.
+    /// Once <paramref name="stopping"/> is cancelled, every call that has not begun is refused as unavailable. A call that is
+    /// under way ends as usual, so a file that another program uses holds a stopping host for one wait at most.
     /// </summary>
     public static PersonalMemoryStore OpenPrivateDirectory(
         string personalDirectory,
         PersonalMemoryFeatureOptions? options = null,
         string? projectMemoryDirectory = null,
-        Func<DateTimeOffset>? utcNow = null)
+        Func<DateTimeOffset>? utcNow = null,
+        CancellationToken stopping = default)
     {
         var effectiveOptions = options ?? PersonalMemoryFeatureOptions.Default;
         if (projectMemoryDirectory is not null)
@@ -100,14 +108,14 @@ public sealed class PersonalMemoryStore : IDisposable
         if (!effectiveOptions.Enabled)
         {
             string virtualPath = Path.Combine(Path.GetFullPath(personalDirectory), PersonalStorageGuard.DatabaseFileName);
-            return new PersonalMemoryStore(virtualPath, directoryLease: null, effectiveOptions, utcNow);
+            return new PersonalMemoryStore(virtualPath, directoryLease: null, effectiveOptions, utcNow, stopping);
         }
 
         var lease = PersonalStorageGuard.ClaimPrivateDirectory(personalDirectory, PersonalStorageGuard.DatabaseFileName);
         try
         {
             string dbPath = Path.Combine(Path.GetFullPath(personalDirectory), PersonalStorageGuard.DatabaseFileName);
-            return new PersonalMemoryStore(dbPath, lease, effectiveOptions, utcNow);
+            return new PersonalMemoryStore(dbPath, lease, effectiveOptions, utcNow, stopping);
         }
         catch
         {
@@ -346,6 +354,8 @@ public sealed class PersonalMemoryStore : IDisposable
         ObjectDisposedException.ThrowIf(disposed, this);
         if (!options.Enabled || db is null)
             throw new ContractException(ErrorCode.Denied);
+        if (stopping.IsCancellationRequested)
+            throw new ContractException(ErrorCode.Unavailable);
     }
 
     SqliteCommand Command(string sql, params (string Name, object? Value)[] args)

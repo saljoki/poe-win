@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Net.Sockets;
@@ -54,6 +55,7 @@ internal static class PersonalMemoryChecks
         using (var rooms = new Rooms(server, peer)) await Disclosures(rooms);
         using (var rooms = new Rooms(server, peer)) await Sweeps(rooms, stranger);
         using (var rooms = new Rooms(server, peer)) await NotErased(rooms);
+        using (var rooms = new Rooms(server, peer)) await Blocked(rooms);
         using (var rooms = new Rooms(server, peer)) await Storage(rooms);
     }
 
@@ -601,6 +603,61 @@ internal static class PersonalMemoryChecks
             Check(await Erased(http) && Failures(log).Length == 0 && !rooms.OnDisk(Secret), "the next start erases it");
         });
     }
+
+    // Another program reads the notes file, so nothing can be written to it.
+    static async Task Blocked(Rooms rooms) => await rooms.Serve(async (http, host, log) =>
+    {
+        // Far below one wait after another, and far above one wait on a slow machine.
+        var limit = TimeSpan.FromSeconds(14);
+        var sleep = await rooms.Clock.Swept();
+        await Consent(http, true);
+        await Send(http, "POST", "/notes", 201, rooms.Note(Guid.NewGuid(), "Short", $"{Secret} body", retain: 2));
+        rooms.Clock.Now = rooms.Clock.Now.AddDays(2);
+        using var other = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = rooms.File, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+        other.Open();
+        using var query = other.CreateCommand();
+        query.CommandText = "SELECT name FROM sqlite_schema";
+        var watch = Stopwatch.StartNew();
+        using (var reader = query.ExecuteReader())
+        {
+            reader.Read();
+            sleep.Fire();
+            sleep = await rooms.Clock.Swept();
+            Check(watch.Elapsed < limit && log.Lines.Single(l => l.Id.Id == 5130).Text.Contains(nameof(SqliteException)) && !await Erased(http) && rooms.OnDisk(Secret),
+                "a sweep that another program blocks gives up after a short wait and says that the text is still there");
+        }
+        sleep.Fire();
+        sleep = await rooms.Clock.Swept();
+        Check(await Erased(http) && !rooms.OnDisk(Secret), "the next sweep erases it once the file is free");
+
+        using (var reader = query.ExecuteReader())
+        {
+            reader.Read();
+            var saves = Enumerable.Range(0, 3).Select(i => Send(http, "POST", "/notes", 503, rooms.Note(Guid.NewGuid(), "Blocked", $"Save {i}"))).ToArray();
+            // The host holds the file's write lock while its first save waits for the reader.
+            using var probe = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = rooms.File, Pooling = false, DefaultTimeout = 1 }.ToString());
+            probe.Open();
+            bool Saving()
+            {
+                try { probe.BeginTransaction().Dispose(); return false; }
+                catch (SqliteException e) when (e.SqliteErrorCode == 5) { return true; }
+            }
+            watch.Restart();
+            while (!Saving())
+            {
+                if (watch.Elapsed > limit) throw new InvalidOperationException("FAIL memory: no save reached the file");
+                await Task.Delay(10);
+            }
+            var sweep = Task.Run(sleep.Fire);
+            using (var response = await http.GetAsync(RoomApi.Prefix + "/rooms")) Check(response.IsSuccessStatusCode, "the rooms answer while saves wait");
+            watch.Restart();
+            await host.StopAsync();
+            Check(watch.Elapsed < limit, $"three blocked saves and a sweep hold the stop for one short wait, not one after another ({watch.Elapsed.TotalSeconds:0.0} s)");
+            await Task.WhenAll(saves);
+            await sweep;
+        }
+        Check(!rooms.OnDisk("Blocked") && log.Lines.Count(l => l.Id.Id == 5130) == 1, "the saves were refused, and the sweep that the stop ended is not reported as a failure");
+    });
 
     static async Task Storage(Rooms rooms)
     {
