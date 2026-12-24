@@ -623,13 +623,14 @@ foreach (var (call, shape, member) in new[] {
         var limited = await Slow((m, pipe) => { if (M(m) != call) return Usual(m); pipe.Full = never; halt.Cancel(); return [FileRequest(), Err(m["id"]!, "You have reached your weekly usage limit")]; }, halt.Token);
         Check(limited.Result is { Status: TurnStatus.UsageLimited }, $"a usage limit behind a forbidden request during {call} is kept through a stop, also when the agent reads no more ({Told(limited)})");
     }
-    // The prompt is still on its way when the stop comes. The agent then reads both, and confirms.
+    // The prompt is still on its way when the stop comes. The agent then reads both, and confirms before the write of the request has ended.
     using var late = new CancellationTokenSource();
     JsonNode? asked = null;
     var confirmed = await Slow((m, pipe) =>
     {
         if (M(m) == "session/prompt") asked = m["id"]!.DeepClone();
         if (M(m) == "session/set_config_option") { pipe.Full = Task.Delay(3000); late.CancelAfter(300); }
+        if (M(m) == "session/cancel") pipe.Ends = Task.Delay(300);
         return M(m) switch { "session/prompt" => [], "session/cancel" => [End(asked!, "cancelled")], _ => Usual(m) };
     }, late.Token);
     Check(confirmed.Result is { Status: TurnStatus.Cancelled, DiagnosticCode: null } && confirmed.Read[^1] == "session/cancel",
