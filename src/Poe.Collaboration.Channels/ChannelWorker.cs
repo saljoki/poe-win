@@ -78,7 +78,7 @@ public static class SecretScreen
 {
     static readonly Regex Pattern = new(
         @"(?:^|[^0-9])[0-9]{5,16}:[A-Za-z0-9_-]{30,64}" +                     // Telegram bot token
-        @"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xai-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{35}" +
+        @"|gh[pousr]_[A-Za-z0-9_.-]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xai-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{35}" +
         @"|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY|[Bb]earer\s+[A-Za-z0-9._~+/=-]{20,}|EAA[A-Za-z0-9]{40,}",   // EAA: Meta access token
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 

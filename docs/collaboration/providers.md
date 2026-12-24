@@ -30,7 +30,7 @@ The native fixture starts a new copy of its own test executable in an empty work
 | Progress or arbitrary bytes on stderr | Drain in bounded buffers and discard, including on success. No diagnostic bytes, reasoning or native session IDs enter a `TurnResult`. |
 | Auth or quota stop | Only an exact structured fixture error on stdout accompanying a failing exit yields `authRequired` or `usageLimited`. Other nonzero exits yield `failed`. A model answer or stderr line can contain those same words without changing classification. The overnight free-text `ProviderStop.Classify` is unsuitable here. |
 | Measured usage | Codex `input_tokens` includes the cached subset. For Claude add `input_tokens`, `cache_creation_input_tokens` and `cache_read_input_tokens`. If any required input counter is absent, total input remains unknown. Output is independent. Preserve measured zero and reject negative or unsafe integer counts. [Anthropic cache accounting](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) |
-| Deadline or cancellation | Stop and reap the child. Caller cancellation yields `cancelled`; elapsed deadline yields `timedOut`. |
+| Deadline or cancellation | Stop and reap the child. Caller cancellation yields `cancelled`; elapsed deadline yields `timedOut`. An `unknown` result, or a usage limit the client had reported, is returned as it is, so that the seat can be held. |
 
 Run `dotnet run --project tests/Poe.Providers.Tests -c Release`. The fixtures require .NET 10 and use no external service, subscription or billable API.
 
@@ -206,6 +206,20 @@ The census ([NativeCensus.cs](../../src/Poe.Providers/NativeCensus.cs)) reads th
 - the collaboration calls `SendMessage`, `FollowupTask`, `InterruptAgent` and `ListAgents` ([L250-L253](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L250-L253)), and any collaboration call whose status is `Interrupted` ([L301](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L301)).
 
 So a Codex transcript with no tool item does not show that no call was attempted. The fixed arguments switch the collaboration tools and the other unmapped tools off; the reader cannot confirm it. The block-name rule for Claude is the reader's own: any block that is not `text`, `thinking` or `redacted_thinking` refuses the turn anyway (decision 23), so a tool block named otherwise still fails, with `provider.client_unverified`.
+
+### Room tools in a transcript
+
+`NativeTranscript` takes an optional [`MountedTools`](../../src/Poe.Providers/MountedTools.cs): the tools the turn was granted, on the one server `poe`. Only a seat that was given the room tools passes it, which today is the drill's stand-in ([room tools in a seat](windows-runtime.md#room-tools-in-a-seat-118)). For every other turn a tool call still refuses the turn as above. With it, the reader accepts only the calls below. The census still counts every call in `ToolCalls`, and any call that is not one of these refuses the turn with `provider.tool_call`.
+
+| Family | Accepted | Refused by the reader afterwards |
+| --- | --- | --- |
+| Claude | A `tool_use` block named `mcp__poe__<granted tool>` with a new id in a main-conversation `assistant` event, the `tool_result` for that id in a `user` event, and `tool_progress` with that call's id and name, after the call and before its reply. The `init` lists exactly one server, `poe`, with status `connected`, and no tool beyond the granted ones and `EndConversation` | An unanswered call at the result, a second reply, or a `user` event holding anything but replies: `provider.client_unverified` |
+| Codex | An `mcp_tool_call` item for server `poe` and a granted tool | A call that does not go from `item.started` (`in_progress`) to one `item.completed` (`completed` or `failed`) under the same id, or is open when the turn completes: `provider.failure` |
+
+- A read that the broker refuses is an ordinary reply (`is_error`, or `failed`) and does not refuse the turn. The broker's own audit records it.
+- The type, name, server and id must each appear exactly once in a call. A repeated member refuses the turn.
+- Tool replies are part of standard output, so they count towards the 128 KiB limit.
+- Codex 0.173.0 sends no `item.updated` for these calls, and closes a call that never finished as `in_progress` when the turn ends ([event_processor_with_jsonl_output.rs](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs), [exec_events.rs](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/exec_events.rs)). The Claude shapes are from the [Agent SDK reference](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusermessage), read on 23 December 2026. That page names the tools `mcp__<server>__<tool>`, but does not say that `init` lists them that way. No client was run: the pilot in [tools.md](tools.md#native-read-only-tool-pilot-runbook) has to confirm both.
 
 ### Claude transcript (decision 23)
 

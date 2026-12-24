@@ -189,13 +189,15 @@ export class AlphaAttempts {
 export const HOLDS_PATH = '/account-holds';
 export const RELEASE_PATH = '/account-holds/release';
 const ZERO_ID = '00000000-0000-0000-0000-000000000000';
-const PROVIDERS = new Set(['claude', 'codex', 'antigravity']);
+// The page's one list of the runtime's native seat providers, and their names. An account of any other is refused.
+export const PROVIDER_TEXT = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', grok: 'Grok Build' };
+const PROVIDERS = new Set(Object.keys(PROVIDER_TEXT));
 const SEAT_AVAILABILITY = new Set(['ready', 'authRequired', 'usageHeld', 'denied', 'unavailable', 'unknown']);
 const USAGE_HOLD = new Set(['held', 'clear', 'unended', 'unreadable']);
 const HOLD_REASONS = new Set(['usageLimited', 'authRequired', 'unknown']);
 const RELEASE_REASONS = new Set(['usageLimited', 'authRequired']);
 // SeatHoldKey.Id (A02, #175): the provider, then the local account SID. Mirrors AlphaAccounts.IsHoldKey.
-const HOLD_KEY = /^(claude|codex|antigravity)-S-1-5-21-(?:[1-9][0-9]{0,9}-){3}[1-9][0-9]{0,9}$/;
+const HOLD_KEY = new RegExp('^(?:' + [...PROVIDERS].join('|') + ')-S-1-5-21-(?:[1-9][0-9]{0,9}-){3}[1-9][0-9]{0,9}$');
 const exactly = (o, names) => isObject(o) && Object.keys(o).length === names.length && names.every(n => Object.hasOwn(o, n));
 // An instant as .NET writes a DateTimeOffset (up to seven fractional digits, then Z or an offset), as 100 ns ticks since the
 // Unix epoch, so instants written with different offsets compare equal and none loses precision (Date.parse keeps only
@@ -334,7 +336,6 @@ export function releaseRequest(account, hold, { resetLocal = '', confirmed = fal
   return { fields };
 }
 
-export const PROVIDER_TEXT = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
 export const SEAT_TEXT = { ready: 'Ready', authRequired: 'Needs sign-in', usageHeld: 'On a usage hold', denied: 'Refused by policy',
   unavailable: 'Status unavailable', unknown: 'Outcome unknown' };
 export const USAGE_HOLD_TEXT = { held: 'seat record held', clear: 'seat record clear', unended: 'seat record shows a launch that has not ended',
