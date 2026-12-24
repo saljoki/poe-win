@@ -49,7 +49,7 @@ internal static class ContainedDrill
             : new AntigravityAdapter(registration,room=>new AntigravityRoomPolicy(room,true,true),launcher,clock,hold is null?null:new NativeSeats.AntigravityHoldView(hold));
     }
 
-    internal static string Role(string mode)=>mode switch {"complete"=>ContainedStandIn.Complete,"orphan"=>ContainedStandIn.Orphan,"tool-call"=>ContainedStandIn.Tool,
+    internal static string Role(string mode)=>mode switch {"complete"=>ContainedStandIn.Complete,"orphan" or "held-folder"=>ContainedStandIn.Orphan,"tool-call"=>ContainedStandIn.Tool,
         "ignored-cancel"=>ContainedStandIn.Deaf,"ignored-tool-call"=>ContainedStandIn.DeafTool,_=>ContainedStandIn.Hold};
 
     internal static (TurnStatus Status,string? Code) Expected(ContainedSeat seat,string mode)=>mode switch {

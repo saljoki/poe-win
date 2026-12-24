@@ -232,10 +232,10 @@ internal static class ContainedOrders
         yield return One("a tool call, then the error 'internal'","session/prompt",id=>Tool()+Error(id,"internal"),called);
         foreach(string reason in new[]{"end_turn","max_tokens","refusal"})yield return One("a tool call, then "+reason,"session/prompt",id=>Tool()+End(id,reason),called);
         yield return One("a tool call, then a limit","session/prompt",id=>Tool()+Fail(id),Always(TurnStatus.Unknown,Poe.Providers.Grok.GrokAcp.ToolCall));
-        // The tool call has the host ask the agent to stop, so a running one can confirm that. One that has gone was never asked. In the orders
-        // left out, the agent goes while the host asks it.
-        yield return One("a tool call, then cancelled","session/prompt",id=>Tool()+End(id,"cancelled"),(order,stopped)=>order==Order.Child || order==Order.Unread && !stopped?null:
-            (Running(order)?TurnStatus.Failed:TurnStatus.Unknown,Poe.Providers.Grok.GrokAcp.ToolCall));
+        // The tool call has the host ask the agent to stop, but the cancelled came along with it. So it confirms nothing, unless the host had
+        // asked a running agent before it read either.
+        yield return One("a tool call, then cancelled","session/prompt",id=>Tool()+End(id,"cancelled"),(order,stopped)=>
+            (stopped && order==Order.Unread?TurnStatus.Failed:TurnStatus.Unknown,Poe.Providers.Grok.GrokAcp.ToolCall));
         // An answer that cannot be decoded ends the turn like any other malformed line. During the setup a stop that came first cancels it.
         static string Raw(JsonNode? id,string member)=>"{\"jsonrpc\":\"2.0\",\"id\":"+id!.ToJsonString()+","+member+"}\n";
         foreach(var (what,said) in new (string,Func<JsonNode?,string>)[]{("malformed output",_=>"not json\n"),

@@ -46,13 +46,13 @@ public static class AntigravityStream
 
     public static string ClassifyFailure(string diagnostics)
     {
-        if (diagnostics.Contains("RESOURCE_EXHAUSTED", StringComparison.OrdinalIgnoreCase)) return "limit";
+        // The overnight host's general classification (PoeWin.ProviderStop.Classify), and what this CLI says besides. A limit comes first, as
+        // there: its message can name the sign-in as the way to more, and a seat in Rooms must be held for it.
+        if (new[] { "RESOURCE_EXHAUSTED", "rate limit", "usage limit", "quota exceeded", "too many requests" }.Any(x => diagnostics.Contains(x, StringComparison.OrdinalIgnoreCase))) return "limit";
         if (diagnostics.Contains("UNAUTHENTICATED", StringComparison.OrdinalIgnoreCase)
             || diagnostics.Contains("not authenticated", StringComparison.OrdinalIgnoreCase)
             || diagnostics.Contains("authentication required", StringComparison.OrdinalIgnoreCase)
             || diagnostics.Contains("please sign in", StringComparison.OrdinalIgnoreCase)) return "auth";
-        // The overnight host's general classification (PoeWin.ProviderStop.Classify).
-        if (new[] { "rate limit", "usage limit", "quota exceeded", "too many requests" }.Any(x => diagnostics.Contains(x, StringComparison.OrdinalIgnoreCase))) return "limit";
         if (new[] { "not logged in", "please log in", "please run /login", "codex login", "authentication failed", "unauthorized" }.Any(x => diagnostics.Contains(x, StringComparison.OrdinalIgnoreCase))) return "auth";
         return "fail";
     }

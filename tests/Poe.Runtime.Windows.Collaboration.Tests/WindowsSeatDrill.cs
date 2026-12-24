@@ -102,7 +102,7 @@ internal static class WindowsSeatDrill
             {
                 var seat=new WindowsSeat(family,Guid.NewGuid(),Guid.NewGuid(),"fixture-model",account.Sid.Value,fixture,hash,DateTimeOffset.UtcNow,new());
                 seats.Add((seat,account,own,peer));
-                foreach (var mode in new[]{"stale-image","wrong-sid","complete","tools","cancel","limit","deadline"})
+                foreach (var mode in new[]{"stale-image","wrong-sid","complete","orphan","tools","cancel","limit","held-folder","held-cancel","deadline"})
                 {
                     var enrolled=mode=="stale-image" ? seat with {ExecutableSha256=new string(hash[0]=='0'?'1':'0',64)} : seat;
                     File.WriteAllText(SeatFile(path,family.ToString()),JsonSerializer.Serialize(new Enrollment(identity.User!.Value,enrolled)));
@@ -116,7 +116,7 @@ internal static class WindowsSeatDrill
             foreach(var (provider,account,own,peer) in new[]{(NativeSeatProvider.Grok,first,firstProfile,secondProfile),(NativeSeatProvider.Antigravity,second,secondProfile,firstProfile)})
             {
                 var seat=ContainedDrill.Seat(provider,account.Sid.Value,fixture,DateTimeOffset.UtcNow);
-                foreach(var mode in new[]{"stale-image","wrong-sid","complete","orphan","tool-call","ignored-tool-call","cancel","ignored-cancel","deadline"})
+                foreach(var mode in new[]{"stale-image","wrong-sid","complete","orphan","tool-call","ignored-tool-call","cancel","ignored-cancel","held-folder","held-cancel","deadline"})
                 {
                     // Antigravity has no request to stop: it is ended.
                     if(mode.StartsWith("ignored-") && provider!=NativeSeatProvider.Grok)continue;
@@ -295,9 +295,8 @@ internal static class WindowsSeatDrill
                 File.WriteAllText(Path.Combine(lease.Path,"replacement.txt"),"replacement");
                 Task removal;
                 bool waited,refused=false;
-                using(var held=CreateFileW(lease.Path,0x81,(uint)FileShare.ReadWrite,0,3,0x02000000,0))
+                using(HoldFolder(lease.Path))
                 {
-                    if(held.IsInvalid)throw new Win32Exception(Marshal.GetLastWin32Error(),"Could not hold the replacement scratch");
                     removal=lease.RemoveAsync();
                     waited=!removal.IsCompleted;
                 }
@@ -316,6 +315,13 @@ internal static class WindowsSeatDrill
     }
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
     static extern SafeFileHandle CreateFileW(string path,uint access,uint share,nint security,uint disposition,uint flags,nint template);
+
+    // Keeps a folder from being removed, as something that lists it without delete sharing does.
+    internal static SafeFileHandle HoldFolder(string path)
+    {
+        var held=CreateFileW(path,0x81,(uint)FileShare.ReadWrite,0,3,0x02000000,0);
+        return held.IsInvalid?throw new Win32Exception(Marshal.GetLastWin32Error(),"Could not hold the scratch"):held;
+    }
 
     static async Task ScratchReplacement(SecurityIdentifier sid)
     {
@@ -490,7 +496,7 @@ internal static class WindowsSeatDrill
         }
         System.Collections.Immutable.ImmutableArray<Capability> capabilities=mounted?[Capability.StructuredResponse,Capability.ReadOnlyTools]:[Capability.StructuredResponse];
         var request=new TurnRequest(Guid.NewGuid(),Guid.NewGuid(),seat.AgentId,1,TurnPurpose.InitialAssessment,RoomMode.Roundtable,
-            seat.Contained!=null?ContainedDrill.Role(mode):complete?"fixture-complete":mode=="limit"?"fixture-limit":"fixture-hold",new([],false,null),
+            seat.Contained==null && mode=="limit"?"fixture-limit":ContainedDrill.Role(mounted?"complete":mode),new([],false,null),
             DateTimeOffset.UtcNow.AddSeconds(mode=="deadline"?20:55),capabilities);
         using var stop=new CancellationTokenSource();
         Task<TurnResult> execution;
@@ -554,7 +560,7 @@ internal static class WindowsSeatDrill
             if(!ready.IsCompletedSuccessfully && execution.IsCompleted)
             {
                 var missing=await execution;
-                throw new InvalidDataException($"{seat.Name}/{mode}: no attested fixture report ({missing.Status}/{missing.DiagnosticCode}); worker exited={worker?.HasExited}.");
+                throw new InvalidDataException($"{seat.Name}/{mode}: no attested fixture report ({missing.Status}/{missing.DiagnosticCode}); worker exited={worker?.HasExited}{await CleanupReport(new byte[MetricsFrame])}");
             }
             phase="child observation";
             await ready;
@@ -567,6 +573,7 @@ internal static class WindowsSeatDrill
             long processBytes=reader.ReadInt64(),jobBytes=reader.ReadInt64();
             var scratchId=new Guid(reader.ReadBytes(16));
             string scratchName="PoeRoom-"+scratchId.ToString("N");
+            string scratch=Path.Combine(own.Root,"AppData","Local",scratchName);
             bool ScratchPresent()=>Directory.EnumerateFileSystemEntries(Path.Combine(own.Root,"AppData","Local"),scratchName).Any();
             if(!complete)Program.Require(ScratchPresent(),$"{seat.Name}/{mode}: original scratch exists while child is running");
             Program.Require(flags==0x2308 && processes==seat.Limits.Processes && processBytes==seat.Limits.ProcessBytes && jobBytes==seat.Limits.JobBytes,
@@ -576,17 +583,26 @@ internal static class WindowsSeatDrill
             using var first=complete?null:Pin(parent,seat.Executable);
             using var descendant=complete?null:Pin(child,seat.Executable);
             phase="verified cleanup";
+            // held: the turn's folder stays open in the seat's own account, the only one it admits, until the turn is over. In held-folder the
+            // client answers as in orphan, so there is an answer to lose. In held-cancel the turn is stopped.
+            using var holder=mode is "held-folder" or "held-cancel"?WindowsIdentity.RunImpersonated(account.Token,()=>HoldFolder(scratch)):null;
             // limit: the client has reported a usage limit and still runs. The stop must not lose it.
-            if(mode is "cancel" or "ignored-cancel" or "limit")stop.Cancel();
+            if(mode is "cancel" or "ignored-cancel" or "limit" or "held-cancel")stop.Cancel();
             var result=await execution.WaitAsync(timeout.Token);
-            var (expected,code)=seat.Contained is {} client?ContainedDrill.Expected(client,mode):
-                (mode switch{"complete" or "tools"=>TurnStatus.Success,"cancel"=>TurnStatus.Cancelled,"limit"=>TurnStatus.UsageLimited,_=>TurnStatus.TimedOut},null);
+            var (expected,code)=holder!=null?(TurnStatus.Unknown,"runtime.cleanup_unverified"):seat.Contained is {} client?ContainedDrill.Expected(client,mode):
+                (mode switch{"complete" or "orphan" or "tools"=>TurnStatus.Success,"cancel"=>TurnStatus.Cancelled,"limit"=>TurnStatus.UsageLimited,_=>TurnStatus.TimedOut},null);
             bool returned=result.Status==expected && (code==null || result.DiagnosticCode==code) && (expected!=TurnStatus.Success || (mounted?result.Answer!.Contains(DrillTools.Text):result.Answer=="synthetic seat response"));
             byte[] sample=new byte[MetricsFrame];
             string cleanup=returned?"":await CleanupReport(sample);
             Program.Require(returned,$"{seat.Name}/{mode}: launcher returned {result.Status} ({result.DiagnosticCode??"ok"}), expected {expected}{cleanup}");
             if(tools!=null)Program.Require(tools.Reads==1 && await tools.LastTokenStatus()==401,
                 $"{seat.Name}/{mode}: the seat's own account read one room message through the broker, and its token is dead once the turn has ended");
+            if(holder!=null)
+            {
+                Program.Require(ScratchPresent() && result.Answer==null,$"{seat.Name}/{mode}: a scratch that stays in use is still there, and the turn is {result.Status} without an answer");
+                holder.Dispose();
+                WindowsIdentity.RunImpersonated(account.Token,()=>Directory.Delete(scratch,true));
+            }
             Program.Require(!ScratchPresent(),$"{seat.Name}/{mode}: own reported scratch removed before profile retirement");
             if(first!=null && descendant!=null)
                 Program.Require(WaitForSingleObject(first,0)==0 && WaitForSingleObject(descendant,0)==0,
@@ -596,6 +612,7 @@ internal static class WindowsSeatDrill
             uint count=BitConverter.ToUInt32(sample);long peak=BitConverter.ToInt64(sample,4);
             Program.Require(count>=(complete?1:2) && peak>0 && PolicyReason(sample).Reason==null,
                 $"{seat.Name}/{mode}: total processes={count}, peak job memory={peak} bytes, no managed policy finding");
+            Program.Require(Cleanup(sample).EndsWith(", Win32 32")==(holder!=null),$"{seat.Name}/{mode}: the worker reported its cleanup: {Cleanup(sample)}");
             if(worker==null)throw new InvalidOperationException("Missing fixture relay");
             await worker.WaitForExitAsync(timeout.Token);
             Program.Require(worker.ExitCode==0,$"{seat.Name}/{mode}: authenticated relay finished");
