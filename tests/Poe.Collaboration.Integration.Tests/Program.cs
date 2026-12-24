@@ -196,6 +196,23 @@ internal static class Integration
             await AlphaHostChecks.Run(server, peer, stranger, false);
             return;
         }
+        // The host process that tests/PackageDrillAlphaChecks.ps1 kills and restarts. A fault is SQL that damages one row first.
+        if (args is ["--alpha-drill-host", var root, .. var fault])
+        {
+            if (fault is [var sql])
+            {
+                using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(root, "data", "rooms.sqlite"), Pooling = false }.ToString());
+                db.Open();
+                using var command = db.CreateCommand();
+                command.CommandText = sql;
+                if (command.ExecuteNonQuery() != 1) throw new InvalidOperationException("A drill fault must change exactly one row.");
+            }
+            using var server = X509CertificateLoader.LoadPkcs12FromFile(Path.Combine(root, "server.pfx"), null, X509KeyStorageFlags.EphemeralKeySet);
+            var options = RoomsPilot.ReadOptions(new(Path.Combine(root, "pilot.json")));
+            await using var host = await RoomsPilot.BuildAsync(options, server, Path.Combine(root, "data"));
+            Environment.ExitCode = await RoomsPilot.RunMonitoredAsync(host, host.Services.GetRequiredService<AlphaRoomsPump>());
+            return;
+        }
         if (args is ["--alpha-serve"] or ["--alpha-serve", _])
         {
             using var server = Certificate(true);

@@ -5,12 +5,12 @@ using Poe.Collaboration.Store;
 using Poe.Contracts;
 using Poe.Providers;
 
-if (args is not [var phase, var state] || phase is not ("seed" or "rollback" or "forward"))
+if (args is not [var phase, var state] || phase is not ("seed" or "rollback" or "forward" or "drained"))
     throw new ArgumentException("Expected a drill phase and its temporary state directory.");
 #if PREDECESSOR
-Require(phase == "rollback", "predecessor must run the rollback phase");
+Require(phase is "rollback" or "drained", "predecessor must run the rollback phases");
 #else
-Require(phase != "rollback", "rollback must run the predecessor build");
+Require(phase is "seed" or "forward", "rollback must run the predecessor build");
 #endif
 
 var proof = Path.Combine(state, "proof");
@@ -60,12 +60,42 @@ else
 #endif
     roomId = (await engine.ListRoomsAsync(caller, null, 2, default)).Items.Single().RoomId;
 
+// Every host recovers interrupted turns at startup. This database holds none for it.
+Require((await store.RecoverIncompleteAsync(default)).IsEmpty, "startup recovery changed the paused room");
 await VerifySnapshot(save: phase == "seed");
 var replay = await engine.CommandAsync(caller, roomId, RoomAction.Start, start, default);
 Require(replay is { State: RoomState.Running, Version: 3 }, "retry returned the original running v3 receipt");
 Compare("start", replay, save: false);
 await VerifySnapshot(save: false);
 Console.WriteLine($"PASS {phase}: exact paused v4 header, four ordered events and original v3 Start receipt preserved.");
+
+#if PREDECESSOR
+// The Alpha tables block a start here through their trigger alone: this build knows neither the slot nor the account holds.
+var restart = new RoomCommand(4, Guid.Parse("00000000-0000-4000-8000-000000000009"));
+if (phase == "rollback")
+{
+    try
+    {
+        await engine.CommandAsync(caller, roomId, RoomAction.Start, restart, default);
+        throw new InvalidOperationException("a paused Alpha room did not block the older host's Start");
+    }
+    catch (ContractException error) when (error.Code == ErrorCode.Conflict) { }
+    await VerifySnapshot(save: false);
+    Console.WriteLine("PASS rollback: the older host reads its rooms beside Alpha rooms and cannot start one while an Alpha room is paused.");
+}
+else
+{
+    var running = await engine.CommandAsync(caller, roomId, RoomAction.Start, restart, default);
+    Require(running is { State: RoomState.Running, Version: 5 }, "the older host starts its room once the Alpha room is cancelled");
+    Console.WriteLine("PASS drained: the older host starts its room after the Alpha room is cancelled, also on an account Alpha holds.");
+}
+#else
+await AlphaRooms.RunAsync(store, caller, [(FixtureId(3), FixtureId(4)), (FixtureId(5), FixtureId(6)), (FixtureId(7), FixtureId(8))],
+    proof, seed: phase == "seed");
+Console.WriteLine(phase == "seed"
+    ? "PASS seed: a completed three-seat Alpha room, and an Alpha room paused on an Unknown turn."
+    : "PASS forward: both Alpha transcripts, every Alpha receipt and the account hold preserved, and no turn dispatched again.");
+#endif
 
 async Task VerifySnapshot(bool save)
 {
