@@ -131,10 +131,11 @@ public sealed class McpHttpEndpoint
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("method", out var method) || method.ValueKind != JsonValueKind.String)
                 return (Kind.Other, null);
             if (!root.TryGetProperty("id", out var id)) return (Kind.Notification, null);
-            JsonElement? correlation = id.ValueKind is JsonValueKind.String or JsonValueKind.Number ? id.Clone() : null;
+            JsonElement? correlation = McpPeer.ValidId(id) ? id.Clone() : null;
             return (method.GetString() == "initialize" ? Kind.Initialize : Kind.Request, correlation);
         }
-        catch (JsonException) { return (Kind.Other, null); }
+        // InvalidOperationException: a method or member name with half a surrogate pair, which is no text.
+        catch (Exception e) when (e is JsonException or InvalidOperationException) { return (Kind.Other, null); }
     }
 
     public async Task<McpHttpResponse> HandleAsync(McpHttpRequest request, CancellationToken cancellation = default)

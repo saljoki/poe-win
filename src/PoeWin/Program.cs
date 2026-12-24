@@ -20,6 +20,7 @@ using Poe.Contracts;
 using Poe.Collaboration.Engine;
 using Poe.Collaboration.Store;
 using Poe.Collaboration.Web;
+using Poe.Collaboration.Web.Features.Memory;
 using Poe.Providers;
 using Poe.Runtime.Windows.Collaboration;
 using System.Diagnostics;
@@ -301,7 +302,7 @@ internal static class RoomsPilot
     internal sealed record FeatureOptions(bool AgentRegistry = false, bool ProjectMemory = false,
         bool Tools = false, bool AdditionalProviders = false, bool LiveSessions = false,
         bool Engineering = false, bool Channels = false, bool Artifacts = false, bool SyntheticRoom = false,
-        bool AlphaRoom = false);
+        bool AlphaRoom = false, bool SavedSessions = false, bool Connectors = false, bool PersonalMemory = false);
 
     internal sealed record Options(bool Enabled, int Port, string ServerCertificate, string OperatorCertificate,
         SeatOptions[]? Seats = null, int ConfigVersion = 1, FeatureOptions? Features = null);
@@ -572,11 +573,15 @@ internal static class RoomsPilot
                 : new FeatureOptions(SyntheticRoom: options.Features.SyntheticRoom,
                     Artifacts: options.Features.SyntheticRoom && options.Features.Artifacts,
                     Tools: options.Features.SyntheticRoom && options.Features.Tools,
-                    LiveSessions: options.Features.SyntheticRoom && options.Features.LiveSessions);
+                    LiveSessions: options.Features.SyntheticRoom && options.Features.LiveSessions,
+                    SavedSessions: options.Features.SyntheticRoom && options.Features.SavedSessions,
+                    Connectors: options.Features.SyntheticRoom && options.Features.Connectors,
+                    Engineering: options.Features.SyntheticRoom && options.Features.Engineering,
+                    PersonalMemory: options.Features.SyntheticRoom && options.Features.PersonalMemory);
         if (options.Features != supported)
             throw new InvalidDataException(options.Features.AlphaRoom
                 ? "Unsupported Rooms feature combination. AlphaRoom must be enabled alone."
-                : "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools and LiveSessions, or Channels or project memory maintenance alone.");
+                : "Unsupported Rooms feature combination. Enable SyntheticRoom with optional Artifacts, Tools, LiveSessions, SavedSessions, Connectors, Engineering and PersonalMemory, or Channels or project memory maintenance alone.");
     }
 
     static void Validate(Options options)
@@ -630,39 +635,43 @@ internal static class RoomsPilot
         if (OperatingSystem.IsWindows()) _ = WindowsSqlite.Value;
     }
 
-    internal static Version CheckSqliteVersion(string? value)
+    internal static Version CheckSqliteVersion(string? value, bool personalMemory = false)
     {
         if (!Version.TryParse(value, out var version) || version < new Version(3, 37, 0))
             throw new InvalidDataException("Rooms requires SQLite 3.37.0 or later for STRICT tables.");
+        if (personalMemory && version < new Version(3, 42, 0))
+            throw new InvalidDataException("Personal memory requires SQLite 3.42.0 or later, which can wipe deleted words from its search index.");
         return version;
     }
 
     static SqliteRoomStore OpenRoomStore(string path)
     {
         if (!Path.IsPathFullyQualified(path)) throw new ArgumentException("An absolute Rooms directory is required");
-        var dir = new DirectoryInfo(path);
-        if (!dir.Exists)
-        {
-            // Only create the final child of an existing protected directory. Existing store
-            // directories keep their ACLs and pass the store's usual ownership and link checks.
-            var parent = dir.Parent;
-            if (parent == null || !parent.Exists || dir.LinkTarget != null)
-                throw new UnauthorizedAccessException("Rooms data requires an existing private parent.");
-            if (File.Exists(path)) throw new UnauthorizedAccessException("Rooms data requires a directory.");
-            CheckPrivate(parent);
-            if (OperatingSystem.IsWindows())
-            {
-                using var identity = WindowsIdentity.GetCurrent();
-                var owner = identity.User ?? throw new UnauthorizedAccessException("Missing Rooms account SID.");
-                var acl = new DirectorySecurity();
-                acl.SetAccessRuleProtection(true, false);
-                acl.AddAccessRule(new FileSystemAccessRule(owner, FileSystemRights.FullControl,
-                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-                dir.Create(acl);
-            }
-            else Directory.CreateDirectory(dir.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        }
+        CreatePrivateDirectory(new DirectoryInfo(path));
         return new SqliteRoomStore(path);
+    }
+
+    // Only create the final child of an existing protected directory. Existing store
+    // directories keep their ACLs and pass the store's usual ownership and link checks.
+    internal static void CreatePrivateDirectory(DirectoryInfo dir)
+    {
+        if (dir.Exists) return;
+        var parent = dir.Parent;
+        if (parent == null || !parent.Exists || dir.LinkTarget != null)
+            throw new UnauthorizedAccessException("Rooms data requires an existing private parent.");
+        if (File.Exists(dir.FullName)) throw new UnauthorizedAccessException("Rooms data requires a directory.");
+        CheckPrivate(parent);
+        if (OperatingSystem.IsWindows())
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var owner = identity.User ?? throw new UnauthorizedAccessException("Missing Rooms account SID.");
+            var acl = new DirectorySecurity();
+            acl.SetAccessRuleProtection(true, false);
+            acl.AddAccessRule(new FileSystemAccessRule(owner, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            dir.Create(acl);
+        }
+        else Directory.CreateDirectory(dir.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
     static string Installation(string data) => Path.GetDirectoryName(Path.GetFullPath(data)) ??
@@ -676,7 +685,7 @@ internal static class RoomsPilot
         Validate(options);
         seats ??= [];
         if ((options.Seats?.Length ?? 0) != seats.Count) throw new InvalidDataException("Rooms seats were configured but not activated.");
-        bool alphaEnabled = options.Features?.AlphaRoom == true;
+        bool alphaEnabled = options.Features?.AlphaRoom == true, personalMemory = options.Features?.PersonalMemory == true;
         if (!server.HasPrivateKey || !server.MatchesHostname("127.0.0.1", allowWildcards: false, allowCommonName: false) ||
             !server.Extensions.OfType<X509EnhancedKeyUsageExtension>().Any(ext => ext.EnhancedKeyUsages.Cast<Oid>().Any(oid => oid.Value == "1.3.6.1.5.5.7.3.1")) ||
             server.NotBefore.ToUniversalTime() > DateTime.UtcNow ||
@@ -695,7 +704,7 @@ internal static class RoomsPilot
             probe.Open();
             using var command = probe.CreateCommand();
             command.CommandText = "SELECT sqlite_version()";
-            Console.WriteLine($"Rooms SQLite version {CheckSqliteVersion(command.ExecuteScalar() as string)}");
+            Console.WriteLine($"Rooms SQLite version {CheckSqliteVersion(command.ExecuteScalar() as string, personalMemory)}");
         }
         var origin = new Uri($"https://127.0.0.1:{options.Port}/");
         var actor = new Caller(new Guid(Convert.FromHexString(options.OperatorCertificate).AsSpan(0, 16)));
@@ -763,6 +772,12 @@ internal static class RoomsPilot
             builder.Services.AddSingleton(_ => new ProjectMemoryRetention(memoryOperations ?? ProjectMemoryOperations.AzureVm));
             builder.Services.AddHostedService(sp => sp.GetRequiredService<ProjectMemoryRetention>());
         }
+        if (personalMemory)
+        {
+            builder.Services.AddSingleton(sp => new RoomsMemory(Installation(data), sp.GetRequiredService<ILogger<RoomsMemory>>(),
+                syntheticHooks?.Clock ?? TimeProvider.System, sp.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping));
+            builder.Services.AddHostedService(sp => sp.GetRequiredService<RoomsMemory>());
+        }
         SyntheticWorkspace? workspace = null;
         if (options.Features?.SyntheticRoom == true)
             builder.Services.AddSingleton<IWorkspaceProvider>(_ => workspace ?? throw new InvalidOperationException("Synthetic workspace did not start."));
@@ -771,14 +786,17 @@ internal static class RoomsPilot
         {
             if (options.Features is { SyntheticRoom: true } syntheticFeatures)
             {
-                string OpenToolDirectory()
+                // The Rooms store creates and checks the data folder.
+                string OpenDataDirectory()
                 {
                     _ = app.Services.GetRequiredService<IRoomStore>();
                     return data;
                 }
                 workspace = await SyntheticWorkspace.StartAsync(actor, origin, syntheticCancellation, syntheticHooks,
-                    openToolDirectory: syntheticFeatures.Tools ? OpenToolDirectory : null,
-                    liveDirectory: syntheticFeatures.LiveSessions ? data : null);
+                    openToolDirectory: syntheticFeatures.Tools ? OpenDataDirectory : null,
+                    liveDirectory: syntheticFeatures.LiveSessions ? data : null,
+                    openSessionDirectory: syntheticFeatures.SavedSessions ? OpenDataDirectory : null,
+                    connectors: syntheticFeatures.Connectors, engineering: syntheticFeatures.Engineering, personalMemory: personalMemory);
                 // Resolve the factory registration now so the application owns disposal even before serving any request.
                 _ = app.Services.GetRequiredService<IWorkspaceProvider>();
             }
@@ -798,7 +816,10 @@ internal static class RoomsPilot
                 app.MapWorkspace(origin, alpha, Authenticate);
                 app.MapAlphaRooms(origin, alpha, Authenticate);
             }
-            else app.MapRooms(origin, engine, Authenticate);
+            else app.MapRooms(origin, engine, Authenticate, memory: personalMemory);
+            // Opened only now, after the synthetic room's last turn.
+            if (personalMemory)
+                app.MapMemoryFeature(origin, app.Services.GetRequiredService<RoomsMemory>().Service, Authenticate, new(Enabled: true));
             if (workspace is not null)
             {
                 syntheticCancellation.ThrowIfCancellationRequested();
@@ -808,6 +829,7 @@ internal static class RoomsPilot
                 app.MapWorkspace(origin, workspace, Authenticate);
                 if (workspace.Live is { } live) app.MapSyntheticLive(origin, live, Authenticate);
                 Console.WriteLine(workspace.ReadSynthesis(actor));
+                if (workspace.Engineering is { } plan) Console.WriteLine(plan.Describe(actor));
             }
             return app;
         }

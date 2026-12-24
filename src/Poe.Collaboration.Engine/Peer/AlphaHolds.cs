@@ -29,8 +29,9 @@ public sealed record AlphaHoldRelease(long Sequence, Guid OwnerId, Guid Idempote
 
 public static class AlphaAccounts
 {
-    // SeatHoldKey.Id from A02 (#175): lower-case provider, then the upper-case local account SID.
-    static readonly Regex HoldKey = new(@"\A(?:claude|codex|antigravity)-S-1-5-21-(?:[1-9][0-9]{0,9}-){3}[1-9][0-9]{0,9}\z",
+    // SeatHoldKey.Id from A02 (#175): lower-case provider, then the upper-case local account SID. The runtime's
+    // NativeSeatProvider is the list of providers. This package cannot see it, so --alpha-holds checks that none is missing here.
+    static readonly Regex HoldKey = new(@"\A(?:claude|codex|antigravity|grok)-S-1-5-21-(?:[1-9][0-9]{0,9}-){3}[1-9][0-9]{0,9}\z",
         RegexOptions.CultureInvariant);
 
     public static bool IsHoldKey(string? id) => id is { Length: <= 128 } && HoldKey.IsMatch(id);

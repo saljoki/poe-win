@@ -8,8 +8,8 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 
 | Item | State |
 | --- | --- |
-| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 335 checks in `tests/Poe.Providers.Google.Tests` (204 before the acceptance tooling, 130 before the enrollment follow-up) |
-| One protocol implementation | **Done in the stacked PR:** the overnight adapter (`PoeWin.AntigravityCli`) uses `AntigravityStream` and `AntigravityInvocation`. The parity suite runs both hosts on 49 scenarios |
+| Offline adapter, transcript and invocation (`src/Poe.Providers.Google`) | Done; 456 checks in `tests/Poe.Providers.Google.Tests` (204 before the acceptance tooling, 130 before the enrollment follow-up) |
+| One protocol implementation | **Done in the stacked PR:** the overnight adapter (`PoeWin.AntigravityCli`) uses `AntigravityStream` and `AntigravityInvocation`. The parity suite runs both hosts on 60 scenarios |
 | Permission for this use under the Antigravity terms | **Owner decision, 2026-12-07: permitted for personal use** (below) |
 | Owner's plan, login method and credit settings | Not verified; needs the operator at enrollment |
 | Operator pin tooling (`AntigravityPinCandidate`) | **Done.** Inspects an installed `agy.exe` and produces a candidate for review: path, SHA-256, SHA-512, version, match with Google's updater manifest, Authenticode signer. It never produces a pin (below, Client pin) |
@@ -19,7 +19,7 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 | Client pinning (`AntigravityClientPin`) | **Mechanism done; no pin yet.** A pin holds `agy --version`, the SHA-256 of `agy.exe` and the SHA-512 from Google's CLI auto-updater manifest. The executable is checked against it before every launch, so a background self-update fails closed until re-verified. `Pinned` stays null until an operator verifies an install and the pin is reviewed |
 | Enrollment record (`AntigravityEnrollmentRecord`) | **Done.** The operator's evidence (owner decision, plan, login method, `useG1Credits`, credit overages, client identity, C28/C27 approvals, pilot) in a strict 4 KiB operator file, dated between the owner's decision and now. The decision and each approval must equal the host-owned reference for its own role (`AntigravityApprovals`, changed only by a reviewed commit; no C27 runtime approval yet, so containment stays off). Two separate results: `EvaluatePilot` gives `AntigravityPilotEligibility` (its own type) for the one operator pilot, only while no pilot evidence exists; `EvaluateRoutine` gives `AntigravityRoutineEnrollment`, the only thing `ForWindowsSeat` takes, and needs a pilot that reported the pinned model, ran between the record and now, and spent no credits. Both grants have private constructors and come only from evaluating a record, so the composition root (a friend assembly) cannot build either, and nothing it can read from pilot eligibility is accepted by the routine factory. `AntigravityEnrollment` is only a read-only view of the items; no seat factory accepts one |
 | Per-launch seam for C27 (`AntigravityLaunch.Prepare`) | **Done.** Pin, then profile, then a fresh empty turn directory; returns a disposable plan or a refusal code. The plan holds the checked executable open (write and delete sharing denied, enforced on Windows) until disposed. `Confirm()` repeats every check (executable, profile, empty turn directory) immediately before process creation and never succeeds after disposal; `ApplyEnvironment` sets the child's profile variables to the checked home and refuses after disposal |
-| Seat runtime and host wiring (C27), policy (C28), 3+ participant rooms (C26/C13) | C28 approved at `c676935` (#136). C27 host wiring not started: the exact interface is below (C27 interface) and on [#126](https://github.com/saljoki/poe-win/issues/126) |
+| Seat runtime and host wiring (C27), policy (C28), 3+ participant rooms (C26/C13) | C28 approved at `c676935` (#136). C27 has a contained launcher for the [drill's stand-in only](windows-runtime.md#grok-and-antigravity-seats-114-164); the Alpha host runs that stand-in in a [three-provider room](alpha-host.md#native-seat-composition), in tests only. Host wiring for a real client is not started: the exact interface is below (C27 interface) and on [#126](https://github.com/saljoki/poe-win/issues/126) |
 | Operator pilot | Not run. Runbook below (Pilot runbook) |
 | Gemini Developer API | Not implemented. A separate route that needs owner approval, a credential and a budget |
 
@@ -88,7 +88,7 @@ What the client can prove, and what it cannot:
 
 **Reviewed attestation.** The enrollment record is the operator's attestation. `NoPaidRouteVerified` is true only when the exact bytes parsed from the operator file hash to `AntigravityApprovals.Current.EnrollmentRecordSha256`, set by a reviewed commit after a reviewer has compared the record with the operator's evidence (screenshots of the account's Plan and AI Credit Overages pages, the enrollment check output). A record changed in code after parsing, or built in code, is never the reviewed one. Adding pilot evidence changes the digest, so routine use needs a second review, and that review closes pilot eligibility at the same time.
 
-**Usage-limit hold.** The seat factories require the host's durable store (`IAntigravityUsageHold`: `Read()`, `TryBegin(owner, launch)`, `End(launch, usageLimited)`); there is no default for the native route, and only the fixture route keeps it in memory. Every launch is admitted by `TryBegin`, which in one store transaction refuses while a hold or another owner's unended launch is recorded, and otherwise records the launch as begun, before anything starts; after admission, cancellation and the deadline are checked again and the timeout is built from the time remaining then. Every launch is recorded as ended afterwards; a usage-limit stop's end also records the hold. If `TryBegin` refuses or fails nothing is launched; a failure also latches the adapter (the hold check, `TryBegin`, `End`, and every read and write of the local latch run under one lock per adapter — the provider call does not — so admission and a failed `End` are always ordered, so a concurrent turn can never be admitted after another turn's admission became uncertain; admitted turns still run concurrently), because the store may have committed the admission and lost only its acknowledgement (a reconstructed adapter then sees that unended launch as foreign) (`antigravity.usage-hold-unavailable`). While the store records a hold, or a launch that is not one of this adapter's own in flight (an earlier adapter's launch whose end was never recorded: a failed write or a crash), or cannot be read, every turn in every room returns `UsageLimited` (`antigravity.usage-hold`) without launching and `HealthAsync` reports `UsageLimited`. A failed `End` also latches the current instance. So a hold that could not be recorded keeps the seat blocked across reconstruction and restart. Only the host clears the hold and unended launches, after the operator has reviewed them and the plan's quota has reset. A sign-in stop does not hold.
+**Usage-limit hold.** The seat factories require the host's durable store (`IAntigravityUsageHold`: `Read()`, `TryBegin(owner, launch)`, `End(launch, usageLimited)`); there is no default for the native route, and only the fixture route keeps it in memory. Every launch is admitted by `TryBegin`, which in one store transaction refuses while a hold or another owner's unended launch is recorded, and otherwise records the launch as begun, before anything starts; after admission, cancellation and the deadline are checked again and the timeout is built from the time remaining then. A launch is recorded as ended once its ending is certain; a usage-limit stop's end also records the hold, even when the turn was cancelled or its deadline passed first (the caller then still gets `Cancelled` or `TimedOut`). An `Unknown` turn, or a launcher that throws, may have left the client running: that launch stays unended and holds the seat, as it does for Claude and Codex. If `TryBegin` refuses or fails nothing is launched; a failure also latches the adapter (the hold check, `TryBegin`, `End`, and every read and write of the local latch run under one lock per adapter — the provider call does not — so admission and a failed `End` are always ordered, so a concurrent turn can never be admitted after another turn's admission became uncertain; admitted turns still run concurrently), because the store may have committed the admission and lost only its acknowledgement (a reconstructed adapter then sees that unended launch as foreign) (`antigravity.usage-hold-unavailable`). While the store records a hold, or a launch that is not one of this adapter's own in flight (an earlier adapter's launch whose end was never recorded: a failed write or a crash), or cannot be read, every turn in every room returns `UsageLimited` (`antigravity.usage-hold`) without launching and `HealthAsync` reports `UsageLimited`. A failed `End` also latches the current instance. So a hold that could not be recorded keeps the seat blocked across reconstruction and restart. Only the host clears the hold and unended launches, after the operator has reviewed them and the plan's quota has reset. A sign-in stop does not hold.
 
 ## Permission: owner decision
 
@@ -127,14 +127,16 @@ Each host has only its own outcome mapping:
 Rules that now apply to both:
 - `init` must list no tools.
 - A session that started and ended without a result is never a provider stop, whatever stderr says, because it may already have run.
+- A sign-in or quota stop that the result reports decides, also when more output follows it. Overnight, that defers the provider instead of failing the attempt.
+- A last line that was cut off says nothing. Overnight, that changes only the reason of the setup stop or failed turn.
 
-The overnight suite (`tests/PoeWin.Tests`) covers both rules. Its checks fail against the earlier overnight reader.
+The overnight suite (`tests/PoeWin.Tests`) covers the first two rules. Its checks for them fail against the earlier overnight reader. The parity scenarios cover the other two.
 
-**Parity:** `tests/Poe.Providers.Google.Tests` runs the overnight adapter, through reflection, against a stub CLI that accepts only the shared vector. The Rooms transcript must agree on all 49 scenarios.
+**Parity:** `tests/Poe.Providers.Google.Tests` runs the overnight adapter, through reflection, against a stub CLI that accepts only the shared vector. The Rooms transcript must agree on all 60 scenarios.
 
 **Compiled, not copied, in this package's own namespace.** `AntigravityProfile.cs` and `OperatorFile.cs` are the overnight sources, compiled into `Poe.Providers.Google.Reused` by a build step that rewrites only the file-scoped `namespace PoeWin;` line (the build fails unless each file declares exactly that line once). This package therefore defines no internal `PoeWin.*` type, so the C27 composition root can reference it together with the Grok package, or compile the overnight files itself, without CS0433/CS0436.
 
-**Overnight regression guard.** The overnight path is unchanged. The suite pins the shared vector, `--settings` document, stdin event and environment allow-list byte for byte as on `main` at `a35bc5c`, checks that the overnight assembly still defines its own `PoeWin.AntigravityProfile` and `PoeWin.OperatorFile`, and runs the overnight and reused profile checks on the same profiles (clean, credits on, Cloud project, ADC on and off, hooks, legacy settings, skills), which must decide identically.
+**Overnight regression guard.** Apart from the rules above, the overnight path is unchanged. The suite pins the shared vector, `--settings` document, stdin event and environment allow-list byte for byte as on `main` at `a35bc5c`, checks that the overnight assembly still defines its own `PoeWin.AntigravityProfile` and `PoeWin.OperatorFile`, and runs the overnight and reused profile checks on the same profiles (clean, credits on, Cloud project, ADC on and off, hooks, legacy settings, skills), which must decide identically.
 
 ## The turn
 
@@ -151,15 +153,17 @@ The overnight suite (`tests/PoeWin.Tests`) covers both rules. Its checks fail ag
 | CLI behaviour | TurnResult |
 | --- | --- |
 | `init` confirms the pinned model, the turn directory and `strict`; text-only steps; `SUCCESS` with a non-empty answer within 16 KiB; exit 0 | Success, with usage when `total_tokens` reconciles the counters, otherwise null |
-| Sign-in or quota stop (result error or stderr; before or after init) | AuthRequired / UsageLimited |
+| Sign-in or quota stop in the result, whatever follows it | AuthRequired / UsageLimited |
+| Sign-in or quota stop on stderr, when no session has started, or beside a failed result or a non-zero exit after a result | AuthRequired / UsageLimited |
 | Mismatch before init (model, directory, permissions, a tool list that is missing, malformed or not empty, malformed output, non-UTF-8, unknown event, no result) | Failed `antigravity.setup.*`. Nothing reached the model |
-| Tool, subagent or tool-info activity after init | Failed `provider.tool_call` |
-| Malformed output, extra data after the result, an error result, or a non-zero exit after a result | Failed `antigravity.turn.*` |
+| Tool, subagent or tool-info activity after init | Failed `provider.tool_call`, whatever stderr says. The CLI is ended there and nothing after it is read. If it was at its quota, the next turn meets that and holds the seat then. Nothing is paid for, because paid credits are switched off at launch |
+| Malformed output or extra data after the result, whatever stderr says; any other error result, or a non-zero exit after a result | Failed `antigravity.turn.*` |
+| A last line without its newline | It counts if it is a complete record. If it cannot be read, it was cut off, and the turn ends as if it had not been written. After a result it is extra data like any other |
 | Session started, no result (whatever stderr says) | **Unknown** `antigravity.no-result` |
 
 Diagnostic codes are fixed strings. Neither the CLI's error text nor its native conversation ID reaches the result. The public `AntigravityReading` keeps the error text internal: it can be classified, but it is not a public member and is not in `ToString`. A stop carries only a fixed code.
 
-Cancellation is observed while the transcript waits for the process to exit and for stderr to drain. A launcher that cannot then establish that the process ended returns Unknown (`runtime.cleanup_unverified`), as the other seats do.
+A turn that is cancelled or runs out of time is still read to its end. The launcher ends the CLI at once, which ends both pipes, and the transcript reads what they still hold, whether or not it had been read before the stop. The table above is then applied once, to all of it. Two results are returned. After `UsageLimited` the adapter records the hold. After `Unknown` it leaves the launch unended, so the seat stays held until the operator has recovered it. Anything else ends as cancelled. So does a turn that the CLI had not ended itself: when it still ran, had reported no result, and its output was neither broken nor seen to end before the stop, the session could have gone on, whatever stderr says. A line that only the stop cut short does not count as broken. An answer from a CLI that had not exited is no quota stop either. The launcher bounds the wait: a process whose end it cannot establish is Unknown (`runtime.cleanup_unverified`), as for the other seats.
 
 - **Usage.** The reference does not say whether input includes cache reads or whether output includes thinking. Its own streaming example includes both: input 10,418 plus output 589 gives total 11,007, with thinking 551 and cache-read 8,113 already counted. So each way of counting is tried against `total_tokens`, and usage is reported only when every reading that reconciles gives the same result. The contract's input includes cache reads, and thinking counts as output. That example gives input 10,418 and output 589. A reading that counts thinking inside output needs thinking no larger than output, and one that counts cache reads inside input needs cache-read no larger than input. A counter that is present but invalid makes usage unknown, and a missing optional counter is zero. A failed result reports its usage whether or not it carries an error detail.
 
@@ -179,7 +183,7 @@ Cancellation is observed while the transcript waits for the process to exit and 
 
 ## C27 interface
 
-Everything C27 calls is in `Poe.Providers.Google`. `Poe.Runtime.Windows.Collaboration` is a friend assembly, so it reaches the `internal` members named here. It must not call any other internal member: the overloads that take a pin or approval references exist only for the offline checks.
+Everything C27 calls is in `Poe.Providers.Google`. `Poe.Runtime.Windows.Collaboration` is a friend assembly, so it reaches the `internal` members named here. It must not call any other internal member: the overloads that take a pin or approval references exist only for the offline checks, which include the disposable seat drill.
 
 1. **Feature code.** Off by default. While it is off, none of the calls below is made and no Antigravity registration exists.
 2. **Evidence**, once per host start and again before each pilot or routine seat is built:
@@ -205,7 +209,7 @@ Everything C27 calls is in `Poe.Providers.Google`. `Poe.Runtime.Windows.Collabor
    3. Build `ProcessStartInfo(plan.Executable)` with `plan.Arguments`, `plan.WorkingDirectory` and redirected stdio. Call `plan.ApplyEnvironment(start.Environment)`.
    4. Call `plan.Confirm()` immediately before `Process.Start`. A non-null result refuses as in step 2.
    5. Start the process, write `plan.StdinLine` and a newline, close stdin, then dispose the plan.
-   6. Return `await AntigravityTranscript.CaptureAsync(stdout, stderr, exit, turnDirectory, cancellation)`.
+   6. Return `await AntigravityTranscript.CaptureAsync(stdout, stderr, exit, turnDirectory, cancellation)`. `exit` is the CLI's own exit code. When the turn is stopped, look at the process once more, end its tree at once, and give null if it still ran: the capture ends only when the pipes and `exit` do.
    7. Clean up the process tree. Return `Unknown` (`runtime.cleanup_unverified`) when you cannot establish that the process ended.
 6. **Usage hold store (required).** Implement `IAntigravityUsageHold` over durable storage outside any restorable volume: `TryBegin` must decide and record atomically (one transaction) and `End` must be durable, each before returning, throwing otherwise; `Read` returns the hold and every launch begun but not ended, and throws if it cannot read them. At start-up, unended launches from an earlier process stay in the store and keep the seat held: show them to the operator, and clear them (with the hold) only on the operator's explicit recovery after the plan's quota has reset.
 7. **Operator commands** (optional, read-only), as `PoeWin.exe` subcommands run by an administrator:
@@ -221,8 +225,8 @@ Everything C27 calls is in `Poe.Providers.Google`. `Poe.Runtime.Windows.Collabor
 Other packages:
 - **C28 (policy):** the provider terms and entitlement gate; non-sensitive rooms only; no paid fallback.
 - **C26/C13 (contracts and registry):**
-  - v1 rooms have exactly two participants. The three-peer check here drives the adapters directly over one shared context.
-  - The engine path for 3+ participants, mode strategies and a capability/model descriptor wait for v2.
+  - v1 rooms have exactly two participants. Alpha Rooms take two or three. The three-peer check here drives the adapters directly over one shared context; the integration checks (`--alpha-host`) run three providers through the Alpha host.
+  - A capability/model descriptor waits for v2.
   - Antigravity registers as its own provider identity with the pinned model and no fixed role.
 
 ## Operator runbook
@@ -342,15 +346,15 @@ Once that merges, `EvaluateRoutine` admits routine use, and the old pre-pilot re
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 335 checks on Linux (Windows skips the symlink checks and adds the real Authenticode checks):
+`dotnet run --project tests/Poe.Providers.Google.Tests -c Release` (.NET 10; CI discovers it with the other `Poe.*.Tests`). There are 456 checks on Linux (Windows skips the symlink checks and adds the real Authenticode checks):
 
-- parity with the overnight adapter on 49 scenarios, plus the vector and settings;
+- parity with the overnight adapter on 60 scenarios, plus the vector and settings;
 - Rooms transcript decisions, usage and leak checks;
 - invocation, settings and environment;
 - profile refusals for every paid setting, MCP and hooks files, and a non-empty turn directory;
 - adapter refusals, the native enrollment gates and the Gemini API refusal;
 - single-launch stops, the usage-limit hold, cancellation, the deadline and Unknown;
-- three peers over one shared context;
+- three peers over one shared context, without a room host;
 - client pinning (self-update, manifest hash, links), the enrollment record (every item, pilot credits, strict parsing), the C27 handoff (pilot eligibility can never supply a routine seat, checked over every friend-visible member) and the per-launch plan's order and refusals;
 - the executable path (fully qualified, canonical, no linked ancestor; relative, non-canonical and linked paths refused), the build step's namespace guard run through MSBuild on bad input, case-insensitive variable names, the record and manifest size bounds;
 - the reviewed-pin mechanism (no public call takes a pin or approvals, the pin and approvals types' own members included), the operator pin candidate, real Authenticode on Windows, the enrollment check and draft record, the reviewed billing attestation, and the overnight regression guard.

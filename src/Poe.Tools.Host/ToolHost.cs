@@ -19,7 +19,8 @@ public sealed record TurnToken(string Value)
 /// MCP client presents only the turn token. Everything about who is calling comes from the session, never from MCP.
 /// Reads go through ReadGateway (canonical keys, budgets, bounding, revocation withholding) and, underneath it, through
 /// durable receipts: a read is claimed before it runs and completed after, so a restart replays a completed read without
-/// running it again and reports an unfinished one as Unknown. Not routed: C27 mounts it behind a feature gate.
+/// running it again and reports an unfinished one as Unknown. The Rooms host mounts it only with the Tools flag, for the
+/// synthetic Planner. No provider client is given it.
 /// </summary>
 public sealed class ToolHost
 {
@@ -95,6 +96,11 @@ public sealed class ToolHost
         Audit(null, "session", "session.denied");
         return null;
     }
+
+    /// <summary>The turn a token is live for, or null, without an audit row: the listener chooses a request allowance with
+    /// it before the endpoint authenticates (and audits) the request. It grants nothing.</summary>
+    public Guid? LiveTurn(string? token) =>
+        token is { Length: > 0 and <= 128 } && sessions.TryGetValue(Hash(token), out var session) ? session.Binding.TurnId : null;
 
     /// <summary>The MCP endpoint for a turn, or null for any token that is not a live session.</summary>
     public McpPeer? Peer(string? token) => Authenticate(token)?.Peer;

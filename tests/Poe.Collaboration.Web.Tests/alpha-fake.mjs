@@ -35,7 +35,7 @@ export function seatAccount(provider, sid, agentIds, seat = {}) {
   return { accountKey: provider + '-' + sid, provider, agentIds, legacy: false,
     seat: { availability: 'ready', code: null, usageHold: 'clear', ...seat } };
 }
-const HOLD_KEY = /^(claude|codex|antigravity)-S-1-5-21-(?:[1-9][0-9]{0,9}-){3}[1-9][0-9]{0,9}$/;
+const HOLD_KEY = /^(claude|codex|antigravity|grok)-S-1-5-21-(?:[1-9][0-9]{0,9}-){3}[1-9][0-9]{0,9}$/;
 const HOLD_OF = { 'peer.usageLimited': 'usageLimited', 'peer.authRequired': 'authRequired', 'peer.turnUnknown': 'unknown' };
 void randomUUID;
 
