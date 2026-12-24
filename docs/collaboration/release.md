@@ -70,15 +70,18 @@ Use `whatsapp` in place of `telegram` for the other channel.
 Channels need a stricter `rooms` folder than the rest of the pilot. Administrators must own it, and it must admit exactly one ordinary user account, the Rooms host, besides SYSTEM and Administrators. That account may read the folder and create subdirectories in it, but must not have Full control, or permission to delete what the folder contains, change its access or take ownership.
 
 - **Commands and host:** both refuse a folder, `channels.json` or credential that Administrators do not own, that admits any other account, or that the host account could change or replace.
-- **Commands only:** the folder must also name the host clearly, because the commands go on to give that account access. They refuse a folder with any deny rule, with no ordinary account or a group in its place, or whose account cannot open the folder itself. Remove deny rules. The host does not look for them: one can only take access away from it.
+- **Commands only:** the folder must also name the host clearly, because the commands go on to give that account access. They refuse a folder with any deny rule, with no ordinary account or a group in its place, or whose account cannot open the folder itself. Remove deny rules. The host does not look for them: one can only take access away from it. The commands also refuse a `channels.lock` that the host account could open, because the host could then hold them up.
 
 The files are all under that folder:
 
 | Path | Holds | Access |
 |---|---|---|
 | `channels.json` | Bound account and creator IDs, allowed rooms, expiry, and a digest of an approved message. No credential and no message text | SYSTEM and Administrators full, Rooms host read |
+| `channels.lock` | Nothing. A command holds it open while it changes `channels.json` or a credential. It stays when the command ends | SYSTEM and Administrators full, Rooms host none |
 | `channel-secrets` | One machine-DPAPI file per credential | SYSTEM and Administrators full, Rooms host read |
 | `channels` | Polling position, receipts, claims and `health.json` | SYSTEM and Administrators full, Rooms host modify |
+
+The commands change these files one at a time, so what one console has done is not undone by another that started earlier. A command waits up to ten seconds for another one, then prints `busy` and changes nothing. No command keeps the others waiting while it asks you something or waits for the phone or the provider. If you revoke a channel or change its credential while `bind` waits, `bind` ends with `credential-changed` and binds nothing. After that, or if `bind` ends with `busy`, revoke before you start again: `bind` may have left a polling position.
 
 The host reads `channels.json` again for every decision, so pausing, denying or revoking applies to the next command. If it cannot read the file, it refuses the command. It copies each route's state, counters, last fault code and cooldown to `channels\health.json` every 30 seconds. The host account can write that file, so `status` prints it only if every value is one the host can produce; otherwise it prints `Host report: unreadable` and exits with an error. Keep the `channels` folder when you revoke. Its claims stop an old message from being posted twice, and an approved one from being sent twice.
 

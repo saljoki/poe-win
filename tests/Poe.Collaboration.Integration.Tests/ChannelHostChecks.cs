@@ -49,6 +49,7 @@ internal static class ChannelHostChecks
         await Reports();
         await Commands();
         await Cleanup();
+        await Races();
         await Host(server, peer);
         await Approvals(server, peer, loopback);
         if (OperatingSystem.IsWindows()) WindowsAccess();
@@ -328,12 +329,15 @@ internal static class ChannelHostChecks
         readonly SortedDictionary<long, object> updates = [];
         readonly List<(long Chat, string Text)> sent = [];
         TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        long next = 100, confirmed;
+        long next = 100, confirmed, given;
         // Telegram times have one-second precision, and a short command must be later than its selection.
         long time = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 120;
         internal int Requests;
         // The provider takes the text and then its answer is lost.
         internal volatile bool LoseAnswer;
+        // The last update there is, and the last one the bot was given.
+        internal long Last { get { lock (gate) return next; } }
+        internal long Given { get { lock (gate) return given; } }
         internal IReadOnlyList<(long Chat, string Text)> Sent { get { lock (gate) return [.. sent]; } }
 
         internal long Say(string text, long sender = Creator, long? message = null, long? date = null)
@@ -390,7 +394,7 @@ internal static class ChannelHostChecks
                         {
                             if (offset > confirmed) { confirmed = offset; Signal(); }
                             foreach (long old in updates.Keys.Where(k => k < offset).ToArray()) updates.Remove(old);
-                            if (updates.Count > 0) { result = updates.Values.ToArray(); break; }
+                            if (updates.Count > 0) { result = updates.Values.ToArray(); given = updates.Keys.Max(); break; }
                             wait = changed.Task;
                         }
                         await wait.WaitAsync(cancellation);
@@ -416,12 +420,13 @@ internal static class ChannelHostChecks
             using var telegram = new FakeTelegram();
             string offered = Token;
             int asked = 0;
+            Action typed = () => { };
             var output = new StringWriter();
-            async Task<(int Code, string Text)> Do(string line, bool live = true)
+            async Task<(int Code, string Text)> Do(string line, bool live = true, IChannelSecretStore? from = null)
             {
                 output.GetStringBuilder().Clear();
-                var commands = new ChannelCommands(files, store, () => ChannelCommands.Lanes(home, Flip), output,
-                    () => { asked++; return new ChannelSecret(offered); }, live, telegram);
+                var commands = new ChannelCommands(files, from ?? store, () => ChannelCommands.Lanes(home, Flip), output,
+                    () => { asked++; typed(); return new ChannelSecret(offered); }, live, telegram);
                 int code = await commands.ExecuteAsync(line.Split(' '));
                 return (code, output.ToString());
             }
@@ -458,12 +463,18 @@ internal static class ChannelHostChecks
                 offered = Token;
                 Check((await Do("bind telegram")).Text.Contains("credential-unavailable"), "binding needs a stored credential");
                 Check(await Do("store telegram") is (0, var stored) && !stored.Contains(Token) && Value(store, Telegram) == Token, "a separate credential is stored and never shown");
-                var binding = Do("bind telegram");
-                while (!output.ToString().Contains("ROOMS-")) await Task.Delay(10);
-                string code = output.ToString().Split(": ")[1].Trim();
-                telegram.Say("hello", Stranger);
-                telegram.Say(code, date: DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-                var bound = await binding.WaitAsync(TimeSpan.FromSeconds(20));
+                long answer = long.MaxValue;
+                async Task<(int Code, string Text)> Bind(IChannelSecretStore? from = null)
+                {
+                    var binding = Do("bind telegram", from: from);
+                    while (!output.ToString().Contains("ROOMS-")) await Task.Delay(10);
+                    string code = output.ToString().Split(": ")[1].Trim();
+                    telegram.Say("hello", Stranger);
+                    Volatile.Write(ref answer, telegram.Last + 1);
+                    telegram.Say(code, date: DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                    return await binding.WaitAsync(TimeSpan.FromSeconds(20));
+                }
+                var bound = await Bind();
                 var entry = files.Load().Find(ChatChannel.Telegram);
                 Check(bound.Code == 0 && entry is { Paused: false, Rooms.IsEmpty: true } && entry.Enrollment.CreatorId == Creator.ToString(),
                     "the phone that sends the code is bound, with no room allowed");
@@ -489,6 +500,28 @@ internal static class ChannelHostChecks
                     (await Do("deny telegram pilot")).Code == 1, "a room can be denied once");
                 Check((await Do("revoke telegram", live: false)).Code == 0 && files.Load().Channels.IsEmpty && store.Read(Telegram) is null &&
                     !File.Exists(files.Cursor(ChatChannel.Telegram)), "revoking works without approval and removes the enrollment, credential and position");
+
+                // What another console does once the phone's code has arrived and the credential was checked for the last time.
+                async Task<(int Code, string Text)> Interrupted(Action act)
+                {
+                    bool acted = false;
+                    answer = long.MaxValue;
+                    return await Bind(new WatchedSecrets(store, () => { if (!acted && telegram.Given >= Volatile.Read(ref answer)) { acted = true; act(); } }));
+                }
+                ChannelCommands Other() => new(files, store, () => throw new InvalidOperationException("asked"), new StringWriter(), () => throw new InvalidOperationException("asked"), true);
+                await Do("store telegram");
+                int revoked = -1;
+                Check(await Interrupted(() => revoked = Other().ExecuteAsync(["revoke", "telegram"]).Result) is (1, var late) && late.Contains("credential-changed") &&
+                    revoked == 0 && files.Load().Channels.IsEmpty, "a phone that is bound while the channel is revoked stays out");
+                Check((await Do("revoke telegram")).Code == 0 && !File.Exists(files.Cursor(ChatChannel.Telegram)), "revoking again clears what that binding left");
+                await Do("store telegram");
+                var elsewhere = ChannelSettings.Empty.With(ChatChannel.Telegram, new(enrolled, true, []));
+                Check(await Interrupted(() => files.Save(elsewhere)) is (1, var twice) && twice.Contains("already-enrolled") && files.Load().Channels.Single() is { Paused: true } there &&
+                    there.Enrollment == enrolled, "a phone that is bound in the meantime, and paused, is not replaced");
+                await Do("revoke telegram");
+                typed = () => files.Save(elsewhere);
+                Check(await Do("store telegram") is (1, var slow) && slow.Contains("already-enrolled") && store.Read(Telegram) is null,
+                    "a channel enrolled while the credential is typed keeps its own");
             }
             else Console.WriteLine("SKIP channels: the enrollment walk-through runs on Linux; Windows checks the real folders and DPAPI");
         }
@@ -560,6 +593,92 @@ internal static class ChannelHostChecks
             Check(!File.Exists(cursor), "revoke removes the position once nothing stands in its way");
         }
         finally { Directory.Delete(home, true); }
+    }
+
+    // A command reads this clock between loading the configuration and saving it. That is where another console's command starts.
+    sealed class CommandClock : TimeProvider
+    {
+        internal Action? Read, Waiting;
+        // Hours that pass between two questions.
+        internal int Hours;
+        int asked;
+        public override DateTimeOffset GetUtcNow()
+        {
+            Interlocked.Exchange(ref Read, null)?.Invoke();
+            return DateTimeOffset.UtcNow;
+        }
+        // The first question starts a wait for the lock. Another one means that the lock is taken.
+        public override long GetTimestamp()
+        {
+            int times = Interlocked.Increment(ref asked);
+            if (times > 1) Waiting?.Invoke();
+            return base.GetTimestamp() + times * Hours * 3600 * TimestampFrequency;
+        }
+    }
+
+    // Two consoles at once: a command that said it is done is not undone by the other one.
+    static async Task Races()
+    {
+        string root = RoomsFolder();
+        try
+        {
+            var files = Files(root);
+            files.Prepare();
+            ChannelRoom pilot = Allowed("pilot", Guid.NewGuid()), other = Allowed("other", Guid.NewGuid());
+            var message = new Message(Guid.NewGuid(), pilot.RoomId, 3, SenderKind.Operator, Guid.NewGuid(), [], MessageKind.Question, null, null, DateTimeOffset.UtcNow,
+                "Build passed.", [], "fixture", Visibility.Room);
+            Task<(int Code, string Text)> Do(string line, CommandClock clock, Func<bool>? confirm = null) => Task.Run(async () =>
+            {
+                var output = new StringWriter();
+                int code = await new ChannelCommands(files, new ChannelSecretFiles(files.Secrets, files.Check, Flip, Flip), () => throw new InvalidOperationException("asked"), output,
+                    () => throw new InvalidOperationException("asked"), false, clock: clock, readMessage: (_, _, _) => Task.FromResult<Message?>(message), confirm: confirm).ExecuteAsync(line.Split(' '));
+                return (code, output.ToString());
+            });
+            ChannelEntry? Entry() => files.Load().Find(ChatChannel.Telegram);
+            string approve = "approve telegram pilot 3", again = $"allow telegram pilot {pilot.RoomId} 5", add = $"allow telegram third {Guid.NewGuid()} 5";
+            static string Names(ChannelEntry? entry) => string.Join(' ', entry!.Rooms.Select(r => r.Alias + (r.Approval is null ? "" : "+")));
+            foreach (var (first, second, kept) in new (string, string, Func<ChannelEntry?, bool>)[] {
+                (approve, "pause telegram", e => e is { Paused: true } && Names(e) == "pilot other" && e.Rooms.All(r => r.GrantId != pilot.GrantId)),
+                (approve, "deny telegram pilot", e => Names(e) == "other"), (approve, "deny telegram other", e => Names(e) == "pilot+"),
+                (approve, "revoke telegram", e => e is null), (approve, again, e => Names(e) == "other pilot" && e!.Rooms[1].GrantId != pilot.GrantId),
+                (add, "pause telegram", e => e is { Paused: true } && Names(e) == "pilot other third"), (add, "deny telegram other", e => Names(e) == "pilot third"),
+                (add, "revoke telegram", e => e is null) })
+            {
+                files.Save(ChannelSettings.Empty.With(ChatChannel.Telegram, new(enrolled, false, [pilot, other])));
+                using var done = new ManualResetEventSlim();
+                var waits = new TaskCompletionSource();
+                CommandClock mine = new(), theirs = new() { Waiting = () => { waits.TrySetResult(); done.Wait(); } };
+                Task<(int Code, string Text)>? rival = null;
+                void Meet()
+                {
+                    rival = Do(second, theirs);
+                    // Either it is finished before this command saves, or it waits for this command.
+                    Task.WaitAny(rival, waits.Task);
+                }
+                if (first == add) mine.Read = Meet;
+                int mineDone = (await Do(first, mine, () => { mine.Read = Meet; return true; })).Code;
+                done.Set();
+                Check(mineDone == 0 && (await rival!).Code == 0 && kept(Entry()),
+                    $"'{string.Join(' ', second.Split(' ').Take(3))}' and '{string.Join(' ', first.Split(' ').Take(3))}' at the same time both count");
+            }
+
+            files.Save(ChannelSettings.Empty.With(ChatChannel.Telegram, new(enrolled, false, [pilot, other])));
+            string before = File.ReadAllText(files.Settings);
+            using (files.Hold(TimeProvider.System))
+            {
+                foreach (string line in new[] { "pause telegram", "resume telegram", "revoke telegram", add, "deny telegram pilot", approve })
+                    Check(await Do(line, new() { Hours = 1 }, () => true) is (1, var text) && text.Contains("telegram: busy; ") && File.ReadAllText(files.Settings) == before,
+                        $"'{line.Split(' ')[0]}' changes nothing while another command keeps the configuration to itself");
+                Check(ChannelFiles.ForHost(root).Load().Channels.Length == 1 && (await Do("status", new())).Code == 0, "the host and status can read the configuration meanwhile");
+            }
+            Check((await Do("pause telegram", new())).Code == 0 && new FileInfo(files.Lock).Length == 0, "the empty file that is left stops nobody");
+            Share(files.Lock);
+            Refuses<UnauthorizedAccessException>(() => files.Hold(TimeProvider.System), "a lock other accounts can open is refused");
+            File.Delete(files.Lock);
+            Directory.CreateDirectory(files.Lock);
+            Refuses<UnauthorizedAccessException>(() => files.Hold(TimeProvider.System), "a folder in place of the lock is refused");
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     // A junction on Windows, which an ordinary account can create.
@@ -937,7 +1056,8 @@ internal static class ChannelHostChecks
                 time = TimeProvider.System;
                 Save(new(enrolled, false, [allowed, second]));
                 foreach (var (what, change) in new (string, Action)[] {
-                    ("paused", () => Do("pause telegram").Wait()), ("bound to another phone", () => Save(Entry() with { Enrollment = enrolled with { CreatorId = Stranger.ToString() } })),
+                    ("paused", () => Do("pause telegram").Wait()), ("paused with the same grants", () => Save(Entry() with { Paused = true })),
+                    ("bound to another phone", () => Save(Entry() with { Enrollment = enrolled with { CreatorId = Stranger.ToString() } })),
                     ("without the room", () => Save(Entry() with { Rooms = [second] })), ("revoked", () => files.Save(ChannelSettings.Empty)),
                     ("with a new grant", () => Save(Entry() with { Rooms = [allowed with { GrantId = Guid.NewGuid() }, second] })) })
                 {
@@ -1113,6 +1233,14 @@ internal static class ChannelHostChecks
         public bool Delete(ChannelSecretName name) => throw new NotSupportedException();
     }
 
+    // Tells the check about every read, after it.
+    sealed class WatchedSecrets(IChannelSecretStore store, Action read) : IChannelSecretStore
+    {
+        public ChannelSecret? Read(ChannelSecretName name) { var secret = store.Read(name); read(); return secret; }
+        public void Write(ChannelSecretName name, ChannelSecret secret) => store.Write(name, secret);
+        public bool Delete(ChannelSecretName name) => store.Delete(name);
+    }
+
     static async Task WaitAsync(Func<bool> ready)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -1203,6 +1331,13 @@ internal static class ChannelHostChecks
             Exactly(credential, FileSystemRights.ReadAndExecute);
             Exactly(settings, FileSystemRights.Read);
             Check(!File.ReadAllText(credential.FullName, Encoding.Latin1).Contains(Token), "machine DPAPI protects the credential");
+            using (files.Hold(TimeProvider.System)) { }
+            var gate = new FileInfo(files.Lock);
+            var gateRules = gate.GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().ToArray();
+            Check(gateRules.Length == 2 && gate.GetAccessControl().AreAccessRulesProtected && gateRules.All(r => r.IdentityReference is SecurityIdentifier sid &&
+                (sid.IsWellKnown(WellKnownSidType.LocalSystemSid) || sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid))) &&
+                gate.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier holder && holder.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid),
+                "only SYSTEM and Administrators may open " + gate.Name);
 
             AsOrdinaryHost(() =>
             {
@@ -1225,6 +1360,8 @@ internal static class ChannelHostChecks
                     Refuses<UnauthorizedAccessException>(() => File.Move(spare, path, true), "an ordinary host account cannot replace " + name);
                     Refuses<UnauthorizedAccessException>(() => new FileInfo(path).SetAccessControl((FileSecurity)Access(false, user)), "an ordinary host account cannot take over " + name);
                 }
+                Refuses<UnauthorizedAccessException>(() => { using var open = new FileStream(host.Lock, FileMode.Open, FileAccess.Read, FileShare.None); }, "an ordinary host account cannot hold up the commands");
+                Refuses<UnauthorizedAccessException>(() => File.Delete(host.Lock), "an ordinary host account cannot delete " + Path.GetFileName(host.Lock));
                 Refuses<UnauthorizedAccessException>(() => File.WriteAllText(Path.Combine(host.Secrets, "new"), "1"), "an ordinary host account cannot add a credential file");
                 Refuses<UnauthorizedAccessException>(() => Put(ChannelSecretFiles.ForWindows(host.Secrets, host.CheckControlled), Telegram, Token + "2"),
                     "an ordinary host account cannot store a credential");
@@ -1271,6 +1408,13 @@ internal static class ChannelHostChecks
             Unsafe(settings, null, FileSystemRights.Modify, readFile, f => f.Load(), "a configuration the host can change is refused");
             Unsafe(settings, null, FileSystemRights.Read | FileSystemRights.Delete, readFile, f => f.Load(), "a configuration the host can delete is refused");
             Unsafe(settings, user, FileSystemRights.Read, readFile, f => f.Load(), "a configuration the host owns is refused");
+            // Only the commands use the lock, so the host has nothing to refuse here.
+            gate.SetAccessControl((FileSecurity)Access(false, null, Allow(FileSystemRights.Read, false)));
+            Refuses<UnauthorizedAccessException>(() => files.Hold(TimeProvider.System), "a lock the host can open is refused");
+            gate.SetAccessControl((FileSecurity)Access(false, user));
+            Refuses<UnauthorizedAccessException>(() => files.Hold(TimeProvider.System), "a lock the host owns is refused");
+            gate.SetAccessControl((FileSecurity)Access(false, null));
+            files.Hold(TimeProvider.System)!.Dispose();
             var rooms = new DirectoryInfo(root);
             Unsafe(rooms, null, FileSystemRights.FullControl, HostRules(user), f => f.Load(), "a rooms folder whose files the host can replace is refused");
             Unsafe(rooms, user, FileSystemRights.ReadAndExecute, HostRules(user), f => f.Load(), "a rooms folder the host owns is refused");

@@ -90,6 +90,18 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
     int Help() { output.WriteLine(Usage); return 2; }
     int Say(ChatChannel channel, string code, bool ok) { output.WriteLine($"{ChannelFiles.Name(channel)}: {code}"); return ok ? 0 : 1; }
 
+    // Every command that changes something decides and saves in here, from the configuration as it is now, so it cannot undo
+    // what another console has just done. The change neither asks nor prints: a person takes time, and a console stops a
+    // program that prints while text in the window is selected. Neither may keep the others waiting.
+    int Alone(ChatChannel channel, Func<ChannelSettings, (string Code, bool Ok)> change)
+    {
+        string code = "busy; another rooms-channel command is running, try again";
+        bool ok = false;
+        using (var held = files.Hold(clock))
+            if (held is not null) (code, ok) = change(files.Load());
+        return Say(channel, code, ok);
+    }
+
     // Until the owner approves a live account there is no use for a real credential, so none is accepted.
     int Store(ChatChannel channel)
     {
@@ -99,37 +111,56 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
         files.Prepare();
         using var secret = readSecret();
         if (secret is null) return Say(channel, "no-credential", false);
-        var outcome = ChannelEnrollment.StoreCredential(new(channel, ChannelSettings.Account), secret, secrets, lanes);
-        return Say(channel, outcome.Reason, outcome.Status == EnrollmentStatus.Stored);
+        return Alone(channel, settings =>
+        {
+            if (settings.Find(channel) is not null) return ("already-enrolled; revoke first", false);
+            var outcome = ChannelEnrollment.StoreCredential(new(channel, ChannelSettings.Account), secret, secrets, lanes);
+            return (outcome.Reason, outcome.Status == EnrollmentStatus.Stored);
+        });
     }
 
     async Task<int> BindAsync(ChatChannel channel, CancellationToken cancellation)
     {
         if (!live) return Say(channel, "live-not-approved", false);
-        var settings = files.Load();
-        if (settings.Find(channel) is not null) return Say(channel, "already-enrolled; revoke first", false);
+        if (files.Load().Find(channel) is not null) return Say(channel, "already-enrolled; revoke first", false);
         var lanes = reserved();
         files.Prepare();
         var challenge = ChannelEnrollment.Challenge(clock);
         output.WriteLine($"Send this from your phone to the new Rooms account within {ChannelEnrollment.ChallengeLifetime.TotalMinutes:0} minutes: {challenge.Code}");
         string cursor = files.Cursor(channel);
+        string? credential = Credential();
         var outcome = channel == ChatChannel.Telegram
             ? await ChannelEnrollment.BindTelegramAsync(ChannelSettings.Account, challenge, cursor, secrets, lanes, handler, null, clock, cancellation)
             : await ChannelEnrollment.BindWhatsAppAsync(ChannelSettings.Account, challenge, cursor, secrets, lanes, handler, null, clock, cancellation);
         if (outcome is not { Status: EnrollmentStatus.Bound, Record: { } record }) return Say(channel, outcome.Reason, false);
-        // Bound to nobody's rooms yet: each room is allowed separately.
-        files.Save(files.Load().With(channel, new(record, false, [])));
-        return Say(channel, "bound", true);
+        return Alone(channel, settings =>
+        {
+            if (settings.Find(channel) is not null) return ("already-enrolled; revoke first", false);
+            // A revoke that is done has removed the credential. The phone must not come back after it.
+            if (Credential() is not { } now || now != credential) return ("credential-changed; revoke, then start again", false);
+            // Bound to nobody's rooms yet: each room is allowed separately.
+            files.Save(settings.With(channel, new(record, false, [])));
+            return ("bound", true);
+        });
+
+        string? Credential()
+        {
+            using var secret = secrets.Read(new(channel, ChannelSettings.Account));
+            return secret?.Digest();
+        }
     }
 
     // The configuration goes first: a host that is still running refuses its next command at once.
     int Revoke(ChatChannel channel)
     {
-        files.Save(files.Load().With(channel, null));
-        var outcome = ChannelEnrollment.Revoke(new(channel, ChannelSettings.Account), secrets, files.Cursor(channel));
-        bool ok = outcome.Status == EnrollmentStatus.Revoked;
-        if (ok) output.WriteLine("Now revoke it at the provider too: @BotFather /revoke for Telegram, or a new API key for the WhatsApp agent.");
-        return Say(channel, outcome.Reason, ok);
+        int code = Alone(channel, settings =>
+        {
+            files.Save(settings.With(channel, null));
+            var outcome = ChannelEnrollment.Revoke(new(channel, ChannelSettings.Account), secrets, files.Cursor(channel));
+            return (outcome.Reason, outcome.Status == EnrollmentStatus.Revoked);
+        });
+        if (code == 0) output.WriteLine("Now revoke it at the provider too: @BotFather /revoke for Telegram, or a new API key for the WhatsApp agent.");
+        return code;
     }
 
     int Allow(ChatChannel channel, string alias, string roomId, string days, bool status)
@@ -178,18 +209,20 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
         output.Write($"Rows above: {rows.Length}. Characters: {text.EnumerateRunes().Count()}. Type yes to approve sending it once: ");
         if (confirm?.Invoke() != true) return Say(channel, "not-approved", false);
 
-        // The approval is for what was shown. A channel changed in the meantime needs a new look.
-        var settings = files.Load();
-        if (settings.Find(channel) is not { } current || current.Enrollment != entry.Enrollment || !current.Rooms.Contains(room))
-            return Say(channel, "changed; approve it again", false);
-        var now = clock.GetUtcNow();
-        if (room.ExpiresUtc <= now) return Say(channel, "room-not-allowed", false);
-        // The phone cannot use the approval after the room's own grant ends.
-        var expires = room.ExpiresUtc - now < ChannelApproval.Lifetime ? room.ExpiresUtc : now + ChannelApproval.Lifetime;
-        var approval = new ChannelApproval(Guid.NewGuid(), ChannelApproval.DigestOf(new(channel, entry.Enrollment.Account, entry.Enrollment.CreatorId), room.GrantId, message), expires);
-        // One approval at a time: a new one replaces the channel's last.
-        files.Save(settings.With(channel, current with { Rooms = [.. current.Rooms.Select(r => r with { Approval = r == room ? approval : null })] }));
-        return Say(channel, $"approved until {Time(expires)}; on the phone select {alias}, then send /room show {sequence}", true);
+        return Alone(channel, settings =>
+        {
+            // The approval is for what was shown. A channel changed in the meantime needs a new look.
+            if (settings.Find(channel) is not { Paused: false } current || current.Enrollment != entry.Enrollment || !current.Rooms.Contains(room))
+                return ("changed; approve it again", false);
+            var now = clock.GetUtcNow();
+            if (room.ExpiresUtc <= now) return ("room-not-allowed", false);
+            // The phone cannot use the approval after the room's own grant ends.
+            var expires = room.ExpiresUtc - now < ChannelApproval.Lifetime ? room.ExpiresUtc : now + ChannelApproval.Lifetime;
+            var approval = new ChannelApproval(Guid.NewGuid(), ChannelApproval.DigestOf(new(channel, entry.Enrollment.Account, entry.Enrollment.CreatorId), room.GrantId, message), expires);
+            // One approval at a time: a new one replaces the channel's last.
+            files.Save(settings.With(channel, current with { Rooms = [.. current.Rooms.Select(r => r with { Approval = r == room ? approval : null })] }));
+            return ($"approved until {Time(expires)}; on the phone select {alias}, then send /room show {sequence}", true);
+        });
     }
 
     static string Time(DateTimeOffset utc) => utc.ToString("HH:mm:ss'Z'", CultureInfo.InvariantCulture);
@@ -247,13 +280,12 @@ internal sealed class ChannelCommands(ChannelFiles files, IChannelSecretStore se
         catch (OperationCanceledException e) when (!cancellation.IsCancellationRequested) { throw new HttpRequestException("The Rooms host did not answer.", e); }
     }
 
-    int Change(ChatChannel channel, Func<ChannelEntry, ChannelEntry> change, string done)
+    int Change(ChatChannel channel, Func<ChannelEntry, ChannelEntry> change, string done) => Alone(channel, settings =>
     {
-        var settings = files.Load();
-        if (settings.Find(channel) is not { } entry) return Say(channel, "not-enrolled", false);
+        if (settings.Find(channel) is not { } entry) return ("not-enrolled", false);
         files.Save(settings.With(channel, change(entry)));
-        return Say(channel, done, true);
-    }
+        return (done, true);
+    });
 
     int Status()
     {

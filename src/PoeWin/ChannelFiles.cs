@@ -92,6 +92,7 @@ internal sealed class ChannelFiles
 
     internal string Pilot => Path.Combine(rooms, "pilot.json");
     internal string Settings => Path.Combine(rooms, "channels.json");
+    internal string Lock => Path.Combine(rooms, "channels.lock");
     internal string Secrets => Path.Combine(rooms, "channel-secrets");
     internal string State => Path.Combine(rooms, "channels");
     internal string Health => Path.Combine(State, "health.json");
@@ -127,7 +128,7 @@ internal sealed class ChannelFiles
             acl.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().Any(rule =>
                 rule.AccessControlType == AccessControlType.Allow && !Administrative((SecurityIdentifier)rule.IdentityReference) &&
                 (rule.FileSystemRights & withheld) != 0))
-            throw new UnauthorizedAccessException("The Rooms channel files must be owned by Administrators, and the Rooms host may not change them.");
+            throw new UnauthorizedAccessException("The Rooms channel files must be owned by Administrators, and the Rooms host may not change them or open channels.lock.");
     }
 
     [SupportedOSPlatform("windows")]
@@ -147,6 +148,33 @@ internal sealed class ChannelFiles
     {
         CheckRooms();
         Replace(Settings, JsonSerializer.SerializeToUtf8Bytes(settings.Validated(), Json), host);
+    }
+
+    // One change at a time, across processes: until the caller closes this file, no other command can save over what the
+    // caller read. Windows closes it when a command ends, however it ends. Null when another command kept it all the while;
+    // the wait is there so that a pause does not fail only because another change is being written.
+    internal FileStream? Hold(TimeProvider clock)
+    {
+        CheckRooms();
+        if (OperatorConsole.Present(Lock))
+        {
+            var file = new FileInfo(Lock);
+            Check(file);
+            // Opening it is taking it, so the host may not even read it.
+            if (OperatingSystem.IsWindows()) RequireAdministrators(file, ~default(FileSystemRights));
+        }
+        long start = clock.GetTimestamp();
+        while (true)
+        {
+            try
+            {
+                if (OperatingSystem.IsWindows()) return CreateFile(Lock, null, FileMode.OpenOrCreate);
+                return new FileStream(Lock, new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.Write, Share = FileShare.None,
+                    UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite });
+            }
+            catch (IOException) when (clock.GetElapsedTime(start) < TimeSpan.FromSeconds(10)) { Thread.Sleep(50); }
+            catch (IOException) { return null; }
+        }
     }
 
     // Null only when there is no such file.
@@ -196,7 +224,7 @@ internal sealed class ChannelFiles
         if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         try
         {
-            using (var file = OperatingSystem.IsWindows() && reader is not null ? CreateFile(next, reader) : new FileStream(next, options))
+            using (var file = OperatingSystem.IsWindows() && reader is not null ? CreateFile(next, reader, FileMode.CreateNew) : new FileStream(next, options))
             {
                 file.Write(content);
                 file.Flush(true);
@@ -237,15 +265,15 @@ internal sealed class ChannelFiles
     }
 
     [SupportedOSPlatform("windows")]
-    static FileStream CreateFile(string path, string reader)
+    static FileStream CreateFile(string path, string? reader, FileMode mode)
     {
         var acl = new FileSecurity();
         Restrict(acl, reader, FileSystemRights.Read, InheritanceFlags.None);
-        return new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.Write, FileShare.None, 4096, FileOptions.None, acl);
+        return new FileInfo(path).Create(mode, FileSystemRights.Write, FileShare.None, 4096, FileOptions.None, acl);
     }
 
     [SupportedOSPlatform("windows")]
-    static void Restrict(FileSystemSecurity acl, string host, FileSystemRights rights, InheritanceFlags inheritance)
+    static void Restrict(FileSystemSecurity acl, string? host, FileSystemRights rights, InheritanceFlags inheritance)
     {
         acl.SetAccessRuleProtection(true, false);
         var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
@@ -254,7 +282,7 @@ internal sealed class ChannelFiles
             acl.AddAccessRule(new FileSystemAccessRule(sid, access, inheritance, PropagationFlags.None, AccessControlType.Allow));
         Allow(new(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl);
         Allow(administrators, FileSystemRights.FullControl);
-        Allow(new(host), rights);
+        if (host is not null) Allow(new(host), rights);
     }
 
     [SupportedOSPlatform("windows")]
