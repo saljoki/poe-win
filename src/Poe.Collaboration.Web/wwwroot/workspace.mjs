@@ -125,7 +125,7 @@ const TERMINAL_DECISION_STATUSES = new Set(['approved', 'rejected', 'expired', '
 
 // The shared texts for these codes speak of rooms, and a decision can be about something else.
 const DECISION_ERRORS = {
-  denied: 'The host refused this decision. If it saves a file, check that nothing in the data folder already has that name.',
+  denied: 'The host refused this decision. If it saves a file, check that nothing in the data folder already has that name, and that the host can write to policy-decisions.sqlite there.',
   notFound: 'This decision is no longer offered. Review the refreshed page.'
 };
 

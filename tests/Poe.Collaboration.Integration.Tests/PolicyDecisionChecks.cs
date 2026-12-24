@@ -104,6 +104,13 @@ internal static class PolicyDecisionChecks
                 await live.ReconnectAsync(owner, session.SessionId, session.Revision, default);
                 Check(log.Read(rows[^1].Sequence) is { Count: >= 2 } asked && asked.All(r => r is { Kind: PolicyDecisionKind.Session, Outcome: PolicyOutcome.Permitted } && r.RoomId == room),
                     "launching and reconnecting an interactive session are recorded");
+
+                long before = log.Read()[^1].Sequence;
+                var approve = new WorkspaceDecisionRequest(Guid.NewGuid(), "approve");
+                for (int i = 0; i < 2; i++) await workspace.DecideAsync(owner, overview.Engineering.Decisions.Single().DecisionId, approve, default);
+                Check(log.Read(before) is [{ Kind: PolicyDecisionKind.Export, Outcome: PolicyOutcome.Permitted, GrantRevision: 2 } export] && export.RoomId == room &&
+                    export.TurnId == rows.Last(r => r.Kind == PolicyDecisionKind.Turn).TurnId && export.AgentId == planner && export.ActorId == owner.ActorId &&
+                    export.PolicyVersion == SyntheticWorkspace.PolicyVersion, "an approved export of the report is one recorded decision, and repeating the request asks policy nothing");
             }
             long last = Rows(data)[^1].Sequence;
             await using (await RoomsPilot.BuildAsync(Options(new(SyntheticRoom: true)), server, data)) { }
@@ -116,6 +123,7 @@ internal static class PolicyDecisionChecks
 
             await Refusals(root, Options(new(SyntheticRoom: true)), server);
             await Unwritable(root, Options, server, owner);
+            await UnwritableExport(root, Options(new(SyntheticRoom: true, Artifacts: true)), server, owner);
             foreach (var features in new RoomsPilot.FeatureOptions[] { new(SyntheticRoom: true), new(AlphaRoom: true) })
                 await Damaged(root, features, Options(features), server);
         }
@@ -185,6 +193,27 @@ internal static class PolicyDecisionChecks
                 rows.Equals(Execute(file, "SELECT group_concat(kind, ' ') FROM decisions WHERE outcome='Permitted'")) &&
                 Execute(file, "SELECT count(*) FROM decisions WHERE outcome<>'Permitted'") is 0L, $"when its decision cannot be recorded, {name} and the log says nothing of it");
         }
+    }
+
+    // The export is asked for while the host runs, so the operator can put the log right and approve again.
+    static async Task UnwritableExport(string root, RoomsPilot.Options options, X509Certificate2 server, Caller owner)
+    {
+        string data = Path.Combine(root, "unwritable-export"), file = Path.Combine(data, HostPolicy.DecisionFile);
+        await using var host = await RoomsPilot.BuildAsync(options, server, data);
+        var workspace = host.Services.GetRequiredService<IWorkspaceProvider>();
+        async Task<WorkspaceDecisionSummary> Offer() => (await workspace.GetOverviewAsync(owner, default)).Engineering.Decisions.Single();
+        async Task<string> Approve()
+        {
+            try { return (await workspace.DecideAsync(owner, (await Offer()).DecisionId, new(Guid.NewGuid(), "approve"), default)).Status; }
+            catch (ContractException error) { return error.Code.ToString(); }
+        }
+        int Files() => Directory.GetFiles(data, "synthetic-report-*").Length + Directory.GetFiles(data, "*.partial").Length;
+        long Recorded() => (long)Execute(file, "SELECT count(*) FROM decisions WHERE kind='Export'")!;
+        Execute(file, "CREATE TRIGGER busy BEFORE INSERT ON decisions BEGIN SELECT RAISE(ABORT,'busy'); END");
+        Check(await Approve() == "Denied" && Files() == 0 && Recorded() == 0 && await Offer() is { Status: "pending", ActionAllowed: true },
+            "an export whose decision cannot be recorded is refused, writes nothing and stays open");
+        Execute(file, "DROP TRIGGER busy");
+        Check(await Approve() == "approved" && Files() == 1 && Recorded() == 1, "the operator can approve it again once the log can be written");
     }
 
     static async Task Damaged(string root, RoomsPilot.FeatureOptions features, RoomsPilot.Options options, X509Certificate2 server)

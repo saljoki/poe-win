@@ -148,11 +148,12 @@ internal static class SyntheticWorkspaceChecks
     {
         var actor = new Caller(Guid.NewGuid());
         var source = SyntheticExportChecks.Source();
+        using var decisions = new PolicyDecisionChecks.Fixture();
         foreach (var answer in new[] { "   ", "-----BEGIN PRIVATE KEY-----" })
         {
             try
             {
-                SyntheticReport.Publish(path, actor, source, answer, clock, NullLogger.Instance);
+                SyntheticReport.Publish(path, actor, source, answer, decisions.Log, clock, NullLogger.Instance);
                 throw new InvalidOperationException("An invalid report reached storage.");
             }
             catch (ContractException ex) when (ex.Code == ErrorCode.Denied)

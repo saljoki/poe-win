@@ -18,7 +18,7 @@ namespace PoeWin;
 // A single explicitly requested synthetic exercise per host lifetime. All identities, budgets,
 // adapters and grants are constructed here; no external enrollment or client supplies any of them.
 internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overview, string synthesisText,
-    SyntheticReportSource reportSource, TimeProvider clock, SyntheticWorkspaceHooks? hooks,
+    SyntheticReportSource reportSource, SqlitePolicyDecisionLog decisions, TimeProvider clock, SyntheticWorkspaceHooks? hooks,
     SyntheticLiveSessions? live, SyntheticEngineering? engineering) : IWorkspaceProvider, IAsyncDisposable
 {
     SyntheticReport? report;
@@ -128,11 +128,11 @@ internal sealed class SyntheticWorkspace(Caller owner, WorkspaceOverview overvie
         var live = liveDirectory is null ? null : new SyntheticLiveSessions(liveDirectory, owner, spec,
             planner.Pin, planner.Entry.Revision, decisions, clock);
         var plan = engineering ? new SyntheticEngineering(owner, spec, state.Version, completed[^1].Item.ItemId, synthesis, clock) : null;
-        return new(owner, summary, synthesis, reportSource, clock, hooks, live, plan);
+        return new(owner, summary, synthesis, reportSource, decisions, clock, hooks, live, plan);
     }
 
     internal void PublishReport(string directory, ILogger logger) =>
-        report = SyntheticReport.Publish(directory, owner, reportSource, synthesisText, clock, logger, hooks?.BeforeExportCompletes);
+        report = SyntheticReport.Publish(directory, owner, reportSource, synthesisText, decisions, clock, logger, hooks?.BeforeExportCompletes);
 
     internal string ReadSynthesis(Caller caller) => caller == owner ? synthesisText : throw new ContractException(ErrorCode.Unauthorized);
 

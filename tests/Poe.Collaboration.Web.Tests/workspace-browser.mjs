@@ -584,7 +584,7 @@ try {
 
     // 2c-notice. A refused, withdrawn or cancelled decision tells the operator so, in words about the decision and not a room.
     for (const [index, [status, data, text, buttons]] of [
-      [403, { code: 'denied', detail: 'Denied' }, 'The host refused this decision. If it saves a file, check that nothing in the data folder already has that name.', 2],
+      [403, { code: 'denied', detail: 'Denied' }, 'The host refused this decision. If it saves a file, check that nothing in the data folder already has that name, and that the host can write to policy-decisions.sqlite there.', 2],
       [404, { code: 'notFound', detail: 'NotFound' }, 'This decision is no longer offered. Review the refreshed page.', 2],
       [200, { status: 'cancelled', reason: 'exportIncomplete' }, 'The host could not finish this, so the decision is cancelled. Nothing was saved. Restart the host to try again.', 0]
     ].entries()) {

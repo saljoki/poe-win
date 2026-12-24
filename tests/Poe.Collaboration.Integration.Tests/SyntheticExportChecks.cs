@@ -49,12 +49,13 @@ internal static class SyntheticExportChecks
         internal readonly Caller Owner = new(Guid.NewGuid());
         internal readonly ExportClock Clock = new();
         internal readonly SyntheticReportSource Origin = Source();
+        internal readonly PolicyDecisionChecks.Fixture Decisions = new();
         internal Action? BeforeCompletes;
         internal readonly SyntheticReport Report;
 
         internal Fixture() => Report = Publish(Text);
         internal SyntheticReport Publish(string text) =>
-            SyntheticReport.Publish(Directory, Owner, Origin, text, Clock, NullLogger.Instance, () => BeforeCompletes?.Invoke());
+            SyntheticReport.Publish(Directory, Owner, Origin, text, Decisions.Log, Clock, NullLogger.Instance, () => BeforeCompletes?.Invoke());
         internal string Target => Path.Combine(Directory, Report.ExportFile);
         internal WorkspaceDecisionSummary Decision => Report.Read(Owner)!.Value.Decision;
         internal WorkspaceDecisionResult Decide(string action) => Report.Decide(Owner, Decision.DecisionId, Request(action));
@@ -80,7 +81,7 @@ internal static class SyntheticExportChecks
             if (change.ExecuteNonQuery() != 1) throw new InvalidOperationException("Missing stored report.");
         }
 
-        public void Dispose() => System.IO.Directory.Delete(Directory, true);
+        public void Dispose() { Decisions.Dispose(); System.IO.Directory.Delete(Directory, true); }
     }
 
     internal static async Task Run(RoomsPilot.Options config, X509Certificate2 server, X509Certificate2 peer, bool loopback)
@@ -197,6 +198,8 @@ internal static class SyntheticExportChecks
             ("a live approval of another room's report", other.Report.Approve(owner))
         }) fixture.Refuses(() => report.Export(owner, approval), name + " exports nothing");
         fixture.Refuses(() => report.Export(new(Guid.NewGuid()), exact), "another caller cannot use the operator's approval");
+        Check(fixture.Decisions.Log.Read() is { Count: 16 } refused && refused.All(r => r.Kind == PolicyDecisionKind.Export && r.Outcome != PolicyOutcome.Permitted),
+            "the decision log has every one of these refusals");
         fixture.Clock.Now += SyntheticReport.ApprovalLifetime;
         fixture.Refuses(() => report.Export(owner, exact), "an expired approval exports nothing");
         Check(fixture.Decision.Status == "pending", "a refused export leaves the decision open");
@@ -215,12 +218,13 @@ internal static class SyntheticExportChecks
 
     static void CheckRejection()
     {
+        using var fixture = new Fixture();
         var native = Source();
         native = native with { Author = native.Author with { ExecutionProfile = "native.claude" } };
         string empty = Integration.PrivateDirectory();
         try
         {
-            SyntheticReport.Publish(empty, new(Guid.NewGuid()), native, Text, TimeProvider.System, NullLogger.Instance);
+            SyntheticReport.Publish(empty, new(Guid.NewGuid()), native, Text, fixture.Decisions.Log, TimeProvider.System, NullLogger.Instance);
             throw new InvalidOperationException("A provider's report took the synthetic agent's policy pin.");
         }
         catch (ContractException e) when (e.Code == ErrorCode.Denied)
@@ -228,13 +232,13 @@ internal static class SyntheticExportChecks
             Check(!Directory.EnumerateFileSystemEntries(empty).Any(), "only a synthetic agent's report can be published and exported");
         }
         finally { Directory.Delete(empty, true); }
-        using var fixture = new Fixture();
         var approval = fixture.Report.Approve(fixture.Owner);
         fixture.Refuses<ContractException>(() => fixture.Decide("export"), "an unknown action exports nothing");
         var id = fixture.Decision.DecisionId;
         fixture.Refuses<ContractException>(() => fixture.Report.Decide(new(Guid.NewGuid()), id, Request("reject")), "another person cannot reject the export");
         Check(fixture.Decide("reject").Status == "rejected" && fixture.Decision is { Status: "rejected", ActionAllowed: false },
             "the operator can reject the export");
+        Check(fixture.Decisions.Last == 0, "rejecting the export asks policy nothing, so the decision log has no row for it");
         fixture.Refuses(() => fixture.Report.Export(fixture.Owner, approval), "rejecting revokes an approval given before");
         fixture.Refuses<ContractException>(() => fixture.Decide("approve"), "a rejected export cannot be approved afterwards");
     }
@@ -299,6 +303,8 @@ internal static class SyntheticExportChecks
             Refused("a linked folder", () => { Directory.Move(fixture.Directory, moved); Directory.CreateSymbolicLink(fixture.Directory, moved); },
                 _ => { Directory.Delete(fixture.Directory); Directory.Move(moved, fixture.Directory); }, entry: false);
         }
+        Check(fixture.Decisions.Log.Read() is { Count: > 0 } asked && asked.All(r => r.Outcome == PolicyOutcome.Permitted),
+            "the decision log says what policy answered and not that a file was written");
         Check(fixture.Decide("approve").Status == "approved" && File.ReadAllText(target) == Text, "the export works once its destination is free and private");
     }
 
@@ -426,17 +432,17 @@ internal static class SyntheticExportChecks
         using var approved = new ManualResetEventSlim();
         using var finished = new ManualResetEventSlim();
         Exception? refusal = null;
-        int reads = 0;
+        int firstReads = 0, secondReads = 0;
         Thread? second = null;
-        // The first caller stops inside its approval check until the second has passed the same check or waits its turn.
+        // The fourth reading of an export is the store's, after policy has accepted the approval and the log has its row. The
+        // first caller stops there until the second has got as far or waits its turn.
         fixture.Clock.Reading = () =>
         {
             if (Thread.CurrentThread == second)
             {
-                // The third reading is the store's, after the policy has accepted the approval.
-                if (++reads == 3) { approved.Set(); finished.Wait(); }
+                if (++secondReads == 4) { approved.Set(); finished.Wait(); }
             }
-            else if (second is null)
+            else if (++firstReads == 4)
             {
                 second = new(() =>
                 {

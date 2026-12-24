@@ -788,7 +788,7 @@ test('a decision that is refused, no longer offered or cancelled says so in its 
     const refuse = (status, code) => () => reply(status, { code, detail: code });
 
     assert.deepEqual(await press('Approve', refuse(403, 'denied')), {
-      text: 'The host refused this decision. If it saves a file, check that nothing in the data folder already has that name.', shown: true, buttons: 2
+      text: 'The host refused this decision. If it saves a file, check that nothing in the data folder already has that name, and that the host can write to policy-decisions.sqlite there.', shown: true, buttons: 2
     });
     assert.deepEqual(await press('Approve', settle('approved')), { text: '', shown: false, buttons: 0 }, 'success clears the notice');
     assert.deepEqual(await press('Approve', refuse(404, 'notFound')), {

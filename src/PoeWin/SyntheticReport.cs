@@ -35,7 +35,7 @@ internal sealed class SyntheticReport
     readonly Action? beforeExportCompletes;
     readonly AgentPolicyPin author;
     readonly long roomVersion;
-    readonly CapabilityPolicyEngine policy;
+    readonly RecordedPolicyEngine policy;
     readonly Guid decisionId = Guid.NewGuid();
     // An approval names this grant's revision. Revoking the grant is what spends the approval.
     readonly PolicyGrant export;
@@ -43,7 +43,7 @@ internal sealed class SyntheticReport
     (WorkspaceDecisionRequest Request, WorkspaceDecisionResult Result)? settled;
 
     SyntheticReport(string directory, Caller owner, SyntheticReportSource source, ArtifactRef reference,
-        TimeProvider clock, ILogger logger, DateTimeOffset expires, Action? beforeExportCompletes)
+        SqlitePolicyDecisionLog decisions, TimeProvider clock, ILogger logger, DateTimeOffset expires, Action? beforeExportCompletes)
     {
         this.directory = directory;
         this.owner = owner;
@@ -58,10 +58,8 @@ internal sealed class SyntheticReport
         author = new(agent.AgentId, agent.ProviderId, null, agent.ModelId, agent.ExecutionProfile, ExportCapabilities,
             source.EnrollmentRevision, agent.Enabled, agent.PolicyStatus, TermsAttestation.Permitted, BillingMode.Fixture, false,
             IsolationTier.PerPairEgressFiltered, false, []);
-        policy = new(new(PolicyProfile.V2BoundedExtension, Version, owner.ActorId,
-            [new(owner, PrincipalRole.Operator, [origin.ProjectId], CanApproveActions: true)],
-            [new(Destination, DestinationKind.ExternalExport, Classification.NonSensitive, RequiresEgressIsolation: true, Approved: true)]),
-            grants, clock);
+        policy = HostPolicy.Engine(decisions, owner, origin.ProjectId, Version, grants, clock,
+            new DestinationRule(Destination, DestinationKind.ExternalExport, Classification.NonSensitive, RequiresEgressIsolation: true, Approved: true));
         grants.Issue(new(origin.RoomId, origin.TurnId, null), [PolicyCapabilities.ArtifactsRead],
             [new(ResourceKind.Artifact, ResourceId, ResourceEffect.Read, origin.ProjectId)], Version, expires);
         export = grants.Issue(new(origin.RoomId, origin.TurnId, null), ExportCapabilities,
@@ -72,7 +70,7 @@ internal sealed class SyntheticReport
     internal string ExportFile => "synthetic-report-" + reference.ArtifactId.ToString("N") + ".txt";
 
     internal static SyntheticReport Publish(string directory, Caller owner, SyntheticReportSource source, string answer,
-        TimeProvider clock, ILogger logger, Action? beforeExportCompletes = null)
+        SqlitePolicyDecisionLog decisions, TimeProvider clock, ILogger logger, Action? beforeExportCompletes = null)
     {
         if (string.IsNullOrWhiteSpace(answer) || Encoding.UTF8.GetByteCount(answer) > 4096 || SecretScan.Matches(answer) ||
             source.Author.ExecutionProfile != "fixture.synthetic")
@@ -85,7 +83,7 @@ internal sealed class SyntheticReport
         store.SweepExpired();
         var expires = clock.GetUtcNow().AddDays(RetentionDays);
         var reference = store.Publish(owner, source.Origin, Encoding.UTF8.GetBytes(answer), RetentionDays);
-        return new(directory, owner, source, reference, clock, logger, expires, beforeExportCompletes);
+        return new(directory, owner, source, reference, decisions, clock, logger, expires, beforeExportCompletes);
     }
 
     internal (WorkspaceArtifactSummary Artifact, WorkspaceDecisionSummary Decision)? Read(Caller caller)
@@ -132,6 +130,8 @@ internal sealed class SyntheticReport
             else
             {
                 try { Export(caller, Approve(caller)); }
+                // Policy refused, or the stored report or its folder did. Nothing is spent, so the operator can approve again.
+                catch (UnauthorizedAccessException) when (status == "pending") { throw new ContractException(ErrorCode.Denied); }
                 // Once the approval is spent, a failure is the final answer: asking again must not write a second copy.
                 catch (Exception e) when (status != "pending" && e is not OutOfMemoryException)
                 {
