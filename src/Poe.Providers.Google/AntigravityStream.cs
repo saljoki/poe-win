@@ -33,13 +33,11 @@ public sealed class AntigravityReading
     public override string ToString() => $"AntigravityReading {{ Initialized = {Initialized}, Finished = {Finished}, Answered = {Text != null} }}";
 }
 
-// The stream-json reader of the overnight adapter (src/PoeWin/AntigravityCli.cs, ReadResponse and ClassifyFailure,
-// as merged in #31, #83 and #87), taking a stream instead of owning the process, so a Rooms seat that owns the
-// process can use it. The phase rules are the same: before the CLI reports init, every mismatch is a setup stop; after
-// init, it fails the turn; a result that came before init decides by its error. Changes from the overnight reader:
-// stops are AntigravityStreamException rather than ProviderStop or InvalidDataException; the total output bound is a
-// parameter; the result's usage counters are read; and init must attest an empty tool list (below). Until the overnight
-// adapter is switched to this reader in a separately approved PR, the two must change together.
+// The one stream-json reader, for the overnight host and for a Rooms seat. It takes a stream, because each host owns its process. A change
+// here changes both: src/PoeWin/AntigravityCli.cs only maps the stops to its own (ReadResponse), as AntigravityTranscript does for Rooms.
+// Before the CLI reports init, every mismatch is a setup stop. After init, it fails the turn. Init must attest an empty tool list (below).
+// Once a result is in, any more output is a mismatch too, but a sign-in or quota stop that the result reported still decides. A last line
+// that the end of the output cut off says nothing.
 public static class AntigravityStream
 {
     public const int MaxEvent = 16 * 1024 * 1024;
@@ -79,33 +77,32 @@ public static class AntigravityStream
             if (total > maxTotal) throw Oversize("stream_too_large");
             for (int start = 0; start < count;)
             {
-                // Any byte after a result that came before init: the error that result reported decides at once, before
-                // any size or decoding check can replace it.
-                if (finished && !initialized) throw AfterPreSessionResult();
+                // Any byte after a result: the error that result reported decides at once, before any size or decoding check can replace it.
+                if (finished) throw AfterResult();
                 int end = Array.IndexOf(buffer, (byte)'\n', start, count - start);
                 int len = (end < 0 ? count : end) - start;
                 if (line.Length + len > MaxEvent) throw Oversize("event_too_large");
                 line.Write(buffer, start, len);
                 if (end < 0) break;
-                ParseEvent();
+                ParseEvent(whole: true);
                 start = end + 1;
             }
         }
-        if (line.Length > 0) ParseEvent();
+        if (line.Length > 0) ParseEvent(whole: false);
         return new AntigravityReading(answer, error, finished, initialized, usage);
 
         // Output too large to be a session before init is a CLI that does not speak the protocol; after init it fails the turn.
-        Exception Oversize(string what) => initialized ? Turn(what) : finished ? AfterPreSessionResult() : Setup("protocol");
+        Exception Oversize(string what) => finished ? AfterResult() : initialized ? Turn(what) : Setup("protocol");
 
-        // Output after a result that came before init: the CLI never started a session. The error it reported decides,
-        // so a signed-out or over-quota CLI is still reported as such; anything else is a protocol mismatch.
-        Exception AfterPreSessionResult() => error != null && ClassifyFailure(error) is "auth" or "limit"
+        // Output after a result. The error it reported decides, so a signed-out or over-quota CLI is still reported as such; anything else
+        // is a protocol mismatch.
+        Exception AfterResult() => error != null && ClassifyFailure(error) is "auth" or "limit"
             ? new AntigravityStreamException(ClassifyFailure(error) == "auth" ? AntigravityStop.Auth : AntigravityStop.Limit, ClassifyFailure(error))
-            : Setup("protocol");
+            : initialized ? Turn("data_after_result") : Setup("protocol");
 
-        void ParseEvent()
+        // whole: the line had its newline. Without one, a line that cannot be read is one that the CLI's end cut off.
+        void ParseEvent(bool whole)
         {
-            if (finished) throw initialized ? Turn("data_after_result") : AfterPreSessionResult();
             var bytes = line.GetBuffer().AsSpan(0, (int)line.Length);
             // A UTF-8 byte order mark at the start of the stream is skipped.
             if (first && bytes.StartsWith((ReadOnlySpan<byte>)[0xEF, 0xBB, 0xBF])) bytes = bytes[3..];
@@ -114,9 +111,9 @@ public static class AntigravityStream
             JsonDocument record;
             // A line that is not UTF-8 or not JSON is a protocol mismatch like any other.
             try { text = StrictUtf8.GetString(bytes); }
-            catch (DecoderFallbackException) { throw Mismatch(); }
+            catch (DecoderFallbackException) { if (whole) throw Mismatch(); return; }
             try { record = JsonDocument.Parse(text, new JsonDocumentOptions { AllowDuplicateProperties = false }); }
-            catch (JsonException) { throw Mismatch(); }
+            catch (JsonException) { if (whole) throw Mismatch(); return; }
             using var parsed = record;
             line.SetLength(0);
             // A record without the documented members is a protocol mismatch, as is an unknown event.

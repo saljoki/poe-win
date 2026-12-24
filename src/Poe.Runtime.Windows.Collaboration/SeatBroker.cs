@@ -16,7 +16,7 @@ namespace Poe.Runtime.Windows.Collaboration;
 // The fixed seat task is activated out of band; no password crosses this interface.
 internal static class SeatBroker
 {
-    static readonly TimeSpan StopVerification=TimeSpan.FromSeconds(10);
+    internal static readonly TimeSpan StopVerification=TimeSpan.FromSeconds(10);
     static TurnResult Unverified()=>WindowsTurnLauncher.Stop(TurnStatus.Unknown,"runtime.cleanup_unverified");
 
     static readonly TimeSpan ConnectBound=TimeSpan.FromSeconds(60);

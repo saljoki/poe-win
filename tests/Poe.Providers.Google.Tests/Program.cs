@@ -62,6 +62,28 @@ try
           Outcome("quota-after-init") is { Status: TurnStatus.UsageLimited } && Outcome("signin-stderr-only") is { Status: TurnStatus.AuthRequired } &&
           Outcome("malformed-before-init-quota-stderr") is { Status: TurnStatus.UsageLimited },
         "a started session that ends without a result stays Unknown despite quota text on stderr; terminal and pre-session stops still classify");
+    foreach (var (scenario, status, code) in new[] { ("quota-after-init-then-more", TurnStatus.UsageLimited, "antigravity.limit"), ("quota-after-init-then-blank", TurnStatus.UsageLimited, "antigravity.limit"),
+        ("quota-after-init-then-cut-off", TurnStatus.UsageLimited, "antigravity.limit"), ("signin-after-init-then-more", TurnStatus.AuthRequired, "antigravity.auth"),
+        ("error-after-init-then-more", TurnStatus.Failed, "antigravity.turn.data_after_result"), ("data-after-result", TurnStatus.Failed, "antigravity.turn.data_after_result"),
+        ("success-then-cut-off", TurnStatus.Failed, "antigravity.turn.data_after_result"), ("cut-off-after-init", TurnStatus.Unknown, "antigravity.no-result"),
+        ("cut-off-in-a-character", TurnStatus.Unknown, "antigravity.no-result"),
+        ("cut-off-before-init", TurnStatus.Failed, "antigravity.setup.no-result"), ("cut-off-before-init-quota-stderr", TurnStatus.UsageLimited, "antigravity.limit"),
+        ("success-without-newline", TurnStatus.Success, null) })
+    {
+        var end = Outcome(scenario);
+        Check(end.Status == status && end.DiagnosticCode == code, $"how the output ends: {scenario} is {status} {code ?? "ok"} ({end.Status}, {end.DiagnosticCode ?? "ok"})");
+    }
+    {
+        // The reported stop decides before any size check, also when the result came just inside the limit and what follows is past it.
+        string Past(string scenario)
+        {
+            byte[] first = Scenarios.For(scenario, cwd).Stdout;
+            try { AntigravityStream.ReadAsync(new LingeringStream([.. first, .. first], first.Length), cwd, AntigravityInvocation.InitModels, first.Length, default).GetAwaiter().GetResult(); return "read"; }
+            catch (AntigravityStreamException e) { return e.Stop + " " + e.Code; }
+        }
+        Check(Past("quota-after-init") == "Limit limit" && Past("quota-before-init") == "Limit limit" && Past("success") == "Turn data_after_result" && Past("init-only") == "Turn stream_too_large",
+            $"output past the size limit after a result leaves a quota stop in it standing ({Past("quota-after-init")}, {Past("quota-before-init")}, {Past("success")}, {Past("init-only")})");
+    }
     // The public reader: neither its result nor its stops expose the CLI's error text.
     var secretRun = Scenarios.For("credential-in-error", cwd);
     var reading = AntigravityStream.ReadAsync(new MemoryStream(secretRun.Stdout), cwd, AntigravityInvocation.InitModels, AntigravityTranscript.MaxOutputBytes, default)
@@ -124,7 +146,14 @@ try
         ("error-usage-no-detail", "", "Error: RESOURCE_EXH", true, true, TurnStatus.Cancelled, "stderr has not named the quota yet"),
         ("success", "", Quota, false, false, TurnStatus.Cancelled, "it has not exited, with an answer and the quota on stderr"),
         ("success", "", Quota, true, true, TurnStatus.Cancelled, "its output is still open, with an answer and the quota on stderr"),
-        ("quota-after-init", "{", "", true, false, TurnStatus.Cancelled, "it writes on after its result"),
+        ("quota-after-init", "{", "", true, false, TurnStatus.UsageLimited, "it writes on after its result"),
+        ("quota-after-init", "\n", "", true, true, TurnStatus.UsageLimited, "it has written an empty line after its result"),
+        ("error-usage-no-detail", "{", Quota, true, false, TurnStatus.Cancelled, "it writes on after its result, with the quota on stderr"),
+        ("no-output", "{\"event\":\"in", Quota, true, true, TurnStatus.Cancelled, "its first line is not complete, with the quota on stderr"),
+        ("init-only", "{\"event\":\"re", Quota, true, true, TurnStatus.Cancelled, "its next line is not complete, with the quota on stderr"),
+        ("init-only", "{\"event\":\"re", Quota, false, false, TurnStatus.Unknown, "it has not exited, having ended its output in the middle of a line"),
+        ("malformed-after-init", "", Quota, true, true, TurnStatus.Cancelled, "both its pipes are still open, with the quota on stderr after a session that broke the protocol"),
+        ("tool-step", "", Quota, true, true, TurnStatus.Cancelled, "both its pipes are still open, with the quota on stderr after a tool call"),
         ("signin-before-init", "", "", true, false, TurnStatus.Cancelled, "its output is still open"),
         ("success", "", "", true, false, TurnStatus.Cancelled, "its output is still open") })
     {

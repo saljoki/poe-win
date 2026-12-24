@@ -72,7 +72,7 @@ internal sealed class AntigravityPlan(AntigravityLaunchPlan plan) : IContainedPl
 internal static class ContainedTurn
 {
     // Grok is asked to stop and has five seconds to confirm it (GrokAcp). The broker waits ten for the whole stop, and reports
-    // Unknown if ending the tree then takes longer than that.
+    // Unknown if ending the tree and removing its folder then take longer than that.
     internal static readonly TimeSpan CancelGrace = TimeSpan.FromSeconds(6);
     // After an answer the client may finish by itself: it keeps its own sign-in up to date. Anything else ends it at once.
     internal static readonly TimeSpan ExitGrace = TimeSpan.FromSeconds(3);

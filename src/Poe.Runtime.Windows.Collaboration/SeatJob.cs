@@ -34,10 +34,10 @@ internal static partial class SeatJob
         System.Security.SecurityException or ArgumentException or InvalidOperationException or NotSupportedException;
 
     // record is given only inside an administrator's drill window (decision 25); it observes the turn and
-    // changes nothing about it.
+    // changes nothing about it. unproven is for the boundary drill.
     internal static async Task<TurnResult> RunAsync(WindowsSeat seat,string prompt,CancellationToken cancel,Action<SeatMetrics>? measured=null,
         Action<ManagedPolicyFinding>? policyRefused=null,bool fixture=true,Action<IReadOnlyList<SeatProcess>>? seatBusy=null,SeatTurnRecord? record=null,
-        SeatTools? tools=null)
+        SeatTools? tools=null,Action<SeatCleanup>? unproven=null)
     {
         if(record!=null)
         {
@@ -50,13 +50,14 @@ internal static partial class SeatJob
                 record.BusyImages=others.Select(p=>p.Name).ToList();
                 record.Stop("seat_busy",others.Count==0?"the process list could not be read":string.Join(", ",record.BusyImages));busy?.Invoke(others);};
         }
-        var result=await RunCoreAsync(seat,prompt,cancel,measured,policyRefused,fixture,seatBusy,record,tools);
+        var result=await RunCoreAsync(seat,prompt,cancel,measured,policyRefused,fixture,seatBusy,record,tools,unproven);
         if(record!=null)record.Result=result;
         return result;
     }
 
     static async Task<TurnResult> RunCoreAsync(WindowsSeat seat,string prompt,CancellationToken cancel,Action<SeatMetrics>? measured,
-        Action<ManagedPolicyFinding>? policyRefused,bool fixture,Action<IReadOnlyList<SeatProcess>>? seatBusy,SeatTurnRecord? record,SeatTools? tools)
+        Action<ManagedPolicyFinding>? policyRefused,bool fixture,Action<IReadOnlyList<SeatProcess>>? seatBusy,SeatTurnRecord? record,SeatTools? tools,
+        Action<SeatCleanup>? unproven)
     {
         if(cancel.IsCancellationRequested){record?.Stop("cancelled","cancelled before the turn started");return Cancelled();}
         if(!Environment.Is64BitProcess)return Refuse();
@@ -111,7 +112,7 @@ internal static partial class SeatJob
                 var environment=string.Join('\0',values.OrderBy(pair=>pair.Key,StringComparer.OrdinalIgnoreCase)
                     .Select(pair=>pair.Key+"="+pair.Value))+"\0\0";
                 stage="job";
-                return await RunInJobAsync(seat,arguments,scratch,environment,prompt,cancel,measured,record,tools?.Mounted);
+                return await RunInJobAsync(seat,arguments,scratch,environment,prompt,cancel,measured,record,tools?.Mounted,unproven);
             });
         }
         catch(OperationCanceledException) when(cancel.IsCancellationRequested){record?.Stop("cancelled","cancelled at "+stage);result=Cancelled();}
@@ -120,8 +121,8 @@ internal static partial class SeatJob
         {
             if(lease!=null)
             {
-                try{lease.Remove();}
-                catch(Exception e) when(BoundaryFailure(e)){cleanupFailed=true;}
+                try{await lease.RemoveAsync();}
+                catch(Exception e) when(BoundaryFailure(e)){unproven?.Invoke(SeatCleanup.Of(e));cleanupFailed=true;}
                 finally {lease.Dispose();}
             }
         }
@@ -153,7 +154,7 @@ internal static partial class SeatJob
     }
 
     static async Task<TurnResult> RunInJobAsync(WindowsSeat seat,IReadOnlyList<string> arguments,string scratch,string environment,string prompt,
-        CancellationToken cancel,Action<SeatMetrics>? measured,SeatTurnRecord? record,MountedTools? mounted)
+        CancellationToken cancel,Action<SeatMetrics>? measured,SeatTurnRecord? record,MountedTools? mounted,Action<SeatCleanup>? unproven)
     {
         using var job=CreateJobObjectW(0,0);
         Require(!job.IsInvalid,"create seat job");
@@ -199,7 +200,7 @@ internal static partial class SeatJob
         finally
         {
             // Terminate even on normal leader exit. A descendant can still own a pipe endpoint.
-            clean=await StopTreeAsync(job,measured);
+            clean=await StopTreeAsync(job,measured,unproven);
             exit.TrySetResult(1);
         }
         if(capture!=null && writing!=null)
@@ -231,13 +232,14 @@ internal static partial class SeatJob
         return unchecked((int)code);
     }
 
-    static async Task<bool> StopTreeAsync(SafeFileHandle job,Action<SeatMetrics>? measured)
+    static async Task<bool> StopTreeAsync(SafeFileHandle job,Action<SeatMetrics>? measured,Action<SeatCleanup>? unproven)
     {
-        if(!TerminateJobObject(job,1))return false;
+        bool Unproven(string step,int code){unproven?.Invoke(new(step,code));return false;}
+        if(!TerminateJobObject(job,1))return Unproven("end the job",Marshal.GetLastPInvokeError());
         var timer=Stopwatch.StartNew();
         while(timer.Elapsed<TimeSpan.FromSeconds(5))
         {
-            if(!QueryAccounting(job,1,out var stats,Marshal.SizeOf<Accounting>(),0))return false;
+            if(!QueryAccounting(job,1,out var stats,Marshal.SizeOf<Accounting>(),0))return Unproven("count the job's processes",Marshal.GetLastPInvokeError());
             if(stats.Active==0)
             {
                 if(measured!=null && QueryLimits(job,9,out var limits,Marshal.SizeOf<JobLimits>(),0))
@@ -246,6 +248,6 @@ internal static partial class SeatJob
             }
             await Task.Delay(25);
         }
-        return false;
+        return Unproven("wait for the job's last process",0);
     }
 }

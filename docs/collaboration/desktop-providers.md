@@ -74,7 +74,7 @@ Each step stops at the first refusal. Codes are in section 4.
    - The process is created suspended inside a kill-on-close job: 16 processes, 1 GiB per process, 2 GiB per job.
    - Before resume, the runner attests job membership, the child's SID, the token rule, the image path and the job limits.
    - Output is bounded: 16 KiB per stream for the probe, and 128 KiB for the turn transcript, read by `NativeTranscript` as for the isolated seat. Stderr is drained and discarded.
-   - The whole tree is terminated after exit, deadline or cancellation, and the scratch is removed. If cleanup cannot be verified, the result is `Unknown`.
+   - The whole tree is terminated after exit, deadline or cancellation, and the scratch is removed. While something still holds an entry of it open, the removal is tried again for up to two seconds. If cleanup cannot be verified, the result is `Unknown`.
 5. **Result.**
    - `Success`: the answer, or the peer reply, is returned unchanged, and the engine attributes it to the agent.
    - `Failed`: a tool call in the transcript (`provider.tool_call`); an unverified client, including a session whose `system/init` reports an `apiKeySource` other than `none` (`provider.client_unverified`); malformed, oversized or missing output (`provider.failure`); or a runner fault after the process was resumed (`runtime.io_failed`), since the client may already have reached its provider. Before resume the same fault is `Denied` (`runtime.attestation_failed`).

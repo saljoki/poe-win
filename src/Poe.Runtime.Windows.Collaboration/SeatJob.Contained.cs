@@ -13,7 +13,7 @@ internal static partial class SeatJob
     // same proof that the tree has ended. Two checks differ. The package checks the executable against its compiled-in pin, and
     // it checks the seat's own profile in place of the managed policy sources, which exist for Claude and Codex only.
     internal static async Task<TurnResult> RunContainedAsync(ContainedSeat seat,IContainedClient client,string prompt,CancellationToken cancel,
-        Action<SeatMetrics>? measured=null)
+        Action<SeatMetrics>? measured=null,Action<SeatCleanup>? unproven=null)
     {
         if(cancel.IsCancellationRequested)return Cancelled();
         if(!Environment.Is64BitProcess)return Refuse();
@@ -49,7 +49,7 @@ internal static partial class SeatJob
                 var values=new Dictionary<string,string?>(StringComparer.OrdinalIgnoreCase);
                 foreach(var (key,value) in SeatEnvironment.Base(Environment.GetFolderPath(Environment.SpecialFolder.Windows),profile,roaming,local,lease.Path))values.Add(key,value);
                 plan.ApplyEnvironment(values);
-                result=await RunContainedInJobAsync(seat,plan,lease.Path,SeatEnvironment.Block(values),cancel,measured);
+                result=await RunContainedInJobAsync(seat,plan,lease.Path,SeatEnvironment.Block(values),cancel,measured,unproven);
             }
         }
         catch(OperationCanceledException) when(cancel.IsCancellationRequested){result=Cancelled();}
@@ -58,8 +58,8 @@ internal static partial class SeatJob
         {
             if(lease!=null)
             {
-                try{lease.Remove();}
-                catch(Exception e) when(BoundaryFailure(e)){cleanupFailed=true;}
+                try{await lease.RemoveAsync();}
+                catch(Exception e) when(BoundaryFailure(e)){unproven?.Invoke(SeatCleanup.Of(e));cleanupFailed=true;}
                 finally {lease.Dispose();}
             }
         }
@@ -67,7 +67,7 @@ internal static partial class SeatJob
     }
 
     static async Task<TurnResult> RunContainedInJobAsync(ContainedSeat seat,IContainedPlan plan,string scratch,string environment,
-        CancellationToken cancel,Action<SeatMetrics>? measured)
+        CancellationToken cancel,Action<SeatMetrics>? measured,Action<SeatCleanup>? unproven)
     {
         using var job=CreateJobObjectW(0,0);
         Require(!job.IsInvalid,"create contained job");
@@ -88,7 +88,7 @@ internal static partial class SeatJob
         {
             stopped=true;
             // Terminate even after a normal exit: a descendant can still hold a pipe or the scratch.
-            return await StopTreeAsync(job,measured);
+            return await StopTreeAsync(job,measured,unproven);
         }
         // A look that fails leaves the exit unknown. The tree is ended with the conversation or at the deadline.
         int? Exited()=>WaitForSingleObject(process,0)==0 && GetExitCodeProcess(process,out uint code)?unchecked((int)code):null;

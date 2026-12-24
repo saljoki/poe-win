@@ -99,7 +99,7 @@ internal static class WindowsAttendedDrill
         foreach (var name in new[] { "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL",
             "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME", "HTTPS_PROXY" })
             Environment.SetEnvironmentVariable(name, Canary);
-        var runner = new WindowsAttendedRunner(ordinaryTokenOnly: false);
+        var runner = new WindowsAttendedRunner(ordinaryTokenOnly: false, step => Console.WriteLine($"attended drill: cleanup not proven: {step.Step}, Win32 {step.Code}"));
         string prompt = new RoomPrompt(_ => false).Render(Turn(Guid.NewGuid()));
         byte[] input = Encoding.UTF8.GetBytes(prompt);
         string[] allowed = ["APPDATA", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
