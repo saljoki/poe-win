@@ -146,6 +146,267 @@ foreach ($case in @(@('another user',"$sddl(A;;0x1200a9;;;S-1-5-21-1111-2222-333
 }
 Expect-Refusal { Get-PoeRoomSeatTaskSddl 'S-1-5-18' } 'local account' 'decision 15: the host must be a local account'
 
+# Usage holds (#174): the folder's rules, and what enrolment does when it exists, is missing or has other rules.
+$holdSddl=Get-PoeSeatHoldSddl $hostSid
+Check ($holdSddl -ceq "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;$hostSid)") 'usage holds: SYSTEM and Administrators have full control of the folder, the host may modify, and nobody else has access'
+Expect-Refusal { Get-PoeSeatHoldSddl 'S-1-5-32-545' } 'local account' 'usage holds: the host must be a local account'
+$holdAces=@((FamilyAce 'S-1-5-18' 0x1F01FF 3),(FamilyAce 'S-1-5-32-544' 0x1F01FF 3),(FamilyAce $hostSid 0x1301BF 3))
+function HoldFolder($Change=@{}) {
+    $folder=[pscustomobject]@{Exists=$true;Plain=$true;Owner='S-1-5-32-544';DaclPresent=$true;Protected=$true;Aces=$holdAces}
+    foreach ($key in $Change.Keys) { $folder.$key=$Change[$key] }
+    return $folder
+}
+Check ((Test-PoeSeatHoldFolder (HoldFolder) $hostSid) -and (Test-PoeSeatHoldFolder (HoldFolder @{Owner='S-1-5-18'}) $hostSid)) 'usage holds: a folder with the expected rules is kept'
+$otherHost=@($holdAces[0..1])+(FamilyAce $someone 0x1301BF 3)
+foreach ($case in @(@('a link or file',@{Plain=$false}),@('the host as owner',@{Owner=$hostSid}),@('TrustedInstaller as owner',@{Owner=$ti}),@('inheritance on',@{Protected=$false}),@('no DACL',@{DaclPresent=$false;Aces=@()}),
+    @('a seat that may read',@{Aces=$holdAces+(FamilyAce $seatSidA 0x120089 3)}),@('Users that may read',@{Aces=$holdAces+(FamilyAce $users 0x1200A9 3)}),
+    @('another host account',@{Aces=$otherHost}),@('no host entry',@{Aces=$holdAces[0..1]}),@('a host that may only read',@{Aces=@($holdAces[0..1])+(FamilyAce $hostSid 0x1200A9 3)}),
+    @('a host with full control',@{Aces=@($holdAces[0..1])+(FamilyAce $hostSid 0x1F01FF 3)}),@('a host entry that files do not inherit',@{Aces=@($holdAces[0..1])+(FamilyAce $hostSid 0x1301BF 2)}),
+    @('a deny entry',@{Aces=$holdAces+[pscustomobject]@{Allow=$false;Sid=$hostSid;Mask=0x2;Flags=3}}),@('a denied host',@{Aces=@($holdAces[0..1])+[pscustomobject]@{Allow=$false;Sid=$hostSid;Mask=0x1301BF;Flags=3}}))) {
+    Check (-not (Test-PoeSeatHoldFolder (HoldFolder $case[1]) $hostSid)) "usage holds: refuses a folder with $($case[0])"
+}
+# The files in it: the host must accept each one at start-up, so the operator's own access does not count.
+$holdOperator='S-1-5-21-1111-2222-3333-1001'
+function HoldFile($Change=@{}) {
+    $file=[pscustomobject]@{Exists=$true;Plain=$true;Owner=$hostSid;DaclPresent=$true;Protected=$false;Aces=@((FamilyAce 'S-1-5-18' 0x1F01FF 16),(FamilyAce 'S-1-5-32-544' 0x1F01FF 16),(FamilyAce $hostSid 0x1301BF 16))}
+    foreach ($key in $Change.Keys) { $file.$key=$Change[$key] }
+    return $file
+}
+foreach ($owner in @($hostSid,'S-1-5-32-544','S-1-5-18',$holdOperator)) { Check (Test-PoeSeatHoldFile (HoldFile @{Owner=$owner}) $hostSid $holdOperator) "usage holds: a file with the folder's rules may belong to $owner" }
+$fileAces=(HoldFile).Aces
+foreach ($case in @(@('a link or folder',@{Plain=$false}),@('a seat as owner',@{Owner=$seatSidA}),@('no DACL',@{DaclPresent=$false;Aces=@()}),@('an entry for the operator',@{Aces=$fileAces+(FamilyAce $holdOperator 0x1F01FF)}),
+    @('an entry for a seat',@{Aces=$fileAces+(FamilyAce $seatSidA 0x120089)}),@('no entry for the host',@{Aces=$fileAces[0..1]}),@('a host that may only read',@{Aces=@($fileAces[0..1])+(FamilyAce $hostSid 0x1200A9)}),
+    @('a deny entry',@{Aces=$fileAces+[pscustomobject]@{Allow=$false;Sid=$hostSid;Mask=0x1;Flags=0}}))) {
+    Check (-not (Test-PoeSeatHoldFile (HoldFile $case[1]) $hostSid $holdOperator)) "usage holds: refuses a file with $($case[0])"
+}
+$holdTmp=Join-Path ([IO.Path]::GetTempPath()) ('poe-holds-'+[guid]::NewGuid().ToString('N'))
+try {
+    $holdState=[IO.Directory]::CreateDirectory((Join-Path $holdTmp 'state')).FullName
+    $holdData=Join-Path $holdTmp 'PoeWin'; $holds=Join-Path $holdData 'seat-holds'; $aside="$holds.old"; $ready="$holds.ready"
+    $userFolder=Evidence ($base+[pscustomobject]@{Allow=$true;Sid=$someone;Mask=0x1F01FF}) $someone
+    $liveRecord=Join-Path $holdState 'live-status-owned'
+    & {
+        $script:rules=@{}; $script:made=@(); $script:exposed=$false; $script:onCreate=$null
+        function New-PoeFolderSecurity([string]$Sddl) { $Sddl }
+        function New-PoeProtectedFolder([string]$Path,$Acl) { $script:made+=$Acl; [void][IO.Directory]::CreateDirectory($Path); if ($script:onCreate) { & $script:onCreate } }
+        function Get-PoeEntryEvidence([string]$Path,[bool]$Directory) {
+            if ($script:rules.ContainsKey($Path)) { return $script:rules[$Path] }
+            if (-not (Test-PoeEntryPresent $Path)) { return (Evidence $base -Exists $false) }
+            if (-not $Directory) { return (HoldFile) }
+            if ($Path -cin @($holds,$aside,$ready)) { return $(if ($script:exposed) { HoldFolder @{Protected=$false} } else { HoldFolder }) }
+            return (Evidence $base)
+        }
+        function Assert-Holds([switch]$Move) { Assert-PoeSeatHoldLocation $holdData $hostSid $holdOperator -Move:$Move }
+        function Clear-Holds { foreach ($folder in [IO.Directory]::GetDirectories($holdTmp,'PoeWin*')) { [IO.Directory]::Delete($folder,$true) }; [IO.File]::Delete($liveRecord); $script:rules=@{}; $script:made=@(); $script:onCreate=$null }
+        Check ($null -eq (Assert-Holds) -and -not (Test-PoeEntryPresent $holdData)) 'usage holds: the check changes nothing when the folders do not exist yet'
+        New-PoeSeatHoldFolder $holdState $holdData $hostSid
+        Check (($script:made -join ' ') -ceq "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x100020;;;BU) $holdSddl" -and [IO.Directory]::Exists($holds) -and
+            [IO.File]::ReadAllText($liveRecord) -ceq 'PoeWin live status v1' -and @([IO.Directory]::GetDirectories($holdTmp)).Count -eq 2) 'usage holds: enrolment creates %ProgramData%\PoeWin, records it as its own for the live lane, and creates seat-holds in it'
+        $record=Join-Path $holds 'claude-x.hold.json'; [IO.File]::WriteAllText($record,'held'); $script:made=@()
+        Check ($null -eq (Assert-Holds) -and $null -eq (Assert-Holds -Move)) 'usage holds: nothing moves when the records already belong to this host'
+        New-PoeSeatHoldFolder $holdState $holdData $hostSid
+        Check ($script:made.Count -eq 0 -and [IO.File]::ReadAllText($record) -ceq 'held') 'usage holds: enrolling again leaves the folder and its records as they are'
+        $ordinary=@(@('a parent Users may write',$holdData,(Evidence ($base+[pscustomobject]@{Allow=$true;Sid=$users;Mask=0x6})),'Correct its owner'),
+            @('a linked parent',$holdData,(Evidence $base -Plain $false),'Correct its owner'),
+            @('a hold folder a seat may read',$holds,(HoldFolder @{Aces=$holdAces+(FamilyAce $seatSidA 0x120089 3)}),'Do not delete it'),
+            @('a hold folder Users may change',$holds,(HoldFolder @{Aces=@($holdAces[0..1])+(FamilyAce $users 0x1301BF 3)}),'Do not delete it'),
+            @('a record that keeps the rules of another folder',$record,(HoldFile @{Aces=$fileAces+(FamilyAce $holdOperator 0x1F01FF)}),'Do not delete it*copy it back'))
+        foreach ($move in @($false,$true)) {
+            foreach ($case in $ordinary) {
+                $script:rules=@{$case[1]=$case[2]}
+                Expect-Refusal { Assert-Holds -Move:$move } "$($case[1]) *Enrolment changed nothing.*$($case[3])" "usage holds: enrolment $(if ($move) { 'with -MoveSeatHolds ' })stops before any change at $($case[0])"
+            }
+        }
+        # An account that a record names as a seat never gets the folder, whether or not its enrolment was removed since.
+        foreach ($trace in @('','.lock','.tmp')) {
+            $own=Join-Path $holds "codex-$hostSid.hold.json$trace"; [IO.File]::WriteAllText($own,'')
+            foreach ($case in @(@($false,$otherHost,'without -MoveSeatHolds'),@($true,$otherHost,'with -MoveSeatHolds'),@($false,$holdAces,'when the folder is already its own'))) {
+                $script:rules=@{$holds=(HoldFolder @{Aces=$case[1]});$record=(HoldFile @{Aces=@($fileAces[0..1])+(FamilyAce $someone 0x1301BF 16)})}
+                Expect-Refusal { Assert-Holds -Move:$case[0] } "codex-$hostSid.hold.json$trace names the account given as -RoomsHost as a seat*Enrolment changed nothing." "usage holds: a host that codex-<SID>.hold.json$trace names as a seat is refused $($case[2])"
+            }
+            [IO.File]::Delete($own)
+        }
+        [IO.File]::WriteAllText((Join-Path $holds "codex-${hostSid}1.hold.json"),''); $script:rules=@{}
+        Check ($null -eq (Assert-Holds)) 'usage holds: a seat whose SID only begins like the host''s is another account'
+        [IO.File]::Delete((Join-Path $holds "codex-${hostSid}1.hold.json"))
+        # Another host account: only -MoveSeatHolds goes on, and it takes records from one folder.
+        $script:rules=@{$holds=(HoldFolder @{Aces=$otherHost});$record=(HoldFile @{Owner=$someone;Aces=@($fileAces[0..1])+(FamilyAce $someone 0x1301BF 16)})}
+        Expect-Refusal { Assert-Holds } "$holds *($someone)*Enrolment changed nothing.*Do not delete it*-MoveSeatHolds" 'usage holds: enrolment stops before any change at a hold folder of another host'
+        Check ((Assert-Holds -Move) -ceq $someone) 'usage holds: -MoveSeatHolds accepts the exact folder of another host account and names that account'
+        $otherRules=$script:rules
+        foreach ($other in @($aside,$ready)) {
+            [void][IO.Directory]::CreateDirectory($other)
+            foreach ($current in @($otherRules,@{})) {
+                $script:rules=$current
+                foreach ($move in @($false,$true)) { Expect-Refusal { Assert-Holds -Move:$move } "Both $holds and $other exist. Enrolment changed nothing. Do not delete either" "usage holds: enrolment $(if ($move) { 'with -MoveSeatHolds ' })stops when $([IO.Path]::GetFileName($other)) exists too, with the records of $(if ($current.Count) { 'another' } else { 'this' }) host in seat-holds" }
+            }
+            [IO.Directory]::Delete($other)
+        }
+        # An interrupted move leaves seat-holds.old, and from some point also a complete copy. The next run checks what it goes on from.
+        foreach ($found in @($aside,$ready)) {
+            $leaf=[IO.Path]::GetFileName($found); [IO.Directory]::Move($(if ($found -ceq $aside) { $holds } else { $aside }),$found); $script:rules=@{}
+            Expect-Refusal { Assert-Holds } "$found *interrupted*Enrolment changed nothing.*-MoveSeatHolds" "usage holds: enrolment stops before any change after an interrupted move that left $leaf"
+            Check ((Assert-Holds -Move) -ceq $hostSid) "usage holds: -MoveSeatHolds goes on with an interrupted move from $leaf"
+            $script:rules=@{$found=(HoldFolder @{Aces=@($holdAces[0..1])+(FamilyAce $users 0x1301BF 3)})}
+            Expect-Refusal { Assert-Holds -Move } "$found does not have the access rules*Enrolment changed nothing.*Do not delete it" "usage holds: -MoveSeatHolds refuses $leaf with other access rules"
+            $file=Join-Path $found 'claude-x.hold.json'; $script:rules=@{$file=(HoldFile @{Aces=$fileAces+(FamilyAce $seatSidA 0x120089)})}
+            Expect-Refusal { Assert-Holds -Move } "$file is not a plain file*Enrolment changed nothing.*Do not delete it" "usage holds: -MoveSeatHolds refuses a record in $leaf that another account may read"
+            $script:rules=@{}
+        }
+        # A damaged record is not in the copy, so the original folder can be the only one that names the seat.
+        [void][IO.Directory]::CreateDirectory($aside); [IO.File]::WriteAllText((Join-Path $aside "codex-$hostSid.hold.json"),'')
+        Expect-Refusal { Assert-Holds -Move } "codex-$hostSid.hold.json names the account given as -RoomsHost as a seat" 'usage holds: a host that only the original records name as a seat is refused beside the copy too'
+        # The folder is gone, but not every sign of it. Only a hand does that.
+        foreach ($trace in @('moved-20261224T120000000Z','new-0123','unused')) {
+            Clear-Holds; [void][IO.Directory]::CreateDirectory("$holds.$trace")
+            foreach ($move in @($false,$true)) { Expect-Refusal { Assert-Holds -Move:$move } "$holds is gone, but $holds.$trace exists. Enrolment changed nothing*empty folder*A missing or damaged record" "usage holds: enrolment $(if ($move) { 'with -MoveSeatHolds ' })does not start with an empty folder beside seat-holds.$($trace -replace '-.*')" }
+        }
+        Clear-Holds
+        # An ordinary user creates the folder while enrolment hashes the clients and tests the passwords.
+        $appear={ [void][IO.Directory]::CreateDirectory($holdData); $script:rules=@{$holdData=$userFolder} }
+        [void](Assert-Holds); & $appear
+        Expect-Refusal { New-PoeSeatHoldFolder $holdState $holdData $hostSid } "$holdData appeared or changed" 'usage holds: a foreign %ProgramData%\PoeWin that appears after the check stops enrolment'
+        Check (-not (Test-PoeEntryPresent $holds)) 'usage holds: nothing is created in a foreign folder'
+        [void][IO.Directory]::CreateDirectory($holds)
+        Expect-Refusal { New-PoeSeatHoldFolder $holdState $holdData $hostSid } "$holdData appeared or changed" 'usage holds: a foreign folder that already has a seat-holds stops enrolment too'
+        foreach ($earlier in @($false,$true)) {
+            Clear-Holds; $script:onCreate=$appear
+            if ($earlier) { [IO.File]::WriteAllText($liveRecord,'PoeWin live status v1') }
+            Expect-Refusal { New-PoeSeatHoldFolder $holdState $holdData $hostSid } 'already exists' "usage holds: a foreign folder that appears just before the rename wins no race$(if ($earlier) { ', with an earlier ownership record' })"
+            Check (-not (Test-PoeEntryPresent $holds)) 'usage holds: the lost race creates nothing in the foreign folder'
+            Check ((Test-PoeEntryPresent $liveRecord) -eq $earlier) "usage holds: the lost race $(if ($earlier) { 'keeps an ownership record from before' } else { 'leaves no ownership record for the foreign folder, so uninstall goes on' })"
+        }
+        Clear-Holds
+        # The process really ends between the ownership record and the folder. The folder never exists without the record.
+        $scripts=Join-Path $PSScriptRoot '../install/RoomSeats.ps1'
+        $rename=@(Select-String -LiteralPath $scripts -SimpleMatch '[IO.Directory]::Move($stage,$Data)')
+        [IO.File]::WriteAllText((Join-Path $holdTmp 'stop.ps1'),'param($Scripts,$Line,$State,$Data); . $Scripts; function New-PoeFolderSecurity { }; function New-PoeProtectedFolder($Path) { [void][IO.Directory]::CreateDirectory($Path) }; [void](Set-PSBreakpoint -Script $Scripts -Line $Line -Action { [Environment]::Exit(9) }); New-PoeDataFolder $State $Data')
+        & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File (Join-Path $holdTmp 'stop.ps1') (Resolve-Path -LiteralPath $scripts).Path $rename[0].LineNumber $holdState $holdData
+        Check ($rename.Count -eq 1 -and $LASTEXITCODE -eq 9 -and (Test-PoeEntryPresent $liveRecord) -and -not (Test-PoeEntryPresent $holdData)) 'usage holds: an interrupted creation leaves the ownership record, not an unowned folder'
+        $script:onCreate=$null
+        # The live lane's own condition, on the same functions.
+        $data=$holdData; $state=$holdState; $record=$liveRecord
+        $live=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../install/Enable-LiveLane.ps1'),[ref]$null,[ref]$null)
+        $condition=@($live.FindAll({param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Extent.Text.Contains('New-PoeDataFolder')},$true))[0].Extent.Text
+        Invoke-Expression $condition
+        Check ((Test-PoeEntryPresent $holdData) -and (Test-PoeEntryPresent $liveRecord)) 'usage holds: Enable-LiveLane completes an interrupted creation'
+        $script:made=@(); Invoke-Expression $condition
+        Check ($script:made.Count -eq 0) 'usage holds: Enable-LiveLane keeps the folder that enrolment created'
+        [IO.File]::Delete($liveRecord)
+        Expect-Refusal { Invoke-Expression $condition } 'Existing unowned status directory' 'usage holds: Enable-LiveLane still refuses a folder without the ownership record'
+        Clear-Holds; $script:exposed=$true
+        Expect-Refusal { New-PoeSeatHoldFolder $holdState $holdData $hostSid } 'expected access rules' 'usage holds: a new folder without the expected rules stops enrolment'
+        # The stand-in for PoeWin.exe records its arguments and answers as rooms-seat-hold and rooms-seat-hold-move do.
+        $standIn=Join-Path $holdTmp 'PoeWin.ps1'; $arguments=Join-Path $holdTmp 'arguments'; $codeFile=Join-Path $holdTmp 'code'
+        [IO.File]::WriteAllText($standIn,'[IO.File]::WriteAllText((Join-Path $PSScriptRoot ''arguments''),($args -join '' '')); Write-Output ''answer''; exit [int][IO.File]::ReadAllText((Join-Path $PSScriptRoot ''code''))')
+        foreach ($case in @(@('0',''),@('3','is missing'),@('4','cannot be read'))) {
+            [IO.File]::WriteAllText($codeFile,$case[0])
+            $answer=@(Initialize-PoeSeatHold $standIn 'claude' $seatSidA $hostSid 6>$null)
+            Check (($answer -join '|') -ceq $case[1] -and [IO.File]::ReadAllText($arguments) -ceq "rooms-seat-hold claude $seatSidA $hostSid") "usage holds: PoeWin.exe creates the record; exit $($case[0]) means '$($case[1])'"
+            Check ($LASTEXITCODE -eq 0) "usage holds: answer $($case[0]) does not stay behind as the exit code of enrolment"
+        }
+        foreach ($code in @('1','2','5')) {
+            [IO.File]::WriteAllText($codeFile,$code)
+            Expect-Refusal { Initialize-PoeSeatHold $standIn 'codex' $seatSidA $hostSid 6>$null } "codex seat's usage hold (exit $code)" "usage holds: exit $code of PoeWin.exe stops enrolment"
+        }
+        $script:made=@(); [IO.File]::WriteAllText($codeFile,'0'); [IO.Directory]::Delete($holds)
+        $moved=@(Move-PoeSeatHolds $standIn $holdData $someone $hostSid 6>$null)
+        Check ($moved.Count -eq 0 -and ($script:made -join ' ') -ceq $holdSddl -and [IO.File]::ReadAllText($arguments) -cmatch "\Arooms-seat-hold-move $someone $hostSid seat-holds\.new-[0-9a-f]{32}\z" -and
+            @([IO.Directory]::GetDirectories($holdData)).Count -eq 1 -and [IO.Directory]::Exists($holds)) 'usage holds: a move gives PoeWin.exe both accounts and a new folder with the rules for this host, which becomes seat-holds'
+        [IO.File]::WriteAllText($codeFile,'3')
+        Expect-Refusal { Move-PoeSeatHolds $standIn $holdData $someone $hostSid 6>$null } '(exit 3)*If it printed its usage, install the PoeWin.exe that came with this script first.*does not belong to a seat*move it out of the folder*Rooms host is stopped*-MoveSeatHolds' 'usage holds: a move that PoeWin.exe did not finish stops enrolment and says what can help'
+    }
+    # A move that really ends before each step of the installer and of PoeWin.exe, and then the next run. These are the
+    # statements of Enable-RoomSeats.ps1. The file named host stands for a folder's rules, and stays with it in a rename.
+    $moveScript=Join-Path $holdTmp 'enrol.ps1'; $moveSteps=Join-Path $holdTmp 'steps.ps1'; $mover=Join-Path $holdTmp 'mover.ps1'
+    $enrolment=[Management.Automation.Language.Parser]::ParseFile((Join-Path $install 'Enable-RoomSeats.ps1'),[ref]$null,[ref]$null)
+    $body=@($enrolment.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] })[0].Body
+    $text=@($body.Statements | ForEach-Object { $_.Extent.Text } | Where-Object { $_ -match '(Assert-PoeSeatHoldLocation|Move-PoeSeatHolds|New-PoeSeatHoldFolder) ' })
+    Check ($text.Count -eq 3) 'usage holds: enrolment checks the folder, moves the records and creates what is missing'
+    [IO.File]::WriteAllLines($moveSteps,$text)
+    [IO.File]::WriteAllText($moveScript,@'
+param($Scripts,$Steps,$Image,$Root,$To,[switch]$MoveSeatHolds,$Stop,$Line)
+$ErrorActionPreference='Stop'
+. $Scripts
+function New-PoeFolderSecurity([string]$Sddl) { $Sddl }
+function New-PoeProtectedFolder([string]$Path,$Acl) { [void][IO.Directory]::CreateDirectory($Path); [IO.File]::WriteAllText((Join-Path $Path 'host'),[regex]::Match($Acl,'S-1-5-21-[0-9-]+').Value) }
+function Get-PoeEntryEvidence([string]$Path,[bool]$Directory) {
+    $aces=@('S-1-5-18','S-1-5-32-544' | ForEach-Object { [pscustomobject]@{Allow=$true;Sid=$_;Mask=0x1F01FF;Flags=3} })
+    $rules=Join-Path $(if ($Directory) { $Path } else { Split-Path $Path }) 'host'
+    if ([IO.File]::Exists($rules)) { $aces+=[pscustomobject]@{Allow=$true;Sid=[IO.File]::ReadAllText($rules);Mask=0x1301BF;Flags=3} }
+    [pscustomobject]@{Exists=(Test-PoeEntryPresent $Path);Plain=$true;Owner='S-1-5-32-544';DaclPresent=$true;Protected=$true;Aces=$aces}
+}
+$state=Join-Path $Root 'state'; $data=Join-Path $Root 'PoeWin'; $hostSid=[pscustomobject]@{Value=$To}; $operator='S-1-5-32-544'
+if ($Line) { [void](Set-PSBreakpoint -Script $Stop -Line $Line -Action { [Environment]::Exit(9) }) }
+. $Steps
+'@)
+    # What SeatHoldEnrollment.Move does to the folders. AlphaHostNativeChecks.cs checks the real one.
+    $held="claude-$seatSidA.hold.json"; $clear="codex-$seatSidA.hold.json"
+    [IO.File]::WriteAllText($mover,@"
+param(`$Command,`$From,`$To,`$Stage)
+`$folder=Join-Path `$Data 'seat-holds'
+if ([IO.Directory]::Exists(`$folder)) { [IO.Directory]::Move(`$folder,"`$folder.old") }
+[IO.File]::Copy("`$folder.old/$held","`$Data/`$Stage/$held")
+[IO.File]::Copy("`$folder.old/$clear","`$Data/`$Stage/$clear")
+exit 0
+"@)
+    $roomSeats=(Resolve-Path -LiteralPath (Join-Path $install 'RoomSeats.ps1')).Path
+    function New-Holds([string]$Name,[string]$Copy) {
+        $root=Join-Path $holdTmp $Name
+        if ($Copy) { Copy-Item -LiteralPath (Join-Path $holdTmp $Copy) -Destination $root -Recurse; return $root }
+        $folder=[IO.Directory]::CreateDirectory("$root/PoeWin/seat-holds").FullName; [void][IO.Directory]::CreateDirectory("$root/state")
+        [IO.File]::WriteAllText("$folder/host",$someone); [IO.File]::WriteAllText("$folder/$held",'held'); [IO.File]::WriteAllText("$folder/$clear",'clear')
+        return $root
+    }
+    function Show-Holds([string]$Folder) { @(Get-ChildItem -Recurse -LiteralPath $Folder | ForEach-Object { "$([IO.Path]::GetRelativePath($Folder,$_.FullName))$(if (-not $_.PSIsContainer) { '='+[IO.File]::ReadAllText($_.FullName) })" } | Sort-Object) -join ',' }
+    # Runs those statements and returns the refusal, if any.
+    function Enrol-Holds([string]$Root,[string]$To,[switch]$Move,[string]$Image=$mover) {
+        try { & $moveScript $roomSeats $moveSteps $Image $Root $To -MoveSeatHolds:$Move 6>$null } catch { return $_.Exception.Message }
+    }
+    function Names([string]$Root) { @([IO.Directory]::GetDirectories("$Root/PoeWin") | ForEach-Object { [IO.Path]::GetFileName($_) -replace '(new|moved)-.*','$1' } | Sort-Object) -join ' ' }
+    $stops=@(@(1..3 | ForEach-Object { ,@($moveSteps,$_) }) + @(3..6 | ForEach-Object { ,@($mover,$_) }) +
+        @(Get-Command Move-PoeSeatHolds,Complete-PoeSeatHoldMove | ForEach-Object { $_.ScriptBlock.Ast.Body.EndBlock.Statements } | ForEach-Object { ,@($roomSeats,$_.Extent.StartLineNumber) }))
+    $third='S-1-5-21-1111-2222-3333-1088'; $records="$held=held,$clear=clear,host="; $number=0; $states=@{}
+    foreach ($stop in $stops) {
+        $number++; $name="stop-$number"; $root=New-Holds $name
+        & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $moveScript $roomSeats $moveSteps $mover $root $hostSid -MoveSeatHolds -Stop $stop[0] -Line $stop[1] | Out-Null
+        $left=Show-Holds $root; $names=Names $root
+        Check ($LASTEXITCODE -eq 9) "usage holds: a move ends before '$(([IO.File]::ReadAllLines($stop[0])[$stop[1]-1]).Trim() -replace '(?<=^.{60}).+','...')' and leaves $names"
+        # The next run sees only what is left, so each state is tried once.
+        $state=$left -replace '\.(new|moved)-\w+','.$1'
+        if ($states.ContainsKey($state)) { continue }
+        $states[$state]=$names; $current=Join-Path $root 'PoeWin/seat-holds/host'
+        foreach ($next in @(@($hostSid,'for its new host'),@($third,'for a third host'),@($someone,'for its old host'))) {
+            $refusal=Enrol-Holds $root $next[0]
+            $own=[IO.File]::Exists($current) -and [IO.File]::ReadAllText($current) -ceq $next[0]
+            Check ((Show-Holds $root) -ceq $left -and $(if ($own) { -not $refusal } else { $refusal -like '*Enrolment changed nothing.*Do not delete it*-MoveSeatHolds*' })) "usage holds: from $names enrolment $($next[1]) without -MoveSeatHolds changes nothing$(if (-not $own) { ' and says what to do' })"
+            $copy=New-Holds "$name-$($next[0])" $name; $refusal=Enrol-Holds $copy $next[0] -Move
+            Check (-not $refusal -and (Show-Holds "$copy/PoeWin/seat-holds") -ceq "$records$($next[0])" -and (Names $copy) -cnotmatch '\.(old|ready)' -and
+                ($next[0] -cne $hostSid -or [regex]::Matches((Names $copy),'moved').Count -eq 1)) "usage holds: from $names the next move $($next[1]) has every record"
+        }
+        # The new host records a hold. A later move takes that record and no earlier one.
+        $copy="$root-$hostSid"; [IO.File]::WriteAllText("$copy/PoeWin/seat-holds/$clear",'held later')
+        Check (-not (Enrol-Holds $copy $third -Move) -and [IO.File]::ReadAllText("$copy/PoeWin/seat-holds/$clear") -ceq 'held later') "usage holds: after a move that was interrupted at $names a later one takes the newest records"
+    }
+    # A copy that fails after its first record, for example on a full disk, must not pass for a complete one.
+    $part=Join-Path $holdTmp 'part.ps1'; [IO.File]::WriteAllLines($part,[string[]]([IO.File]::ReadAllLines($mover)[0..3]+'exit 1'))
+    $root=New-Holds 'part'; $refusal=Enrol-Holds $root $hostSid -Move -Image $part
+    Check ($refusal -like '*(exit 1)*' -and (Names $root) -ceq 'seat-holds.new seat-holds.old' -and (Show-Holds "$root/PoeWin/seat-holds.old") -ceq "$records$someone" -and
+        @([IO.Directory]::GetFiles("$root/PoeWin",'*.hold.json','AllDirectories')).Count -eq 3) 'usage holds: a copy that fails part way is not named seat-holds.ready and leaves every original record'
+    Check (-not (Enrol-Holds $root $hostSid -Move) -and (Show-Holds "$root/PoeWin/seat-holds") -ceq "$records$hostSid") 'usage holds: the move after a copy that failed part way has every record'
+    $states=@($states.Values | Sort-Object -Unique) -join ', '
+    Check ($states -ceq 'seat-holds, seat-holds seat-holds.moved, seat-holds seat-holds.new, seat-holds.moved seat-holds.ready, seat-holds.new seat-holds.old, seat-holds.old seat-holds.ready') "usage holds: those are all the states of a move ($states)"
+} finally {
+    # GitHub's shell ends with "exit $LASTEXITCODE", and the stand-in's last answer was an error on purpose.
+    $global:LASTEXITCODE=0
+    if ([IO.Directory]::Exists($holdTmp)) { [IO.Directory]::Delete($holdTmp,$true) }
+}
+# The commands, the exit codes of a lost and a damaged record and the folders are the same in the code.
+$holdSource=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '../src/PoeWin/SeatHoldEnrollment.cs')); $programSource=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '../src/PoeWin/Program.cs'))
+Check ($holdSource.Contains('MissingExitCode = 3, UnreadableExitCode = 4;') -and $holdSource.Contains('SpecialFolder.CommonApplicationData), "PoeWin", "seat-holds")') -and
+    $holdSource.Contains('folder + ".old"') -and $holdSource.Contains('StartsWith("seat-holds.new-"') -and $programSource.Contains('args is ["rooms-seat-hold", var holdFamily, var holdSeat, var holdHost]') -and
+    $programSource.Contains('args is ["rooms-seat-hold-move", var oldHost, var newHost, var holdStage]')) 'usage holds: the installer and PoeWin.exe agree on the commands, the folders and the exit codes'
+
 # Decision 20: distinct accounts.
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ('poe-seats-'+[guid]::NewGuid().ToString('N'))
 try {
@@ -167,6 +428,23 @@ try {
         Expect-Refusal { Assert-PoeRoomSeatIdentities -Root $tmp -HostSid $roleSid -Seats @{codex=$codexSid} -Operators @() } "the $role account" "decision 20: a host on the $role account is refused"
     }
     Expect-Refusal { Assert-PoeRoomSeatIdentities -Root $tmp -HostSid $hostSid -Seats @{claude=$ids.runner} -Operators @($ids.runner) } 'the operator account' 'decision 20: a seat on the account running enrolment is refused'
+    # A run for one seat also looks at the other seat's protected enrolment record.
+    & {
+        $script:owner='S-1-5-32-544'
+        function Get-PoeEntryEvidence([string]$Path,[bool]$Directory) { if (Test-PoeEntryPresent $Path) { Evidence $base $script:owner } else { Evidence @() $null -Exists $false } }
+        [void][IO.Directory]::CreateDirectory("$tmp/rooms-seat-codex")
+        [IO.File]::WriteAllText("$tmp/rooms-seat-codex/seat.json",(@{AccountSid=$codexSid}|ConvertTo-Json))
+        Expect-Refusal { Assert-PoeRoomSeatIdentities -Root $tmp -HostSid $codexSid -Seats @{claude=$claudeSid} -Operators @() } 'The Rooms host account must differ from the enrolled codex seat account' 'decision 20: a host on the other enrolled seat''s account is refused'
+        Expect-Refusal { Assert-PoeRoomSeatIdentities -Root $tmp -HostSid $hostSid -Seats @{claude=$codexSid} -Operators @() } 'The claude seat account must differ from the enrolled codex seat account' 'decision 20: a seat on the other enrolled seat''s account is refused'
+        foreach ($again in @(@{claude=$claudeSid},@{codex=$codexSid},@{claude=$claudeSid;codex=$codexSid},@{claude=$codexSid;codex=$claudeSid},@{codex=$claudeSid})) {
+            Assert-PoeRoomSeatIdentities -Root $tmp -HostSid $hostSid -Seats $again -Operators @($ids.runner)
+        }
+        Write-Output 'PASS decision 20: re-enrolling one seat or both, swapping both accounts and giving a seat a new account still work'
+        $script:owner=$hostSid
+        Assert-PoeRoomSeatIdentities -Root $tmp -HostSid $codexSid -Seats @{claude=$claudeSid} -Operators @()
+        Write-Output 'PASS decision 20: an enrolment record that the host could have written does not count'
+        [IO.Directory]::Delete("$tmp/rooms-seat-codex",$true)
+    }
 
     # A1: -Remove closes the folder first, then deletes the record, the ticket and its temporary files.
     # Close-PoeRoomSeatDirectory sets Windows access rules; here it records when it ran.
@@ -440,12 +718,12 @@ $text=$ast.Extent.Text
 function Get-Calls($Tree,[string]$Name) { @($Tree.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq $Name},$true)) }
 function Get-MemberCalls($Tree,[string]$Name) { @($Tree.FindAll({param($n) $n -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Extent.Text -ceq $Name},$true)) }
 function Get-At($Nodes) { @($Nodes | ForEach-Object { $_.Extent.StartOffset }) }
-$changeNames=@('New-PoeProgramDataGuard','Close-PoeRoomSeatDirectory','Clear-PoeRoomSeatTickets','New-PoeSeatRecordFile','Set-Acl','Register-PoeRoomSeatTask')
+$changeNames=@('New-PoeProgramDataGuard','Move-PoeSeatHolds','New-PoeSeatHoldFolder','Initialize-PoeSeatHold','Close-PoeRoomSeatDirectory','Clear-PoeRoomSeatTickets','New-PoeSeatRecordFile','Set-Acl','Register-PoeRoomSeatTask')
 $changes=@(foreach ($name in $changeNames) { Get-Calls $ast $name }) + @(Get-MemberCalls $ast 'CreateDirectory')
 foreach ($name in $changeNames) { Check (@(Get-Calls $ast $name).Count -ge 1) "Enable-RoomSeats calls $name" }
 $batchCalls=@(Get-Calls $ast 'Enable-PoeBatchLogon')
 $firstChange=(@(Get-At ($changes+$batchCalls)) | Measure-Object -Minimum).Minimum
-foreach ($guard in @('Test-PoeProgramDataGuard','Assert-PoeRoomSeatIdentities','Assert-PoeSeatExecutableName','Get-PoeLocalSid','Get-FileHash','Get-PoeExecutableLocationRefusal')) {
+foreach ($guard in @('Test-PoeProgramDataGuard','Assert-PoeRoomSeatIdentities','Assert-PoeSeatExecutableName','Get-PoeLocalSid','Get-FileHash','Get-PoeExecutableLocationRefusal','Assert-PoeSeatHoldLocation')) {
     $at=@(Get-At @(Get-Calls $ast $guard))
     Check ($at.Count -ge 1 -and @($at | Where-Object { $_ -gt $firstChange }).Count -eq 0) "Enable-RoomSeats checks $guard before its first change"
 }
@@ -462,6 +740,15 @@ foreach ($call in $batchCalls) {
     $inside=@($changes | Where-Object { $loop -and $_.Extent.StartOffset -ge $loop.Extent.StartOffset -and $_.Extent.EndOffset -le $loop.Extent.EndOffset })
     Check ($loop -and $loop.Condition.Extent.Text -ceq '$plans' -and $inside.Count -eq 0) 'A5: the batch logon loop covers every seat and changes nothing else'
 }
+# Usage holds: the folder, then a record for every seat, before any seat folder, record or task. A lost record is said last.
+$holdAt=@(@('Move-PoeSeatHolds','New-PoeSeatHoldFolder','Initialize-PoeSeatHold','Close-PoeRoomSeatDirectory') | ForEach-Object { @(Get-At @(Get-Calls $ast $_)) })
+Check ($holdAt.Count -eq 4 -and $holdAt[0] -lt $holdAt[1] -and $holdAt[1] -lt $holdAt[2] -and $holdAt[2] -lt $holdAt[3] -and
+    $text.Contains('$oldHoldHost = Assert-PoeSeatHoldLocation $data $hostSid.Value $operator -Move:$MoveSeatHolds') -and
+    $text.Contains('if ($oldHoldHost) { Move-PoeSeatHolds $image $data $oldHoldHost $hostSid.Value }') -and
+    ($text -replace '\s+',' ').Contains('foreach ($plan in $plans) { $problem = Initialize-PoeSeatHold $image $plan.Family $plan.Sid.Value $hostSid.Value if ($problem) { $badHolds[$plan.Family] = $problem } }')) 'usage holds: enrolment prepares the folder and every seat''s record before it touches a seat folder, record or task'
+$warning=@(Get-Calls $ast 'Write-Warning')
+Check ($warning.Count -eq 1 -and $warning[0].Extent.Text.Contains('usage hold record') -and $warning[0].Extent.Text.Contains('$($badHolds[$family])') -and $warning[0].Parent.Parent.Parent.Condition.Extent.Text -ceq '$badHolds.Keys' -and
+    $warning[0].Extent.StartOffset -gt (@(Get-At @(Get-Calls $ast 'Write-Host')) | Measure-Object -Maximum).Maximum) 'usage holds: enrolment ends with a warning for each seat whose record is lost or damaged'
 # A3: in the seat loop the folder is closed, stale tickets go, the old record is read only if trusted, then a new file is created.
 $order=@('Close-PoeRoomSeatDirectory','Clear-PoeRoomSeatTickets','Test-PoeSeatRecordTrusted','New-PoeSeatRecordFile','Set-Acl','Register-PoeRoomSeatTask') | ForEach-Object { @(Get-At @(Get-Calls $ast $_))[0] }
 Check ((@($order) -join ',') -ceq (@($order | Sort-Object) -join ',')) 'A3: enrolment closes the folder, clears tickets, checks the old record, creates the new one, then opens the folder and registers the task'
@@ -491,6 +778,29 @@ Check ($cultureBound.Count -eq 0) 'A6: no installer formats a timestamp with the
 $removeText=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Write-Output'},$true) | ForEach-Object { $_.Extent.Text }) -join ' '
 Check ($removeText.Contains("'Log on as a batch job' right this installer granted") -and $removeText.Contains('not otherwise changed')) 'A7: -Remove says it releases the batch logon right it granted'
 Check ($text.Contains('"OperatorConsentUtc": "2026-12-04T10:00:00Z"') -and $text.Contains('The trailing Z') -and $text.Contains('is required')) 'A7: the next steps give the exact consent format and require the trailing Z'
+Check ($removeText.Contains('Usage hold records in $data\seat-holds were kept')) 'usage holds: -Remove says it keeps the records'
+# No installer deletes or writes a usage hold record or its marker: apart from messages, only RoomSeats.ps1 names the
+# folder, and nothing names a record or a marker. A path with a variable in it counts too.
+function Test-Message($Node) {
+    for ($up=$Node.Parent; $up; $up=$up.Parent) {
+        if ($up -is [Management.Automation.Language.ThrowStatementAst] -or
+            ($up -is [Management.Automation.Language.CommandAst] -and $up.GetCommandName() -in @('Write-Output','Write-Host','Write-Warning'))) { return $true }
+    }
+    return $false
+}
+foreach ($file in @(Get-ChildItem -LiteralPath $install -Filter '*.ps1')) {
+    $named=@([Management.Automation.Language.Parser]::ParseFile($file.FullName,[ref]$null,[ref]$null).FindAll({param($n)
+        ($n -is [Management.Automation.Language.StringConstantExpressionAst] -or $n -is [Management.Automation.Language.ExpandableStringExpressionAst]) -and
+        $n.Value -match 'hold\.json|seat-hold-(?!move)|seat-holds'},$true) | Where-Object { -not (Test-Message $_) } | ForEach-Object Value)
+    Check (($named -join ',') -ceq $(if ($file.Name -ceq 'RoomSeats.ps1') { 'seat-holds,seat-holds.*,*-$HostSid.hold.json*,seat-holds,seat-holds,seat-holds.new-$([guid]::NewGuid().ToString(''N'')),seat-holds' } else { '' })) "usage holds: $($file.Name) neither deletes nor writes a record"
+}
+# The folder above them goes to nothing that could delete it: every other use of $data is the assignment or a message.
+$dataUses=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.VariableExpressionAst] -and $n.VariablePath.UserPath -ceq 'data'},$true) | Where-Object { -not (Test-Message $_) } |
+    ForEach-Object { if ($_.Parent -is [Management.Automation.Language.CommandAst]) { $_.Parent.GetCommandName() } else { $_.Parent.GetType().Name } })
+$uninstallText=[IO.File]::ReadAllText((Join-Path $install 'Uninstall.ps1'))
+Check (($dataUses -join ',') -ceq 'AssignmentStatementAst,Assert-PoeSeatHoldLocation,Move-PoeSeatHolds,New-PoeSeatHoldFolder' -and
+    [regex]::Matches($uninstallText,'CommonApplicationData|env:ProgramData').Count -eq 1 -and
+    $uninstallText.Contains("Remove-PoeOwnedLiveStatus `$state (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'PoeWin')")) 'usage holds: neither -Remove nor uninstall deletes %ProgramData%\PoeWin'
 # A2: Uninstall.ps1 refuses a linked seat folder or one with a subfolder before it changes anything,
 # and removes every file at removal.
 $uninstallAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $install 'Uninstall.ps1'),[ref]$null,[ref]$null)

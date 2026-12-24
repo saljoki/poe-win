@@ -353,7 +353,7 @@ This part uses your subscriptions. Follow [release.md: Live pilot](release.md#li
 | 2. The installation | Automatic | Part B, from the same commit as the drill. |
 | 3. Install the pinned client builds | **Owner action** | Download the two official packages from the npm registry, check the `sha512` integrity, unpack them into `C:\Program Files\PoeClients`, then check the `.exe` SHA-256. Preflight reports `clients.claude` and `clients.codex` as `PASS` only for the pinned builds. Never run them from your own account. |
 | 4. Create the two seat accounts | **Owner action** | `poe-claude` and `poe-codex`: ordinary users, not administrators, used for nothing else. |
-| 5. Enrol the seats | Automatic, after you type the passwords | `Enable-RoomSeats.ps1` checks each password, records the pinned executables, creates the seat tasks and capture folders, and prints the `Seats` fragment. |
+| 5. Enrol the seats | Automatic, after you type the passwords | `Enable-RoomSeats.ps1` checks each password, records the pinned executables, creates the seat tasks, capture folders and usage hold records, and prints the `Seats` fragment. |
 | 6. Sign each seat in, then sign it out | **Owner action** | Sign in to Windows as the seat, start the client by its full path and complete the vendor's own subscription sign-in. Then **sign out of Windows fully**. Do not copy login files between accounts. |
 | 7. Add the Seats entry | **Owner action** | Paste the fragment, add your consent time in UTC ending in `Z`, and add `AcceptedRisks` to the Codex seat. Run preflight: `rooms.config` must be `PASS`. |
 | 8. Restart the host | **Owner action** | Part C5. |
@@ -415,7 +415,7 @@ The pilot is one disposable room with two rounds. Note your credit balance befor
 1. Wait until no room is running. Stop the Rooms host (C5).
 2. Back up `C:\Program Files\PoeWin\rooms\data` with the host stopped, for example by copying it to a private folder in your profile.
 3. Verify the new package as in B1: run `AlphaReleaseVerify.ps1` with the release issue's ZIP SHA-256, revision and version into a **new** folder, then run `verify-package`. Then, from **that** folder in elevated Windows PowerShell, run `& "$pkg\install\Install.ps1" -Payload "$pkg\payload" -ExpectedSha256 <its payload SHA-256>`. A new version folder appears. The old version folder stays as it is.
-4. If you use seats, enrol again (release.md step 5), because the seat records name the installed program.
+4. If you use seats, enrol again (release.md step 5), because the seat records name the installed program. If you made `%ProgramData%\PoeWin\seat-holds` by hand for an earlier version, the first enrolment can warn that a usage hold record is missing. [How to tell this from a lost record](alpha-providers.md#a-missing-or-damaged-record).
 5. Run preflight with `--expect-exe` for the new hash, start the host and open the dashboard.
 
 ### H2. Rollback (Owner action, OWNER GATE)
@@ -435,7 +435,7 @@ The pilot is one disposable room with two rounds. Note your credit balance befor
 
 1. Stop the Rooms host.
 2. Run `.\install\Enable-RoomSeats.ps1 -Remove`, if you enrolled seats.
-3. Run `.\install\Uninstall.ps1`. It removes the tasks, `PoeWinWorker` and its encrypted password. It keeps `state`, the version folders and `rooms`, for you to inspect.
+3. Run `.\install\Uninstall.ps1`. It removes the tasks, `PoeWinWorker` and its encrypted password. It keeps `state`, the version folders and `rooms`, for you to inspect. It also keeps the seats' usage hold records in `%ProgramData%\PoeWin\seat-holds`. Do not delete them while you may enrol the same seat accounts again: they stop a paid or uncertain retry.
 4. Sign each seat out of its vendor in the client, then remove the seat and host accounts: `Remove-LocalUser poe-claude, poe-codex, poe-rooms`. Delete their profiles in System Properties, Advanced, User Profiles.
 5. Delete `C:\Program Files\PoeClients`, the two certificates (`certmgr.msc` for yours, and for `poe-rooms` by deleting its profile) and `$env:PUBLIC\poe-rooms-server.cer`.
 6. Keep your evidence folders as long as you need them. Then discard the virtual machine or restore its snapshot.

@@ -95,6 +95,10 @@ static class Program
             // Started by the seat's on-demand task as the seat account. It never opens supervisor state.
             if (args is ["rooms-seat", var seatFamily] && seatFamily is "claude" or "codex")
                 return SeatWorker.ServeAsync(WorkerHome(), seatFamily, new RoomPrompt(SecretScan.Matches)).GetAwaiter().GetResult();
+            if (args is ["rooms-seat-hold", var holdFamily, var holdSeat, var holdHost] && holdFamily is "claude" or "codex")
+                return SeatHoldEnrollment.Run(State, holdFamily, holdSeat, holdHost);
+            if (args is ["rooms-seat-hold-move", var oldHost, var newHost, var holdStage])
+                return SeatHoldEnrollment.RunMove(State, oldHost, newHost, holdStage);
             var store = new RunStore(State);
             switch (args)
             {
