@@ -221,7 +221,7 @@ In `--seat-boundary`, one turn of the Claude and of the Codex stand-in reports a
 
 ## Room tools in a seat (#118)
 
-Built for the read-only pilot in [tools.md](tools.md#native-read-only-tool-pilot-runbook), and switched off. `SeatTools.LiveApproved` is a constant `false`: until the owner approves the pilot and a reviewed change sets it, only the drill's stand-in gets tools. An activated seat refuses a turn that allows `ReadOnlyTools` with `runtime.containment_unverified`, its adapter does not offer them, and the live worker refuses the request itself.
+Built for the read-only pilot in [tools.md](tools.md#native-read-only-tool-pilot-runbook), and switched off. `SeatTools.LiveApproved` is a constant `false`: until the owner approves the pilot and a reviewed change sets it, only a stand-in gets tools, in the drill or in the host's offline checks. An activated seat refuses a turn that allows `ReadOnlyTools` with `runtime.containment_unverified`, its adapter does not offer them, and the live worker refuses the request itself.
 
 A turn with tools differs from any other turn in these places:
 
@@ -232,6 +232,8 @@ A turn with tools differs from any other turn in these places:
 5. The launcher closes the tools before it returns the result, so a token repeated in an answer opens nothing. If closing fails, the answer is withheld as `Failed / runtime.tools_not_closed`. An unverified cleanup stays `Unknown`, and a usage limit stays `UsageLimited`; neither carries an answer.
 
 `--seat-boundary` runs a `tools` turn for each family. The stand-in, in its seat account, checks its launch, reads one message through the real broker over loopback and reports the call in its transcript. The drill then checks that the message was read once, that it reached the answer and that the token is dead. The rest is in the portable checks. No real client has been given a tool.
+
+The host's side, which decides what a turn may read and when that stops, is [the pilot rooms](tools.md#the-pilot-rooms). What remains for going live is listed there.
 
 ## Grok and Antigravity seats (#114, #164)
 
