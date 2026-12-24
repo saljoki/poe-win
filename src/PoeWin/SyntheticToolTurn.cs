@@ -62,7 +62,7 @@ internal sealed class SyntheticToolTurn
             if (cancellation.IsCancellationRequested) return null;
             var decision = policy.AuthorizeTool(new(owner, project, room.RoomId, turn.TurnId, expectedRoomVersion,
                 currentRoomVersion(), room.Classification, room.PolicyVersion, pin, digest, pin.EnrollmentRevision,
-                Capabilities, read, 0, 1, 1, InitiatedByUntrustedText: false));
+                Capabilities, read, 0, SyntheticTurns.MaxToolCalls, SyntheticTurns.MaxToolCalls, InitiatedByUntrustedText: false));
             return decision.IsPermitted && decision.GrantRevision == grant.Revision
                 ? PilotTools.Grant(binding, room.Classification, [Capability.ReadOnlyTools], [Tool]) : null;
         }

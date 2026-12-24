@@ -62,7 +62,9 @@ public sealed record MemoryStateDto(
     MemoryConsentDto Consent,
     ImmutableArray<string> Scopes,
     int ConflictCount,
-    ImmutableArray<MemoryDisclosureDto> Disclosures);
+    ImmutableArray<MemoryDisclosureDto> Disclosures,
+    // False while text of a deleted, expired or changed note may still be in the file. An expired note waits up to an hour.
+    bool ForgottenTextErased = true);
 
 public sealed record MemoryConsentUpdateRequest(
     Guid IdempotencyKey,

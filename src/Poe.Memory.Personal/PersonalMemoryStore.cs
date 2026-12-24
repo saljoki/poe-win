@@ -29,6 +29,7 @@ public sealed class PersonalMemoryStore : IDisposable
     readonly FileStream? directoryLease;
     readonly Func<DateTimeOffset> utcNow;
     readonly PersonalMemoryFeatureOptions options;
+    readonly CancellationToken stopping;
     bool disposed;
 
     public bool IsEnabled => options.Enabled;
@@ -37,7 +38,7 @@ public sealed class PersonalMemoryStore : IDisposable
         string dataSource,
         PersonalMemoryFeatureOptions? options = null,
         Func<DateTimeOffset>? utcNow = null)
-        : this(dataSource, directoryLease: null, options, utcNow)
+        : this(dataSource, directoryLease: null, options, utcNow, stopping: default)
     {
     }
 
@@ -45,7 +46,8 @@ public sealed class PersonalMemoryStore : IDisposable
         string dataSource,
         FileStream? directoryLease,
         PersonalMemoryFeatureOptions? options,
-        Func<DateTimeOffset>? utcNow)
+        Func<DateTimeOffset>? utcNow,
+        CancellationToken stopping)
     {
         if (string.IsNullOrWhiteSpace(dataSource))
             throw new ArgumentException("Data source is required.", nameof(dataSource));
@@ -53,6 +55,7 @@ public sealed class PersonalMemoryStore : IDisposable
         this.options = options ?? PersonalMemoryFeatureOptions.Default;
         this.utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
         this.directoryLease = directoryLease;
+        this.stopping = stopping;
 
         // Default-off posture: do not create or open SQLite files on disk when disabled.
         if (!this.options.Enabled)
@@ -65,12 +68,16 @@ public sealed class PersonalMemoryStore : IDisposable
         db = new SqliteConnection(new SqliteConnectionStringBuilder
         {
             DataSource = dataSource,
-            Pooling = false
+            Pooling = false,
+            // The wait for a file that another program uses. The default of 30 seconds is the whole time a host has to stop.
+            DefaultTimeout = 5
         }.ToString());
         db.Open();
         try
         {
             InitializeSchema(isFileBacked: !string.Equals(dataSource, ":memory:", StringComparison.OrdinalIgnoreCase));
+            // Also finishes for a process that stopped after it forgot some text and before it wiped the file.
+            WipeLocked();
         }
         catch
         {
@@ -84,12 +91,15 @@ public sealed class PersonalMemoryStore : IDisposable
     /// Opens a file-backed personal memory store inside a verified private local directory,
     /// enforcing non-overlapping storage with C14 project memory when <paramref name="projectMemoryDirectory"/> is provided.
     /// When disabled (default), validates directory separation without creating any files on disk.
+    /// Once <paramref name="stopping"/> is cancelled, every call that has not begun is refused as unavailable. A call that is
+    /// under way ends as usual, so a file that another program uses holds a stopping host for one wait at most.
     /// </summary>
     public static PersonalMemoryStore OpenPrivateDirectory(
         string personalDirectory,
         PersonalMemoryFeatureOptions? options = null,
         string? projectMemoryDirectory = null,
-        Func<DateTimeOffset>? utcNow = null)
+        Func<DateTimeOffset>? utcNow = null,
+        CancellationToken stopping = default)
     {
         var effectiveOptions = options ?? PersonalMemoryFeatureOptions.Default;
         if (projectMemoryDirectory is not null)
@@ -98,14 +108,14 @@ public sealed class PersonalMemoryStore : IDisposable
         if (!effectiveOptions.Enabled)
         {
             string virtualPath = Path.Combine(Path.GetFullPath(personalDirectory), PersonalStorageGuard.DatabaseFileName);
-            return new PersonalMemoryStore(virtualPath, directoryLease: null, effectiveOptions, utcNow);
+            return new PersonalMemoryStore(virtualPath, directoryLease: null, effectiveOptions, utcNow, stopping);
         }
 
         var lease = PersonalStorageGuard.ClaimPrivateDirectory(personalDirectory, PersonalStorageGuard.DatabaseFileName);
         try
         {
             string dbPath = Path.Combine(Path.GetFullPath(personalDirectory), PersonalStorageGuard.DatabaseFileName);
-            return new PersonalMemoryStore(dbPath, lease, effectiveOptions, utcNow);
+            return new PersonalMemoryStore(dbPath, lease, effectiveOptions, utcNow, stopping);
         }
         catch
         {
@@ -121,8 +131,8 @@ public sealed class PersonalMemoryStore : IDisposable
         using (var pragma = Connection.CreateCommand())
         {
             pragma.CommandText = isFileBacked
-                ? "PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;"
-                : "PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;";
+                ? "PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;"
+                : "PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;";
             pragma.ExecuteNonQuery();
         }
 
@@ -140,6 +150,9 @@ public sealed class PersonalMemoryStore : IDisposable
             throw new InvalidOperationException("Personal memory requires SQLite synchronous=EXTRA.");
         if (ReadPragmaInt("foreign_keys") != 1)
             throw new InvalidOperationException("Personal memory requires SQLite foreign_keys=ON.");
+        // A wipe copies every note. That copy must not go to a temporary file outside the private directory.
+        if (ReadPragmaInt("temp_store") != 2)
+            throw new InvalidOperationException("Personal memory requires SQLite temp_store=MEMORY.");
         if (isFileBacked)
         {
             using var modeCheck = Connection.CreateCommand();
@@ -243,6 +256,8 @@ public sealed class PersonalMemoryStore : IDisposable
                     PRIMARY KEY(owner_operator_id, idempotency_key)
                 ) STRICT;
 
+                {WipeOwedTable}
+
                 PRAGMA application_id={ApplicationId};
                 PRAGMA user_version={SchemaVersion};
                 """;
@@ -257,9 +272,73 @@ public sealed class PersonalMemoryStore : IDisposable
             // Ensure FTS5 secure-delete is enabled even on pre-existing v1 stores.
             cmd.CommandText = "INSERT INTO personal_words(personal_words, rank) VALUES('secure-delete', 1);";
             cmd.ExecuteNonQuery();
+            // A store from before this record may already hold text that it was told to forget.
+            if (Number("SELECT count(*) FROM sqlite_schema WHERE name = 'wipe_owed'") == 0)
+            {
+                cmd.CommandText = WipeOwedTable + OweWipe;
+                cmd.ExecuteNonQuery();
+            }
         }
 
         tx.Commit();
+    }
+
+    // secure_delete overwrites a row that is freed. It does not reach every copy: SQLite can leave an older one behind when
+    // it moves rows between pages, and the search index can keep a deleted word to mark where one of its pages begins. A
+    // change that forgets text therefore records, in its own transaction, that a wipe is owed. The record outlasts a crash
+    // or a refusal, and the next such change, Expire or open pays it.
+    const string WipeOwedTable = "CREATE TABLE wipe_owed(singleton INTEGER PRIMARY KEY CHECK(singleton = 1)) STRICT;";
+    const string OweWipe = "INSERT OR IGNORE INTO wipe_owed VALUES(1);";
+
+    void CommitAndWipeLocked(SqliteTransaction tx, bool forgot = true)
+    {
+        if (forgot)
+        {
+            using var owe = Command(OweWipe);
+            owe.Transaction = tx;
+            owe.ExecuteNonQuery();
+        }
+        tx.Commit();
+        WipeLocked();
+    }
+
+    bool WipeOwedLocked()
+    {
+        using var owed = Command("SELECT EXISTS(SELECT 1 FROM wipe_owed)");
+        return Convert.ToInt64(owed.ExecuteScalar()) != 0;
+    }
+
+    // Writes the search index and then the whole file again from the notes that are left.
+    void WipeLocked()
+    {
+        try
+        {
+            if (!WipeOwedLocked()) return;
+            using var wipe = Command("INSERT INTO personal_words(personal_words) VALUES('rebuild'); VACUUM; DELETE FROM wipe_owed;");
+            // Another program may be reading the file. The change itself is made, so its caller does not wait long for this.
+            wipe.CommandTimeout = 2;
+            wipe.ExecuteNonQuery();
+        }
+        catch (SqliteException) { }
+    }
+
+    /// <summary>
+    /// False while the file may still hold text that was deleted, expired or replaced. Another connection was using the file or
+    /// the disk refused, or a note of any owner has reached its retention day and <see cref="Expire"/> has not removed it yet.
+    /// Such a note is hidden at once, so this is false from that day until the next sweep, also when nothing is wrong. The next
+    /// change that forgets text, Expire and the next open try again; only Expire removes an expired note.
+    /// </summary>
+    public bool ForgottenTextErased
+    {
+        get
+        {
+            lock (gate)
+            {
+                RequireActiveStore();
+                using var expired = Command("SELECT EXISTS(SELECT 1 FROM personal_notes WHERE retain_day <= $today)", ("$today", TodayDayNumber()));
+                return !WipeOwedLocked() && Convert.ToInt64(expired.ExecuteScalar()) == 0;
+            }
+        }
     }
 
     DateTimeOffset NowUtc()
@@ -275,6 +354,8 @@ public sealed class PersonalMemoryStore : IDisposable
         ObjectDisposedException.ThrowIf(disposed, this);
         if (!options.Enabled || db is null)
             throw new ContractException(ErrorCode.Denied);
+        if (stopping.IsCancellationRequested)
+            throw new ContractException(ErrorCode.Unavailable);
     }
 
     SqliteCommand Command(string sql, params (string Name, object? Value)[] args)
@@ -543,7 +624,7 @@ public sealed class PersonalMemoryStore : IDisposable
                 throw new ContractException(ErrorCode.Conflict);
             ForgetReceiptsLocked(tx, update.NoteId);
 
-            tx.Commit();
+            CommitAndWipeLocked(tx);
             return InspectLocked(caller.ActorId, update.NoteId)
                 ?? throw new InvalidOperationException("Updated note missing after commit.");
         }
@@ -630,6 +711,8 @@ public sealed class PersonalMemoryStore : IDisposable
                 supersede.Transaction = tx;
                 if (supersede.ExecuteNonQuery() != 1)
                     throw new ContractException(ErrorCode.Conflict);
+                // The note may have won an earlier conflict, and the reason given then is overwritten here.
+                ForgetReceiptsLocked(tx, item.NoteId);
             }
 
             // Enforce complete conflict resolution: no unaccounted active sibling may remain on winningTopic.
@@ -683,7 +766,7 @@ public sealed class PersonalMemoryStore : IDisposable
                 RecordReceiptLocked(tx, owner, recordKey, "resolve", resolution.WinningNoteId, requestDigest, nowIso);
             }
 
-            tx.Commit();
+            CommitAndWipeLocked(tx);
             return InspectLocked(caller.ActorId, resolution.WinningNoteId)
                 ?? throw new InvalidOperationException("Resolved note missing after commit.");
         }
@@ -724,7 +807,7 @@ public sealed class PersonalMemoryStore : IDisposable
             tombstone.ExecuteNonQuery();
             ForgetReceiptsLocked(tx, noteId);
 
-            tx.Commit();
+            CommitAndWipeLocked(tx);
         }
     }
 
@@ -1186,13 +1269,14 @@ public sealed class PersonalMemoryStore : IDisposable
                 deleteCmd.Transaction = tx;
                 expired = deleteCmd.ExecuteNonQuery();
             }
+            int receipts;
             using (var orphans = Command("DELETE FROM idempotency_receipts WHERE note_id NOT IN (SELECT id FROM personal_notes)"))
             {
                 orphans.Transaction = tx;
-                orphans.ExecuteNonQuery();
+                receipts = orphans.ExecuteNonQuery();
             }
 
-            tx.Commit();
+            CommitAndWipeLocked(tx, forgot: expired + receipts > 0);
             return expired;
         }
     }

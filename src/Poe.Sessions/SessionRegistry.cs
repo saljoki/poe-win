@@ -53,8 +53,8 @@ public sealed record SessionView(Guid SessionId, SessionState State, int Turns, 
 /// <summary>
 /// C19 durable registry of provider sessions. Opaque to callers: the native handle is stored here and handed only to the
 /// launcher of a turn that the registry admitted. A turn that ends Unknown, Cancelled or with a crash makes the session
-/// non-resumable, so an interrupted native conversation is never replayed. Not routed: C27 owns composition, and the v1
-/// fresh-process path stays the default.
+/// non-resumable, so an interrupted native conversation is never replayed. The Rooms host uses it only with the
+/// SavedSessions flag, for the synthetic room's fixture client. No real client is given it.
 /// </summary>
 public sealed class SessionRegistry : IDisposable
 {
@@ -69,7 +69,7 @@ public sealed class SessionRegistry : IDisposable
     public static SessionRegistry Open(string path, TimeProvider? clock = null)
     {
         if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) throw new ContractException(ErrorCode.InvalidInput);
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false }.ToString());
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false, DefaultTimeout = 5 }.ToString());
         connection.Open();
         try
         {
@@ -318,10 +318,19 @@ public sealed class SessionRegistry : IDisposable
     {
         lock (gate)
         {
-            // Revocation and closing forget the native handle and end any open turn at once.
-            using var update = Cmd(connection, $"UPDATE sessions SET state = {(int)state}, native_handle = NULL, open_turn = NULL WHERE {where}");
-            update.Parameters.AddWithValue("$v", value);
-            int ended = update.ExecuteNonQuery();
+            int ended;
+            using (var tx = connection.BeginTransaction(deferred: false))
+            {
+                // Revoking also marks a session that is already closed. That one is not counted, because it had ended before.
+                using var count = Cmd(connection, $"SELECT count(*) FROM sessions WHERE {where} AND state NOT IN (5, 6)", tx);
+                count.Parameters.AddWithValue("$v", value);
+                ended = Convert.ToInt32(count.ExecuteScalar());
+                // Revocation and closing forget the native handle and end any open turn at once.
+                using var update = Cmd(connection, $"UPDATE sessions SET state = {(int)state}, native_handle = NULL, open_turn = NULL WHERE {where}", tx);
+                update.Parameters.AddWithValue("$v", value);
+                update.ExecuteNonQuery();
+                tx.Commit();
+            }
             // Even when nothing ended now: an earlier ending may not have been erased yet.
             return new(ended, EraseForgotten());
         }

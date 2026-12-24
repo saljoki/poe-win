@@ -38,8 +38,8 @@ public sealed class AntigravityReading
 // process can use it. The phase rules are the same: before the CLI reports init, every mismatch is a setup stop; after
 // init, it fails the turn; a result that came before init decides by its error. Changes from the overnight reader:
 // stops are AntigravityStreamException rather than ProviderStop or InvalidDataException; the total output bound is a
-// parameter; the result's usage counters are read; and init must attest an empty tool list (below). Until the overnight adapter is switched to this reader in a
-// separately approved PR, the two must change together.
+// parameter; the result's usage counters are read; and init must attest an empty tool list (below). Until the overnight
+// adapter is switched to this reader in a separately approved PR, the two must change together.
 public static class AntigravityStream
 {
     public const int MaxEvent = 16 * 1024 * 1024;
