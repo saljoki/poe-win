@@ -28,6 +28,14 @@ internal static partial class HostChecks
         await OrdinaryStop();
         await FailedStopExit();
         await StopDuringStartup();
+        await StopDuringStartup(early: true);
+        await StopDuringStartup(early: true, abandoned: true);
+        await UnownedClaim(null);
+        await UnownedClaim(RoomAction.Pause);
+        await OutcomeRefusedForGood();
+        // Each of these waits until the store has refused a write, twice 5 s or more, so they run side by side.
+        await Task.WhenAll(RefusedOutcome(RoomAction.Pause, released: true), RefusedOutcome(RoomAction.Cancel, released: true),
+            RefusedOutcome(RoomAction.Pause, released: false), OutcomeAfterFailedStop(), EarlyStopWithBusyStore());
         await RequestStillArriving();
         await BusyStore(released: true, readers: false);
         await BusyStore(released: true, readers: true);
@@ -49,6 +57,8 @@ internal static partial class HostChecks
         internal readonly TaskCompletionSource Unclean = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal bool ThrowOnWarning;
         internal int Errors;
+        internal readonly System.Collections.Concurrent.ConcurrentQueue<string> Warnings = new();
+        internal int StopRetries => Warnings.Count(w => w.StartsWith("Rooms host stop", StringComparison.Ordinal));
         public ILogger CreateLogger(string category) => category.EndsWith("HostPump", StringComparison.Ordinal) ? this : NullLogger.Instance;
         public IDisposable? BeginScope<T>(T state) where T : notnull => null;
         public bool IsEnabled(LogLevel level) => true;
@@ -56,6 +66,7 @@ internal static partial class HostChecks
         {
             if (level == LogLevel.Error) { Interlocked.Increment(ref Errors); Unclean.TrySetResult(); }
             if (level != LogLevel.Warning) return;
+            Warnings.Enqueue(format(state, e));
             Retried.TrySetResult();
             if (ThrowOnWarning) throw new InvalidOperationException("fixed fixture");
         }
@@ -111,6 +122,21 @@ internal static partial class HostChecks
                 new(draft.Version, Guid.NewGuid(), [], MessageKind.Question, null, "Wait for the stop."), default);
             await engine.CommandAsync(actor, draft.RoomId, RoomAction.Start, new(brief.Version, Guid.NewGuid()), default);
             return draft.RoomId;
+        }
+
+        internal static async Task CommandAsync(WebApplication host, Guid roomId, RoomAction action)
+        {
+            var room = await host.Services.GetRequiredService<IRoomStore>().GetAsync(roomId, default);
+            await host.Services.GetRequiredService<RoomService>().CommandAsync(host.Services.GetRequiredService<Caller>(), roomId, action,
+                new(room.Version, Guid.NewGuid()), default);
+        }
+
+        // A claim in the store that no scheduler knows about, as a host leaves it when it is killed during a turn.
+        internal static async Task ClaimAsync(WebApplication host, Guid roomId)
+        {
+            var store = host.Services.GetRequiredService<IRoomStore>();
+            var room = await store.GetAsync(roomId, default);
+            await store.ClaimAsync(Request(roomId) with { Role = room.Participants[0].Role }, room.Version, default);
         }
 
         // Production's own path: configuration on disk, ServeStoreAsync and a real SIGTERM, as systemd sends it.
@@ -238,20 +264,165 @@ internal static partial class HostChecks
         public Task StopAsync(CancellationToken ct) => Task.CompletedTask;
     }
 
-    static async Task StopDuringStartup()
+    // .NET waits for the host's lifetime before it resolves the hosted services. After a stop during that wait it stops none.
+    sealed class StopBeforeServices(IHostApplicationLifetime lifetime) : IHostLifetime
     {
+        public Task WaitForStartAsync(CancellationToken ct) { lifetime.StopApplication(); return Task.CompletedTask; }
+        public Task StopAsync(CancellationToken ct) => Task.CompletedTask;
+    }
+
+    static Action<IServiceCollection> StopWhile(bool early) => services =>
+    {
+        if (early) services.AddSingleton<IHostLifetime, StopBeforeServices>();
+        else services.AddHostedService<StopWhileStarting>();
+    };
+
+    static async Task StopDuringStartup(bool early = false, bool abandoned = false)
+    {
+        string label = "stop during startup" + (early ? ", before the host has resolved its services" : "") + (abandoned ? ", with a turn abandoned earlier" : "");
         await using var fixture = new StopFixture(CleanCancel, Task.CompletedTask);
         Guid roomId; int status = -1; string? error = null;
-        await using (var seed = await fixture.BuildAsync()) roomId = await StopFixture.StartRoomAsync(seed);
-        await using (var host = await fixture.BuildAsync(also: services => services.AddHostedService<StopWhileStarting>()))
+        await using (var seed = await fixture.BuildAsync())
+        {
+            roomId = await StopFixture.StartRoomAsync(seed);
+            if (abandoned) await StopFixture.ClaimAsync(seed, roomId);
+        }
+        await using (var host = await fixture.BuildAsync(also: StopWhile(early)))
         {
             try { status = await LinuxRoomsHost.RunAsync(host).WaitAsync(StopWait); }
             catch (OperationCanceledException e) { error = e.GetType().Name; }
         }
         var (room, events, recovered) = await fixture.ReopenAsync(roomId);
-        Check(error == null && status == 0, "stop during startup: the host stops and exits 0 (" + (error ?? status.ToString()) + ")");
-        Check(room.State == RoomState.Paused && events[^1] is { State: RoomState.Paused, Reason: RoomReasons.HostStopped } && !recovered,
-            "stop during startup: the running room is Paused/hostStopped");
+        string reason = abandoned ? RoomReasons.RecoveredUnknown : RoomReasons.HostStopped;
+        Check(error == null && status == 0, label + ": the host stops and exits 0 (" + (error ?? status.ToString()) + ")");
+        Check(room.State == RoomState.Paused && events[^1] is { State: RoomState.Paused } last && last.Reason == reason && !recovered,
+            label + ": the running room is Paused/" + reason);
+    }
+
+    static async Task EarlyStopWithBusyStore()
+    {
+        const string label = "stop before the host has resolved its services, with the database held beyond the budget";
+        await using var fixture = new StopFixture(CleanCancel, Task.CompletedTask);
+        Guid roomId; int status;
+        await using (var seed = await fixture.BuildAsync()) roomId = await StopFixture.StartRoomAsync(seed);
+        await using (var host = await fixture.BuildAsync(TimeSpan.FromMilliseconds(400), StopWhile(early: true)))
+        {
+            using var other = fixture.Hold(readers: false);
+            status = await Task.Run(() => LinuxRoomsHost.RunAsync(host)).WaitAsync(StopWait);
+        }
+        Check(status == 1 && fixture.Log.Errors == 1 && (await fixture.ReopenAsync(roomId)).Room.State == RoomState.Running,
+            label + ": the same budget ends the stop, and the host exits 1 (" + status + ")");
+    }
+
+    // The operator's pause or cancel ends the turn while another writer holds the database for longer than the store waits.
+    // The outcome is then only in the host's memory, and its room is not Running.
+    static async Task RefusedOutcome(RoomAction action, bool released)
+    {
+        string label = "stop after an operator " + action + " whose turn outcome the store refused" + (released ? "" : " and still refuses");
+        var cleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var fixture = new StopFixture(Unverified, cleanup.Task);
+        Guid roomId; int status; bool refused;
+        await using (var host = await fixture.BuildAsync(released ? null : TimeSpan.FromMilliseconds(400)))
+        {
+            var running = LinuxRoomsHost.RunAsync(host, released ? null : TimeSpan.Zero);
+            roomId = await StopFixture.StartRoomAsync(host);
+            await fixture.Entered.Task.WaitAsync(StopWait);
+            await StopFixture.CommandAsync(host, roomId, action);
+            using var other = fixture.Hold(readers: false);
+            cleanup.SetResult();
+            await Task.WhenAny(running, fixture.Log.Retried.Task).WaitAsync(StopWait);
+            refused = !running.IsCompleted && fixture.Log.Warnings.Single().Contains("(Unavailable)") && await ((SqliteRoomStore)host.Services.GetRequiredService<IRoomStore>()).HasOpenTurnAsync(default);
+            if (released) other.Close();
+            host.Lifetime.StopApplication();
+            status = await running.WaitAsync(StopWait);
+        }
+        var (room, events, recovered) = await fixture.ReopenAsync(roomId);
+        var state = action == RoomAction.Pause ? RoomState.Paused : RoomState.Cancelled;
+        if (released)
+            Check(refused && status == 0 && fixture.Log.Errors == 0 && room.State == state && !recovered &&
+                events[^1].Turn is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.cleanup_unverified" } turn && turn.Usage == new TokenUsage(3, 1),
+                label + ": the outcome and its usage are written, the room stays " + state + " and the host exits 0 (" + status + ")");
+        else
+            Check(refused && status == 1 && fixture.Log.Errors == 1 && fixture.Log.StopRetries == 1 && fixture.Log.Warnings.Last().Contains("(Unavailable)") &&
+                room.State == state && recovered,
+                label + ": the reason is logged, the host exits 1 and the turn is left to startup recovery (" + status + ")");
+    }
+
+    // The stop ran out of time while the store refused the outcome, and the scheduler has ended without writing it.
+    static async Task OutcomeAfterFailedStop()
+    {
+        const string label = "stop past its budget during a turn whose outcome the store refuses at first";
+        await using var fixture = new StopFixture(Unverified, Task.CompletedTask);
+        Guid roomId; int status; bool waited;
+        await using (var host = await fixture.BuildAsync(TimeSpan.FromMilliseconds(400)))
+        {
+            var running = LinuxRoomsHost.RunAsync(host);
+            roomId = await StopFixture.StartRoomAsync(host);
+            await fixture.Entered.Task.WaitAsync(StopWait);
+            using var other = fixture.Hold(readers: false);
+            host.Lifetime.StopApplication();
+            await Task.WhenAny(running, fixture.Log.Retried.Task).WaitAsync(StopWait);
+            waited = !running.IsCompleted && fixture.Log.Errors == 1;
+            other.Close();
+            status = await running.WaitAsync(StopWait);
+        }
+        var (room, events, recovered) = await fixture.ReopenAsync(roomId);
+        Check(status == 1 && waited, label + ": the stop is reported unsuccessful and the host exits 1 (" + status + ")");
+        Check(room.State == RoomState.Paused && events[^1] is { State: RoomState.Paused, Reason: RoomReasons.TurnUnknown } &&
+            events[^2].Turn is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.cleanup_unverified" } turn && turn.Usage == new TokenUsage(3, 1) && !recovered,
+            label + ": the outcome, its usage and the pause are written before the store closes");
+    }
+
+    // The database refuses the outcome in the same way every time.
+    static async Task OutcomeRefusedForGood()
+    {
+        const string label = "stop with a turn outcome that the store refuses for good";
+        var cleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var fixture = new StopFixture(Unverified, cleanup.Task);
+        Guid roomId; int status;
+        await using (var host = await fixture.BuildAsync())
+        {
+            var running = LinuxRoomsHost.RunAsync(host);
+            roomId = await StopFixture.StartRoomAsync(host);
+            await fixture.Entered.Task.WaitAsync(StopWait);
+            await StopFixture.CommandAsync(host, roomId, RoomAction.Cancel);
+            using (var db = fixture.OpenDatabase())
+            using (var refuse = db.CreateCommand())
+            {
+                refuse.CommandText = "CREATE TRIGGER fixed_fixture BEFORE UPDATE OF completion ON turns BEGIN SELECT RAISE(ABORT,'fixed fixture'); END";
+                refuse.ExecuteNonQuery();
+            }
+            cleanup.SetResult();
+            await Task.WhenAny(running, fixture.Log.Retried.Task).WaitAsync(StopWait);
+            host.Lifetime.StopApplication();
+            status = await running.WaitAsync(StopWait);
+        }
+        // Tried once in the stop and once after it: another attempt cannot help.
+        Check(status == 1 && fixture.Log.Errors == 1 && fixture.Log.StopRetries == 2 && fixture.Log.Warnings.Last().Contains("(Conflict)") &&
+            (await fixture.ReopenAsync(roomId)).Room.State == RoomState.Cancelled, label + ": the reason is logged and the host exits 1 at once (" + status + ")");
+    }
+
+    // Nobody runs this turn, so nobody will write its outcome, whatever its room's state. Only the next start can.
+    static async Task UnownedClaim(RoomAction? action)
+    {
+        await using var fixture = new StopFixture(CleanCancel, Task.CompletedTask);
+        Guid roomId; Exception? stopError = null;
+        await using (var host = await fixture.BuildAsync())
+        {
+            var pump = host.Services.GetRequiredService<LinuxRoomsHost.HostPump>();
+            await pump.StartAsync(default);
+            // Dispatch ends before the room exists, so the scheduler cannot take the turn itself.
+            await pump.StoppingAsync(default);
+            await Task.WhenAny(pump.ExecuteTask!).WaitAsync(StopWait);
+            roomId = await StopFixture.StartRoomAsync(host);
+            await StopFixture.ClaimAsync(host, roomId);
+            if (action is { } command) await StopFixture.CommandAsync(host, roomId, command);
+            try { await pump.StopAsync(default).WaitAsync(StopWait); } catch (InvalidOperationException e) { stopError = e; }
+        }
+        var (room, _, recovered) = await fixture.ReopenAsync(roomId);
+        var state = action is null ? RoomState.Running : RoomState.Paused;
+        Check(stopError != null && fixture.Log.Errors == 1 && fixture.Log.StopRetries == 1 && fixture.Log.Warnings.Last().Contains("(InvalidState)") &&
+            room.State == state && recovered, "stop with a claim that nobody runs in a " + state + " room: it is unsuccessful at once, and the claim is left to startup recovery");
     }
 
     // A request body that keeps arriving, fast enough for Kestrel and for much longer than the stop budget.
@@ -385,19 +556,21 @@ internal static partial class HostChecks
     {
         string label = "host stop with the database locked " + (released ? "until just after" : "beyond") + " the budget";
         await using var fixture = new StopFixture(CleanCancel, Task.CompletedTask);
-        Guid roomId; long version; int status; bool reported;
+        Guid roomId; long version; int status; bool reported; SqliteConnection other;
         await using (var host = await fixture.BuildAsync(TimeSpan.FromMilliseconds(400)))
         {
-            var running = LinuxRoomsHost.RunAsync(host);
+            var running = LinuxRoomsHost.RunAsync(host, released ? null : TimeSpan.FromMilliseconds(400));
             roomId = await StopFixture.StartRoomAsync(host);
             await fixture.Entered.Task.WaitAsync(StopWait);
             version = (await host.Services.GetRequiredService<IRoomStore>().GetAsync(roomId, default)).Version;
-            using var other = fixture.Hold(readers: false);
+            other = fixture.Hold(readers: false);
             host.Lifetime.StopApplication();
             reported = await ReportedWhileHeld(fixture) && !running.IsCompleted;
             if (released) other.Close();
             status = await running.WaitAsync(StopWait);
         }
+        // Not before the host is gone: a write that still waits for the database would land.
+        other.Dispose();
         var (room, events, recovered) = await fixture.ReopenAsync(roomId);
         Check(reported && status == 1 && fixture.Log.Errors == 1, label + ": the failure is reported at the deadline, then the host exits 1 (" + status + ")");
         if (released)
@@ -443,23 +616,27 @@ internal static partial class HostChecks
             Check(room.State == RoomState.Running && recovered, label + ": the turn is left to startup recovery");
     }
 
-    // A scheduler that failed did not finish. There is no Running room here, so only its own state can say so.
+    // A scheduler that failed did not finish. There is no room here and the store takes every write, so only its own state can say so.
     static async Task FaultedScheduler()
     {
         await using var fixture = new StopFixture(CleanCancel, Task.CompletedTask);
         await using var host = await fixture.BuildAsync();
-        var engine = host.Services.GetRequiredService<RoomService>();
-        var store = host.Services.GetRequiredService<IRoomStore>();
-        var roomId = await StopFixture.StartRoomAsync(host);
+        var pump = host.Services.GetRequiredService<LinuxRoomsHost.HostPump>();
+        void Rename(string from, string to)
+        {
+            using var db = fixture.OpenDatabase();
+            using var rename = db.CreateCommand();
+            rename.CommandText = $"ALTER TABLE {from} RENAME TO {to}";
+            rename.ExecuteNonQuery();
+        }
+        // A pass fails, and the log refuses the pump's warning about it. The store works again before the stop.
         fixture.Log.ThrowOnWarning = true;
-        // The engine refuses a caller that is not the operator, and the log refuses the pump's warning about it.
-        using var pump = new LinuxRoomsHost.HostPump(store, engine, new Caller(Guid.NewGuid()), host.Services.GetRequiredService<ILogger<LinuxRoomsHost.HostPump>>());
         await pump.StartAsync(default);
+        Rename("rooms", "rooms_moved");
         await Task.WhenAny(pump.ExecuteTask!).WaitAsync(StopWait);
-        await engine.CommandAsync(host.Services.GetRequiredService<Caller>(), roomId, RoomAction.Cancel,
-            new((await store.GetAsync(roomId, default)).Version, Guid.NewGuid()), default);
+        Rename("rooms_moved", "rooms");
         Exception? stopError = null;
         try { await pump.StopAsync(default).WaitAsync(StopWait); } catch (InvalidOperationException e) { stopError = e; }
-        Check(pump.ExecuteTask!.IsFaulted && stopError != null, "a scheduler that failed on its own makes the stop unsuccessful");
+        Check(pump.ExecuteTask!.IsFaulted && stopError != null && fixture.Log.StopRetries == 0, "a scheduler that failed on its own makes the stop unsuccessful");
     }
 }

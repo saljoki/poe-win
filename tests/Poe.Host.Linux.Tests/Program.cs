@@ -14,7 +14,7 @@ internal static partial class HostChecks
     internal static void Check(bool condition, string description)
     {
         if (!condition) throw new InvalidOperationException("FAIL " + description);
-        passed++;
+        Interlocked.Increment(ref passed);
         Console.WriteLine("PASS " + description);
     }
 
