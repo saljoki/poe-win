@@ -22,6 +22,13 @@ public sealed class PeerCoordinator
     readonly SemaphoreSlim gate = new(1, 1);
     (Guid Room, Guid Item, CancellationTokenSource Stop)? active;
 
+    // A finished turn whose settlement the log has not acknowledged. It keeps what the turn did, not the events: every
+    // attempt reads the log again and decides from it. A command recorded meanwhile therefore counts, and a claim that
+    // already has an outcome, this one or a recovery's, is left alone. Late says whether the turn itself ran past the
+    // room's deadline, so waiting for the log cannot make it late.
+    sealed record Settlement(Guid RoomId, WorkItem Item, Guid Token, PeerOutcome Outcome, bool ConfirmedStop, bool Late, CancellationToken Host);
+    Settlement? unsettled;
+
     public PeerCoordinator(IPeerLog log, IPeerPolicy policy, IEnumerable<IPeerAgent> agents, Func<string, bool> containsCredential, TimeProvider? clock = null)
         : this(log, policy, agents, containsCredential, clock, null) { }
 
@@ -137,6 +144,7 @@ public sealed class PeerCoordinator
         try
         {
             if (active is not null) return false;
+            await WriteUnsettled();
             var state = await Load(roomId, cancellation);
             // A claim that survived a crash is never replayed: its outcome is Unknown. This runs in any room state, so a
             // claim orphaned in a paused or cancelled room is settled too; only a running room is paused by it.
@@ -184,7 +192,11 @@ public sealed class PeerCoordinator
             var (outcome, confirmedStop) = await Invoke(work, cancellation, stop.Token);
             await gate.WaitAsync(CancellationToken.None);
             // Whether the host stopped this turn is decided here, at the settlement boundary, whatever the adapter returned.
-            try { await Settle(roomId, item, token, outcome, confirmedStop, cancellation); }
+            try
+            {
+                unsettled = new(roomId, item, token, outcome, confirmedStop, clock.GetUtcNow() >= work.DeadlineUtc, cancellation);
+                if (!await WriteUnsettled()) throw new ContractException(ErrorCode.Unavailable);
+            }
             finally { gate.Release(); }
             return true;
         }
@@ -194,6 +206,28 @@ public sealed class PeerCoordinator
             try { active = null; } finally { gate.Release(); }
             stop.Dispose();
         }
+    }
+
+    /// <summary>Write the outcome of a finished turn that the log has refused so far. Throws if it is refused again.</summary>
+    public async Task SettlePendingAsync(CancellationToken cancellation)
+    {
+        await gate.WaitAsync(cancellation);
+        try { await WriteUnsettled(); }
+        finally { gate.Release(); }
+    }
+
+    // Returns false if the claim already had an outcome. A busy or unavailable log keeps the settlement for the next attempt.
+    // A refusal that would only repeat drops it, and the claim is then recovered as Unknown.
+    async Task<bool> WriteUnsettled()
+    {
+        if (unsettled is not { } pending) return true;
+        try
+        {
+            bool written = await Settle(pending);
+            unsettled = null;
+            return written;
+        }
+        catch (ContractException e) when (e.Code is not (ErrorCode.Unavailable or ErrorCode.StaleVersion)) { unsettled = null; throw; }
     }
 
     WorkItem Schedule(PeerState state, PeerSchedule slot)
@@ -330,13 +364,14 @@ public sealed class PeerCoordinator
 
     static readonly TimeSpan MaxTimerWait = TimeSpan.FromMilliseconds(int.MaxValue - 1);
 
-    async Task Settle(Guid roomId, WorkItem item, Guid token, PeerOutcome outcome, bool confirmedStop, CancellationToken host)
+    async Task<bool> Settle(Settlement pending)
     {
+        var (roomId, item, token, outcome, confirmedStop, late, host) = pending;
         var state = await Load(roomId, CancellationToken.None);
         // Decided after the state read, at the commit decision: a host stop that arrives while settlement is reading the log
         // still prevents a known result from being published.
         bool hostStopped = host.IsCancellationRequested;
-        if (state.OpenClaim != item.ItemId || state.OpenToken != token) throw new ContractException(ErrorCode.Unavailable);
+        if (state.OpenClaim != item.ItemId || state.OpenToken != token) return false;
         var events = ImmutableArray.CreateBuilder<PeerEvent>();
         PeerEvent Settled(TurnStatus status, string? reason) =>
             New(PeerEventKind.Settled) with { ItemId = item.ItemId, ClaimToken = token, Status = status, Reason = reason };
@@ -345,7 +380,6 @@ public sealed class PeerCoordinator
             if (outcome.Status == TurnStatus.Success && !outcome.Intents.IsEmpty)
                 events.Add(New(PeerEventKind.Suppressed) with { ItemId = item.ItemId, Reason = reason });
         }
-        bool late = clock.GetUtcNow() >= state.Room.Budget.DeadlineUtc;
         if (outcome.Status == TurnStatus.Unknown)
         {
             // Unknown is never rewritten, not by a cancel, a pause or the deadline.
@@ -392,6 +426,7 @@ public sealed class PeerCoordinator
             }
         }
         await log.AppendAsync(roomId, state.Version, events.ToImmutable(), CancellationToken.None);
+        return true;
     }
 
     // Turn verified intents into queued work, or record exactly why each was refused. Deterministic: the same settlement

@@ -88,6 +88,10 @@ It holds no handle to the coordinator, the log or another agent. An agent can on
   - A `ContractException` raised by the coordinator itself, such as an unavailable credential screen, is still rethrown with the claim open. The next step recovers that claim once as Unknown (`engine.recoveredUnknown`) without calling the agent again.
 - **Crash recovery.**
   - A claim, and a settlement together with the work it creates, are each one atomic append.
+  - If the log is busy or unavailable when a turn settles, the coordinator keeps the outcome. The next step, or a host stop (`SettlePendingAsync`), writes it before anything else.
+    - Every attempt reads the log again and decides from it. An operator's pause or cancel, or a host stop, that came before the write counts as for any late answer.
+    - A claim that already has an outcome is left alone, so nothing is written twice or over a recovery's record. An Unknown stays Unknown.
+    - A refusal that would only repeat, such as `TooLarge`, drops the outcome. The claim is then recovered as below.
   - A claim left open by a crash is settled once as Unknown (`engine.recoveredUnknown`), in any room state, with no adapter call. A running room is paused by it; a paused or cancelled room keeps its state. It is never replayed.
 - **Dissent.** Disagreements stay on each settled answer. `PeerState.Unresolved(viewer)` returns them as that viewer may see them, so private dissent stays with its audience. Only a seat is a viewer.
 - **Budget at open.** The room's work budget must cover every seat's first assessment.

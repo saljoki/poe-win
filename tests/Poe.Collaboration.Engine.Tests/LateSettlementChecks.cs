@@ -100,6 +100,62 @@ internal static class LateSettlementChecks
         }
     }
 
+    // #124: the store refused the turn's outcome, and the host stops. The outcome is written whatever the room's state.
+    internal static async Task RunRefused(Action<bool,string> check)
+    {
+        async Task<(Fixture Driver,Guid Room)> Refused(Situation situation,TurnResult reply)
+        {
+            var d=new Fixture(); var r=await Started(d);
+            using var host=new CancellationTokenSource();
+            d.Reply=async (_,_)=>
+            {
+                if (situation==Situation.HostStop) host.Cancel();
+                else await Act(d,r,situation==Situation.OperatorPause?RoomAction.Pause:RoomAction.Cancel);
+                return reply;
+            };
+            d.FailCompletions=2;
+            bool refused=false;
+            try { await d.Step(r,host.Token); } catch (IOException) { refused=true; }
+            check(refused && !(await History(d,r)).Any(e=>e.Kind==EventKind.TurnCompleted),$"the store refused the outcome, {situation}, {reply.Status}");
+            return (d,r);
+        }
+        foreach (var situation in new[]{Situation.HostStop,Situation.OperatorPause,Situation.OperatorCancel})
+            foreach (var reply in new TurnResult[]{new(TurnStatus.Unknown,null,Usage,Cleanup,[]),new(TurnStatus.Success,"late answer",Usage,null,[])})
+            {
+                var (d,r)=await Refused(situation,reply);
+                await d.SettlePending(); await d.SettlePending();
+                bool unknown=reply.Status==TurnStatus.Unknown;
+                var expect=Rewritten(situation);
+                if (unknown) expect=expect with {Stored=TurnStatus.Unknown,StoredCode=Cleanup,Reason=situation==Situation.HostStop?RoomReasons.TurnUnknown:expect.Reason};
+                var h=await History(d,r);
+                var room=await d.Service.GetRoomAsync(d.Operator,r,default);
+                check(h.Single(e=>e.Kind==EventKind.TurnCompleted).Turn is {} turn && turn.Status==expect.Stored && turn.DiagnosticCode==expect.StoredCode && turn.Usage==Usage &&
+                    room.State==expect.State && h.Last(e=>e.Kind==EventKind.StateChanged).Reason==expect.Reason && !h.Any(e=>e.Message?.TurnId==turn.TurnId),
+                    $"a refused {reply.Status} after {situation} is written once at the host stop, with its usage, and the room is {expect.State}/{expect.Reason}");
+            }
+
+        // Refused again: reported, kept and written by the next attempt.
+        {
+            var (d,r)=await Refused(Situation.OperatorPause,new(TurnStatus.Unknown,null,Usage,Cleanup,[]));
+            d.FailCompletions=2;
+            bool again=false;
+            try { await d.SettlePending(); } catch (IOException) { again=true; }
+            await d.SettlePending();
+            check(again && (await History(d,r)).Count(e=>e.Turn is {Status:TurnStatus.Unknown,DiagnosticCode:Cleanup})==1,"an outcome that is refused again is reported, kept and then written once");
+        }
+
+        // A recovery settled the claim first. Its record stands.
+        {
+            var (d,r)=await Refused(Situation.HostStop,new(TurnStatus.Success,"late answer",Usage,null,[]));
+            await d.Store.RecoverIncompleteAsync(default);
+            var before=await History(d,r);
+            ErrorCode? code=null;
+            try { await d.SettlePending(); } catch (ContractException e) { code=e.Code; }
+            check(code==ErrorCode.Conflict && (await History(d,r)).Length==before.Length && before.Count(e=>e.Turn is {Status:TurnStatus.Unknown,Usage:null})==1,
+                "a refused outcome never overwrites a recovery's record");
+        }
+    }
+
     internal static async Task RunUnknown(Action<bool,string> check)
     {
         var unknown=new TurnResult(TurnStatus.Unknown,null,Usage,Cleanup,[]);

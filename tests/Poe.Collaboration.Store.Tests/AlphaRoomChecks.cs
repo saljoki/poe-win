@@ -14,6 +14,7 @@ internal static partial class Program
         await AlphaAccountHolds();
         await AlphaHoldReleases();
         await AlphaLateAndConfirmedStops();
+        await AlphaRefusedSettlements();
         await AlphaCommandBoundaries();
         await VerifyAlphaGuards();
     }
@@ -298,6 +299,73 @@ internal static partial class Program
             await confirmed.StepAsync(Operator, other.RoomId, None);
             Check(seen.Count == 2 && seen[0].Item.ItemId == seen[1].Item.ItemId && seen[0].ClaimToken != seen[1].ClaimToken,
                 "explicit resume of a confirmed stop issues a fresh claim for the same item");
+        }
+        finally { dir.Delete(true); }
+    }
+
+    // #124: another process holds the database while a turn settles. The host stop writes the outcome when it is free again.
+    static async Task AlphaRefusedSettlements()
+    {
+        var dir = FixtureDirectory.Create();
+        try
+        {
+            using var db = new SqliteRoomStore(dir.FullName);
+            var turns = new List<PeerWork>();
+            using var host = new CancellationTokenSource();
+            Func<CancellationToken, PeerOutcome> result = ct => { host.Cancel(); throw new OperationCanceledException(ct); };
+            Task<PeerOutcome> Run(PeerWork work, CancellationToken ct)
+            {
+                turns.Add(work);
+                return Task.FromResult(result(ct));
+            }
+            async Task Refused(AlphaRoomService alpha, Guid room, CancellationToken ct)
+            {
+                using var other = Raw(dir.FullName);
+                var normal = result;
+                // Writers wait 5 s. Readers do not, so the turn itself is not disturbed.
+                result = token => { Sql(other, "BEGIN IMMEDIATE"); return normal(token); };
+                try { await alpha.StepAsync(Operator, room, ct); Check(false, "a held database refuses the settlement"); }
+                catch (ContractException e) when (e.Code == ErrorCode.Unavailable) { }
+                result = normal;
+            }
+
+            var service = Alpha(db, Run);
+            var input = AlphaInput(2);
+            await AlphaStart(service, input);
+            await Refused(service, input.RoomId, host.Token);
+            var open = await service.GetAsync(Operator, input.RoomId, None);
+            // An operator note between the refusal and the retry moves the room to a new version.
+            await AlphaDo(service, open, AlphaRoomCommand.Steer, "A note while the settlement waits.");
+            await service.PauseForHostStopAsync(None);
+            await service.PauseForHostStopAsync(None);
+            var stopped = await service.GetAsync(Operator, input.RoomId, None);
+            Check(open.State.OpenClaim == turns[0].Item.ItemId && stopped.State is { State: PeerRoomState.Paused, StateReason: PeerReasons.HostStopped, OpenClaim: null } &&
+                stopped.Events[open.Events.Length..].Select(e => (e.Kind, e.Reason)).SequenceEqual([(PeerEventKind.Steered, PeerReasons.Operator),
+                    (PeerEventKind.Settled, PeerReasons.Interrupted), (PeerEventKind.Paused, PeerReasons.HostStopped)]) &&
+                !await service.IsQuarantinedAsync(input.AccountIds[0], None),
+                "a host stop writes a refused confirmed stop once, with its pause, after an operator note, and holds no account");
+            db.Dispose();
+
+            using var second = new SqliteRoomStore(dir.FullName);
+            service = Alpha(second, Run);
+            var reopened = await service.GetAsync(Operator, input.RoomId, None);
+            result = _ => new(TurnStatus.Unknown, null, [], [], "runtime.cleanup_unverified");
+            var resumed = await AlphaDo(service, reopened, AlphaRoomCommand.Resume);
+            await Refused(service, input.RoomId, None);
+            Check(reopened.Events.Length == stopped.Events.Length && turns.Count == 2 && turns[0].Item.ItemId == turns[1].Item.ItemId && turns[0].ClaimToken != turns[1].ClaimToken,
+                "after that stop the next start recovers nothing, and Resume dispatches the same item under a fresh claim");
+            open = await service.GetAsync(Operator, input.RoomId, None);
+            await AlphaDo(service, open, AlphaRoomCommand.Cancel);
+            var other = AlphaInput(2);
+            var waiting = await service.CreateAsync(Operator, other with { Brief = "The next room." }, other.RoomId, None);
+            Refuses(() => AlphaDo(service, waiting, AlphaRoomCommand.Start).GetAwaiter().GetResult(), ErrorCode.HostBusy, "a refused settlement keeps the slot");
+            await service.SettlePendingAsync(None);
+            var cancelled = await service.GetAsync(Operator, input.RoomId, None);
+            Check(cancelled.State is { State: PeerRoomState.Cancelled, StateReason: PeerReasons.Operator, OpenClaim: null } &&
+                cancelled.Events[^1] is { Kind: PeerEventKind.Settled, Status: TurnStatus.Unknown, Reason: "runtime.cleanup_unverified" } &&
+                await service.GetHoldAsync(input.AccountIds[0], None) == TurnStatus.Unknown,
+                "a refused Unknown is written as Unknown in a room cancelled meanwhile, and holds the account");
+            Check((await AlphaDo(service, waiting, AlphaRoomCommand.Start)).State.State == PeerRoomState.Running, "the slot is free once the refused outcome is written");
         }
         finally { dir.Delete(true); }
     }

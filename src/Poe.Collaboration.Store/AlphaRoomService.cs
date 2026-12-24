@@ -176,12 +176,25 @@ public sealed class AlphaRoomService : IAlphaRoomService
         finally { operations.Release(); }
     }
 
-    // The host calls this after waiting for its pump to settle the in-flight turn.
+    // The host calls this after waiting for its pump to settle the in-flight turn. A settlement that the store refused is
+    // written first. A claim that is still open after that is refused with InvalidState and left to the next recovery.
     public async Task PauseForHostStopAsync(CancellationToken ct)
     {
         await RecoverAsync(ct);
         await operations.WaitAsync(ct);
-        try { await store.AlphaPauseForHostStopAsync(clock.GetUtcNow(), ct); }
+        try
+        {
+            if (bound is { } room) await room.Coordinator.SettlePendingAsync(ct);
+            await store.AlphaPauseForHostStopAsync(clock.GetUtcNow(), ct);
+        }
+        finally { operations.Release(); }
+    }
+
+    /// <summary>Write a finished turn's outcome that the store has refused so far, and nothing else.</summary>
+    public async Task SettlePendingAsync(CancellationToken ct)
+    {
+        await operations.WaitAsync(ct);
+        try { if (bound is { } room) await room.Coordinator.SettlePendingAsync(ct); }
         finally { operations.Release(); }
     }
 

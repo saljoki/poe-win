@@ -42,6 +42,26 @@ public sealed partial class RoomService
         return ack;
     }
 
+    /// <summary>
+    /// Amendment 4: on a host stop, write every turn outcome that the store has refused so far, whatever its room's state,
+    /// and pause that room if it is Running. Call after dispatching has stopped and before pausing the other rooms.
+    /// Throws if an outcome is refused again; it is then kept for the next call.
+    /// </summary>
+    public async Task SettlePendingAsync(Caller caller,CancellationToken cancellation)
+    {
+        Authorize(caller);
+        await gate.WaitAsync(cancellation);
+        try
+        {
+            foreach (var completion in pendingCompletions.Values.ToArray())
+            {
+                await PersistCompletion(completion);
+                await PauseRunning(completion.RoomId,CancellationToken.None);
+            }
+        }
+        finally { gate.Release(); }
+    }
+
     static TurnResult Stopped(TurnStatus status,TokenUsage? usage=null,string? code=null) => new(status,null,usage,code,[]);
 
     async Task SystemChange(Room room,string reason,CancellationToken ct)
@@ -273,20 +293,25 @@ public sealed partial class RoomService
             // A turn in flight settles through its own host-stop path (Amendment 2).
             if (activeTurns.ContainsKey(roomId)) return false;
             await RetryPending(roomId);
-            var room=await store.GetAsync(roomId,cancellation);
-            if (room.State!=RoomState.Running) return false;
-            var schedule=new Schedule(room);
-            await foreach (var item in History(room,cancellation)) schedule.Observe(item);
-            if (!schedule.RunningSince.HasValue || schedule.OpenTurn.HasValue) return false; // Startup recovery owns these.
-            // Follow Prepare's order: a lost pause keeps its own reason, and a spent budget completes the room.
-            var deadline=schedule.RunningSince.Value+schedule.Remaining;
-            string reason=schedule.PendingStop is RoomReasons.HostStopped or RoomReasons.TurnUnknown ? schedule.PendingStop
-                : clock.GetUtcNow()>=deadline ? RoomReasons.RoomDeadline
-                : schedule.PendingStop ?? RoomReasons.HostStopped;
-            await SystemChange(room,reason,cancellation);
-            return true;
+            return await PauseRunning(roomId,cancellation);
         }
         finally { gate.Release(); }
+    }
+
+    async Task<bool> PauseRunning(Guid roomId,CancellationToken cancellation)
+    {
+        var room=await store.GetAsync(roomId,cancellation);
+        if (room.State!=RoomState.Running) return false;
+        var schedule=new Schedule(room);
+        await foreach (var item in History(room,cancellation)) schedule.Observe(item);
+        if (!schedule.RunningSince.HasValue || schedule.OpenTurn.HasValue) return false; // Startup recovery owns these.
+        // Follow Prepare's order: a lost pause keeps its own reason, and a spent budget completes the room.
+        var deadline=schedule.RunningSince.Value+schedule.Remaining;
+        string reason=schedule.PendingStop is RoomReasons.HostStopped or RoomReasons.TurnUnknown ? schedule.PendingStop
+            : clock.GetUtcNow()>=deadline ? RoomReasons.RoomDeadline
+            : schedule.PendingStop ?? RoomReasons.HostStopped;
+        await SystemChange(room,reason,cancellation);
+        return true;
     }
 
     /// <summary>Attempt one dispatch. The host calls again after work or an explicit start.</summary>
