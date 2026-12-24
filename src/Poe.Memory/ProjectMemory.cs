@@ -83,16 +83,19 @@ public sealed partial class ProjectMemory : IDisposable
     }
 
     // #116: SQLite leaves the bytes of a deleted row in the file unless told to overwrite them. A wipe also copies every
-    // live note, and that copy must not go to a temporary file outside the private directory. Both settings last for one
-    // connection, so every open sets them and refuses to go on without them.
+    // live note, and that copy must not go to a temporary file outside the private directory. A change must not reach the
+    // file before its commit: the host learns of an abandoned change only from the checkpoint that it reserves just before
+    // that. These settings last for one connection, so every open sets them and refuses to go on without them.
     void OverwriteFreed()
     {
-        using var cmd=Command("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY");
+        using var cmd=Command("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_spill=OFF");
         cmd.ExecuteNonQuery();
         cmd.CommandText="PRAGMA secure_delete";
         if (Convert.ToInt64(cmd.ExecuteScalar())!=1) throw new InvalidOperationException("Project memory requires SQLite secure_delete");
         cmd.CommandText="PRAGMA temp_store";
         if (Convert.ToInt64(cmd.ExecuteScalar())!=2) throw new InvalidOperationException("Project memory requires SQLite temp_store=MEMORY");
+        cmd.CommandText="PRAGMA cache_spill";
+        if (Convert.ToInt64(cmd.ExecuteScalar())!=0) throw new InvalidOperationException("Project memory requires SQLite cache_spill=OFF");
     }
 
     // secure_delete does not reach every copy of a note. SQLite can leave an older one in the unused part of a page when it
@@ -145,13 +148,14 @@ public sealed partial class ProjectMemory : IDisposable
 
     // Writes the search index and then the whole file again from the notes that are left. The rebuild and VACUUM each take
     // the exclusive lock before they do any work, so a program that is reading the file is found first, however large the
-    // file is. A crash or a refusal leaves the wipe owed. The next change, Expire or open tries again.
+    // file is. A crash or a refusal leaves the wipe owed. The next change, Expire or open tries again. Pages may go to the
+    // file early here, or the whole file would have to fit in the page cache as well.
     internal bool Wipe()
     {
         try
         {
             if (!WipeOwed()) return true;
-            using var cmd=Command("BEGIN EXCLUSIVE; INSERT INTO words(words) VALUES('rebuild'); COMMIT; VACUUM main; UPDATE main.wipe SET owed=0;");
+            using var cmd=Command("PRAGMA cache_spill=ON; BEGIN EXCLUSIVE; INSERT INTO words(words) VALUES('rebuild'); COMMIT; VACUUM main; UPDATE main.wipe SET owed=0;");
             cmd.CommandTimeout=WipeSeconds;
             cmd.ExecuteNonQuery();
             return true;
@@ -162,6 +166,7 @@ public sealed partial class ProjectMemory : IDisposable
             _=SQLitePCL.raw.sqlite3_exec(db.Handle,"ROLLBACK");
             return false;
         }
+        finally { _=SQLitePCL.raw.sqlite3_exec(db.Handle,"PRAGMA cache_spill=OFF"); }
     }
 
     SqliteCommand Command(string sql,params (string,object?)[] args)

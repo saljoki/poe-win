@@ -193,11 +193,12 @@ internal static class ClearedFiles
     }
 
     // SQLite does not keep the old content of a free page that a change reuses, so a rollback leaves the new text there. A
-    // tiny page cache makes it write such pages before the commit, as a commit does that fails part way.
+    // tiny page cache that may spill makes it write such pages before the commit, as a commit does that fails part way.
     static void AbandonedPromotion(Action<bool, string> check)
     {
         using var a = new Alike();
-        ClearedFiles.Raw(a.Content, "CREATE TABLE filler(data BLOB)", "INSERT INTO filler VALUES(zeroblob(200000))", "DROP TABLE filler");
+        void FreePages() => ClearedFiles.Raw(a.Content, "CREATE TABLE filler(data BLOB)", "INSERT INTO filler VALUES(zeroblob(200000))", "DROP TABLE filler");
+        FreePages();
         int Cookie()
         {
             using var file = new FileStream(a.Content, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
@@ -212,14 +213,33 @@ internal static class ClearedFiles
         const string word = "quillworkrefusedword";
         var source = a.F.Source with { Message = a.F.Source.Message with { MessageId = Guid.NewGuid(), Sequence = 40, Content = string.Join(' ', Enumerable.Repeat(word, 380)) } };
         ProjectMemoryHost Start() => a.F.Start([.. a.Sources, source]);
-        using (var host = Start())
+        void Inside(ProjectMemoryHost host, string sql)
         {
             const System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
             var store = typeof(ProjectMemoryHost).GetField("store", hidden)!.GetValue(host)!;
-            using var small = ((SqliteConnection)typeof(ProjectMemory).GetField("db", hidden)!.GetValue(store)!).CreateCommand();
-            small.CommandText = "PRAGMA main.cache_size=1";
-            small.ExecuteNonQuery();
-            var refused = a.F.Candidate with { Note = Guid.NewGuid(), Source = source.Message.MessageId, Excerpt = source.Message.Content };
+            using var run = ((SqliteConnection)typeof(ProjectMemory).GetField("db", hidden)!.GetValue(store)!).CreateCommand();
+            run.CommandText = sql;
+            run.ExecuteNonQuery();
+        }
+        var refused = a.F.Candidate with { Note = Guid.NewGuid(), Source = source.Message.MessageId, Excerpt = source.Message.Content };
+
+        // Refused before the checkpoint is reserved. The next start cannot know of this one, so its text must never reach the
+        // file. This start wipes the file first, because a wipe changes the setting that keeps the text out and must put it back.
+        ClearedFiles.Raw(a.Content, "UPDATE wipe SET owed=1");
+        using (var host = Start())
+        {
+            check(host.ForgottenTextErased && Cookie() != before, "a start pays a wipe that is owed");
+            FreePages();
+            before = Cookie();
+            Inside(host, "PRAGMA main.cache_size=1; CREATE TEMP TRIGGER refuse AFTER INSERT ON main.notes BEGIN SELECT RAISE(ABORT,'refused'); END");
+            var receipt = host.Approve(a.F.Session, refused);
+            RetentionLifecycle.Refuses<SqliteException>(() => host.Promote(a.F.Session, receipt, refused), check, "a promotion that SQLite refuses is refused");
+        }
+        check(!Holds(a.Content, word), "a promotion refused before its reservation wrote none of its text, however small the page cache is");
+
+        using (var host = Start())
+        {
+            Inside(host, "PRAGMA cache_spill=ON; PRAGMA main.cache_size=1");
             var receipt = host.Approve(a.F.Session, refused);
             a.F.Freshness.LoseReply = true;
             RetentionLifecycle.Refuses<IOException>(() => host.Promote(a.F.Session, receipt, refused), check, "a promotion whose reservation is not confirmed is refused");
