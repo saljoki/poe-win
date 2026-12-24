@@ -17,6 +17,8 @@ public static class GrokAcp
     static readonly TimeSpan CancelGrace = TimeSpan.FromSeconds(5);
     // A stop during the setup does not wait for the agent's answer, only for one that is on its way to be read.
     static readonly TimeSpan LateAnswer = TimeSpan.FromSeconds(2);
+    // How long an agent may take to read a refusal or a request to stop.
+    static readonly TimeSpan Heard = TimeSpan.FromSeconds(2);
 
     // No --always-approve: every permission request reaches this client, which rejects it. --no-auto-update keeps the
     // pinned client from replacing itself during automated use, as the docs advise for ACP in scripts.
@@ -188,8 +190,10 @@ public static class GrokAcp
         int nextId;
         // Why the reading ended, once it has. Nothing is answered after that.
         string? ended;
-        // The call that opens the session. Only its answer names it.
-        int opening;
+        // The call that opens the session, whose answer alone names it, and the call that sends the prompt. 0 before either.
+        int opening, prompting;
+        // The agent no longer reads what it is sent.
+        bool deaf;
         internal string? SessionId;
         internal readonly StringBuilder Answer = new();
         internal string? Violation;
@@ -199,6 +203,7 @@ public static class GrokAcp
         internal bool Prompted;
         // Whether a call has no answer yet, among all that was read so far.
         internal bool Waiting { get { lock (waiting) return waiting.Count > 0; } }
+        bool Answering { get { lock (waiting) return waiting.ContainsKey(prompting); } }
         readonly TaskCompletionSource violated = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal Task Violated => violated.Task;
 
@@ -210,11 +215,12 @@ public static class GrokAcp
             reader = Task.Run(ReadLoop);
         }
 
-        async Task Write(JsonObject message)
+        // admit runs once it is this message's turn, and may refuse it.
+        async Task Write(JsonObject message, Action? admit = null)
         {
             byte[] line = Encoding.UTF8.GetBytes(message.ToJsonString() + "\n");
             await writeGate.WaitAsync();
-            try { await output.WriteAsync(line); await output.FlushAsync(); }
+            try { admit?.Invoke(); await output.WriteAsync(line); await output.FlushAsync(); }
             catch (Exception e) when (e is IOException or ObjectDisposedException) { throw new AcpStreamException("grok.stream-closed"); }
             finally { writeGate.Release(); }
         }
@@ -222,15 +228,22 @@ public static class GrokAcp
         internal async Task<Reply> Call(string method, JsonObject parameters, CancellationToken cancellation)
         {
             var done = new TaskCompletionSource<Reply>(TaskCreationOptions.RunContinuationsAsynchronously);
-            int id;
-            lock (waiting)
+            int id = ++nextId;
+            await Write(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters }, () =>
             {
-                if (ended is { } code) throw new AcpStreamException(code);
-                id = ++nextId; waiting[id] = done;
-                if (method == "session/new") opening = id;
-            }
-            Prompted |= method == "session/prompt";
-            await Write(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters });
+                lock (waiting)
+                {
+                    if (ended is { } code) throw new AcpStreamException(code);
+                    // Decided in the same turn to write, so a prompt never follows the session/cancel of an earlier violation.
+                    if (method == "session/prompt")
+                    {
+                        if (Violation is { } violation) throw new AcpStreamException(violation);
+                        prompting = id; Prompted = true;
+                    }
+                    if (method == "session/new") opening = id;
+                    waiting[id] = done;
+                }
+            });
             try { return await done.Task.WaitAsync(cancellation); }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {
@@ -242,10 +255,13 @@ public static class GrokAcp
             }
         }
 
-        // An agent that has gone cannot be told anything, but what it had said still counts. So a failed write ends nothing here.
+        // An agent that has gone, or that reads no more, cannot be told anything, but what it said still counts. So this ends nothing.
         async Task<bool> Tell(JsonObject message)
         {
-            try { await Write(message); return true; } catch (AcpStreamException) { return false; }
+            if (deaf) return false;
+            try { await Write(message).WaitAsync(Heard); return true; }
+            catch (AcpStreamException) { return false; }
+            catch (TimeoutException) { deaf = true; return false; }
         }
 
         // A child of an agent that has gone may still take the request. That asks nobody.
@@ -298,8 +314,8 @@ public static class GrokAcp
         // The first violation decides the turn. The agent gets its answer, if it asked for one, and is asked once to stop.
         async Task Violate(string code, JsonObject? answer = null)
         {
-            bool first = Violation is null;
-            Violation ??= code;
+            bool first;
+            lock (waiting) { first = Violation is null; Violation ??= code; }
             violated.TrySetResult();
             if (answer is not null) await Tell(answer);
             if (first && SessionId is not null) await AskToStop();
@@ -330,11 +346,12 @@ public static class GrokAcp
             var parameters = message["params"] as JsonObject;
             if (method == "session/update")
             {
-                if (parameters?["sessionId"]?.ToString() != SessionId) { await Violate("grok.foreign-session"); return; }
+                if (SessionId is null || parameters?["sessionId"]?.ToString() != SessionId) { await Violate("grok.foreign-session"); return; }
                 var update = parameters?["update"] as JsonObject;
                 switch (update?["sessionUpdate"]?.ToString())
                 {
-                    case "agent_message_chunk":
+                    // Only text between the prompt and its answer is said to the room.
+                    case "agent_message_chunk" when Answering:
                         if (update["content"] is JsonObject { } content && content["type"]?.ToString() == "text")
                         {
                             // Every UTF-16 unit costs at least one canonical byte, so more than MaxAnswerBytes units can never

@@ -73,8 +73,10 @@ public static class AntigravityStream
         int count;
         while ((count = await stream.ReadAsync(buffer, cancel)) > 0)
         {
+            // What lies within the bound is read first: a result in it decides, however the pipe split the output.
+            bool over = count > maxTotal - total;
+            if (over) count = (int)(maxTotal - total);
             total += count;
-            if (total > maxTotal) throw Oversize("stream_too_large");
             for (int start = 0; start < count;)
             {
                 // Any byte after a result: the error that result reported decides at once, before any size or decoding check can replace it.
@@ -87,6 +89,7 @@ public static class AntigravityStream
                 ParseEvent(whole: true);
                 start = end + 1;
             }
+            if (over) throw Oversize("stream_too_large");
         }
         if (line.Length > 0) ParseEvent(whole: false);
         return new AntigravityReading(answer, error, finished, initialized, usage);

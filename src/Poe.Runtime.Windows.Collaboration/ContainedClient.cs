@@ -56,12 +56,12 @@ internal sealed class AntigravityPlan(AntigravityLaunchPlan plan) : IContainedPl
     public TimeSpan StopGrace => TimeSpan.Zero;
 
     // One line, then end of input: the session takes exactly one turn. A client that stopped before it read the line has
-    // already said why on its output, so a failed write decides nothing.
+    // already said why on its output, so a failed write decides nothing. After a stop nothing is sent.
     public Task<TurnResult> ConverseAsync(Stream input, Stream output, Stream error, Task<int?> exit, CancellationToken cancel)
     {
         ContainedTurn.Drop(Task.Run(async () =>
         {
-            try { await input.WriteAsync(Encoding.UTF8.GetBytes(plan.StdinLine + "\n"), CancellationToken.None); }
+            try { if (!cancel.IsCancellationRequested) await input.WriteAsync(Encoding.UTF8.GetBytes(plan.StdinLine + "\n"), CancellationToken.None); }
             finally { input.Dispose(); }
         }, CancellationToken.None));
         return AntigravityTranscript.CaptureAsync(output, error, exit, plan.WorkingDirectory, cancel);
