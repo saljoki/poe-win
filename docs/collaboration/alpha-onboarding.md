@@ -28,7 +28,7 @@ Nothing in this guide creates an online account, a cloud resource, an API key or
 | Rooms host with the legacy synthetic pilot and the startup exercise | Yes (`PoeWin.exe rooms`) | |
 | Operator-created rooms with synthetic agents (`AlphaRoom` profile) | Yes (A01 [#184](https://github.com/saljoki/poe-win/pull/184)), with the Alpha dashboard | |
 | Two real seats, check run and consent run | Yes, as the live pilot drill (#63/#64). **Never run against a real client** | |
-| Operator-created rooms with **real** seats, with history and control | No. The host shows such seats as unavailable (`qualificationRequired`) | Their qualification (A02 #175), plus everything in Part E |
+| Operator-created rooms with **real** seats, with history and control | No | The qualification of the seats (A02 #175), plus everything in Part E |
 | Third seat (Antigravity) | Tooling only (#164). Pin, enrolment digest and runtime review are all empty, so it stays off | Reviewed pin and record PRs, C27 runtime wiring |
 
 ## Part A. Before you start
@@ -38,7 +38,7 @@ Nothing in this guide creates an online account, a cloud resource, an API key or
 1. A **disposable Windows 11 Pro x64** virtual machine on NTFS. Take a snapshot before you start, so that you can go back. Do not use your everyday workstation.
 2. Keep it on a network you control. It needs internet access only to download the pinned clients and for the clients to reach their vendors.
 3. Sign in as yourself with an administrator account. In this guide that account is called **the operator**.
-4. Install the **x64 .NET 10 SDK** and **PowerShell 7.4 or later** from Microsoft. Poe itself needs neither. The package verifier needs PowerShell 7, and the checking tool needs the SDK. The installer and the drills still run in the built-in Windows PowerShell 5.1.
+4. Install the **x64 .NET 10 SDK** and **PowerShell 7.4 or later** from Microsoft. Poe itself needs neither. The package verifier needs PowerShell 7, and the checking tool needs the SDK. To build the package you need the exact versions that the release issue names (B1). The installer and the drills still run in the built-in Windows PowerShell 5.1.
 5. Put the Poe checkout in your own profile, for example `C:\Users\<you>\poe-win`. Never put it in a folder that other accounts can change, such as `C:\src`. The elevated scripts refuse to run from such a folder.
 
 ### A2. Your decisions (Owner action, OWNER GATE)
@@ -94,7 +94,7 @@ Never copy these values from the package or the `.sha256` file beside it.
 
 `AlphaReleaseVerify.ps1` needs **PowerShell 7.4 or later** (`pwsh`). It runs as yourself and does not need administrator rights. Use the checkout at the reviewed revision. Extract into a **new** folder under your profile.
 
-There is no download. CI builds a candidate, records its digests and deletes it, so the commands below build the ZIP again. Take every value from the candidate record on the release issue ([#173](https://github.com/saljoki/poe-win/issues/173)). Use Windows and the .NET SDK and PowerShell versions named in the record, because other versions can give another digest.
+There is no download. CI builds a candidate, records its digests and deletes it, so the commands below build the ZIP again. Take every value from the candidate record on the release issue ([#173](https://github.com/saljoki/poe-win/issues/173)). Use Windows and the .NET SDK and PowerShell versions named in the record, because other versions can give another digest. The ZIP goes to `poe-alpha\zip` in your profile, and the commands print its path. Keep it there: it is your rollback target (H2).
 
 ```powershell
 # In PowerShell 7 (pwsh), not as administrator
@@ -105,7 +105,8 @@ $zipHash  = '<ZIP SHA-256 from the release issue>'
 $revision = '<40-character revision from the release issue>'
 $version  = '0.1-preview'
 $archive  = (& .\tests\Poe.Collaboration.Integration.Tests\AlphaReleasePackage.ps1 -Revision $revision -Version $version `
-    -SdkVersion '<.NET SDK version from the release issue>' -OutputDirectory "$env:TEMP\poe-alpha-$([guid]::NewGuid())").Archive
+    -SdkVersion '<.NET SDK version from the release issue>' -OutputDirectory "$env:USERPROFILE\poe-alpha\zip").Archive
+$archive
 $pkg      = "$env:USERPROFILE\poe-alpha\$version-$($revision.Substring(0,8))"
 & .\tests\Poe.Collaboration.Integration.Tests\AlphaReleaseVerify.ps1 -Archive $archive -Sha256 $zipHash `
     -Revision $revision -Version $version -Destination $pkg
@@ -118,7 +119,7 @@ The verifier checks the following, and makes the extracted folder available only
 - the `payload/PoeWin.exe` digest;
 - the SHA-256 of every file in the ZIP, against the `files` list in `release.json`.
 
-On any error, such as `Candidate archive SHA-256 mismatch.`, delete the ZIP and stop. See [Troubleshooting](alpha-troubleshooting.md#package-and-installer).
+On any error, such as `Candidate archive SHA-256 mismatch.`, delete the ZIP and its `.sha256` file and stop. `Candidate output already exists.` is different: you built this ZIP before. Set `$archive` to its path in `poe-alpha\zip` and run only the last command. See [Troubleshooting](alpha-troubleshooting.md#package-and-installer).
 
 Then re-check the extracted folder immediately before installing. This step is read-only and runs as yourself:
 
@@ -386,14 +387,14 @@ This part uses your subscriptions. Follow [release.md: Live pilot](release.md#li
 
 D3 runs operator-created rooms with **synthetic** agents. Running the same rooms with the real Claude Code and Codex seats needs further work that is not ready:
 
-- the qualification of the A02 runtime and its host binding (#175), which are on `main` but closed;
+- the qualification of the A02 runtime and its host binding (#175);
 - pinned clients;
 - managed tool denial;
 - account isolation;
 - a durable quota hold;
 - your signed-in pilot from Part E.
 
-No `pilot.json` switch enables this today. With `AlphaRoom` the host accepts one enrolled Claude and one enrolled Codex seat and shows them, but every one is unavailable (`qualificationRequired`, see [alpha-host.md](alpha-host.md#native-seat-composition)). Any other `Seats` list is refused. When the seats are qualified, this section will gain the exact steps.
+No `pilot.json` switch enables this today. `AlphaRoom` refuses `Seats`. When the binding merges, this section will gain the exact steps.
 
 **Acceptance for the preview (OWNER GATE):**
 
@@ -429,38 +430,65 @@ The pilot is one disposable room with two rounds. Note your credit balance befor
 2. Back up `C:\Program Files\PoeWin\rooms\data` with the host stopped. The access rules of that folder admit only `poe-rooms`. As an administrator you cannot list, read, copy or replace the files in it: your own window answers that access is denied, elevated or not. Do not change the folder's owner or access rules to get in. Open the `poe-rooms` window again (the first two commands of C3) and run there:
 
    ```powershell
-   $data   = 'C:\Program Files\PoeWin\rooms\data'
-   $backup = "$([Environment]::GetFolderPath('UserProfile'))\poe-rooms-backup\$(Get-Date -Format yyyyMMdd-HHmmss)"
-   New-Item -ItemType Directory -Path $backup | Out-Null
-   Get-ChildItem -LiteralPath $data -Force -ErrorAction Stop | Copy-Item -Destination $backup -Recurse -ErrorAction Stop
-   $backup
+   try {
+       $data   = 'C:\Program Files\PoeWin\rooms\data'
+       $backup = "$([Environment]::GetFolderPath('UserProfile'))\poe-rooms-backup\$(Get-Date -Format yyyyMMdd-HHmmss)"
+       # A running host holds rooms.lock, so this stops here if one runs. Holding the file keeps a host from starting before the end.
+       $lock = [IO.File]::Open((Join-Path $data 'rooms.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+       New-Item -ItemType Directory -Path $backup -ErrorAction Stop | Out-Null
+       New-Item -ItemType File -Path "$backup\INCOMPLETE" -ErrorAction Stop | Out-Null
+       Get-ChildItem -LiteralPath $data -Force -ErrorAction Stop | Where-Object Name -ne 'rooms.lock' | Copy-Item -Destination $backup -Recurse -ErrorAction Stop
+       Remove-Item -LiteralPath "$backup\INCOMPLETE" -ErrorAction Stop
+       "Backup complete: $backup"
+   } catch {
+       Write-Warning 'There is no backup.'
+       throw
+   } finally {
+       if ($lock) { $lock.Dispose() }
+   }
    ```
 
-   This copies every file, with any `-wal` and `-shm` file and `rooms.lock`. Write down the folder that the last line prints. It is in the profile of `poe-rooms`, which other ordinary accounts cannot open, and it goes when you delete that profile (H4). If a command prints an error, for example because the host still runs, the copy is not a backup: delete it, stop the host and start again.
-3. Verify the new package as in B1: run `AlphaReleaseVerify.ps1` with the release issue's ZIP SHA-256, revision and version into a **new** folder, then run `verify-package`. Then, from **that** folder in elevated Windows PowerShell, run `& "$pkg\install\Install.ps1" -Payload "$pkg\payload" -ExpectedSha256 <its payload SHA-256>`. A new version folder appears. The old version folder stays as it is.
+   You have a backup only when the last line says `Backup complete:`. Write down the folder that it names. The folder holds every file, with any `-wal` and `-shm` file, except `rooms.lock`, which is empty and which the host makes again. It is in the profile of `poe-rooms`, which other ordinary accounts cannot open, and it goes when you delete that profile (H4).
+
+   `There is no backup.` comes with the reason, for example that another process uses `rooms.lock` because the host still runs. `data` is as it was. Remove the cause and run the commands again. A folder in `poe-rooms-backup` that holds a file named `INCOMPLETE` is an unfinished copy: delete it.
+3. Build the new ZIP and verify it as in B1: run `AlphaReleaseVerify.ps1` with the release issue's ZIP SHA-256, revision and version into a **new** folder, then run `verify-package`. Then, from **that** folder in elevated Windows PowerShell, run `& "$pkg\install\Install.ps1" -Payload "$pkg\payload" -ExpectedSha256 <its payload SHA-256>`. A new version folder appears. The old version folder stays as it is.
 4. If you use seats, enrol again (release.md step 5), because the seat records name the installed program.
 5. Run preflight with `--expect-exe` for the new hash, start the host and open the dashboard.
 
 ### H2. Rollback (Owner action, OWNER GATE)
 
 1. Stop the Rooms host.
-2. Keep each previous **ZIP** and its release-issue values (ZIP SHA-256, revision, version) as rollback targets. Do not rely on an old extracted folder. Verify the previous ZIP again with `AlphaReleaseVerify.ps1` into a fresh folder and run `verify-package`. Then run that package's own installer against its own payload. Add `-ExpectedSha256 <its payload SHA-256>` if that installer accepts it (#180 or later). An earlier installer does not, so it relies on the fresh verification alone. Only a package of the same installer generation (single-file `PoeWin.exe`) is accepted.
+2. Keep each previous **ZIP** (B1 puts it in `poe-alpha\zip`) and its release-issue values (ZIP SHA-256, revision, version) as rollback targets. Do not rely on an old extracted folder. Verify the previous ZIP again with `AlphaReleaseVerify.ps1` into a fresh folder and run `verify-package`. Then run that package's own installer against its own payload. Add `-ExpectedSha256 <its payload SHA-256>` if that installer accepts it (#180 or later). An earlier installer does not, so it relies on the fresh verification alone. Only a package of the same installer generation (single-file `PoeWin.exe`) is accepted.
 3. If the older version does not know `ConfigVersion`, `Features` or `AlphaRoom`, restore the matching `pilot.json` first, because older versions refuse unknown members. With `AlphaRoom` in use, first cancel the active Alpha room and let it settle (D3, step 7).
 4. A database that has recorded `hostStopped` or `turnUnknown` cannot be opened by versions from before those reasons existed. In that case, restore the backup from H1. Rolling back the program does not undo a database change. See [release.md: Rollback](release.md#rollback).
 
    Keep the `data` folder itself, because its access rules belong to it, and replace the files in it. With the host stopped, first back up the current files as in H1, step 2. Then run in the same `poe-rooms` window:
 
    ```powershell
-   $data   = 'C:\Program Files\PoeWin\rooms\data'
-   $backup = '<the folder that H1, step 2 printed before the upgrade>'
-   if (Test-Path -LiteralPath "$backup\rooms.sqlite") {
-       # A running host holds rooms.lock. It is deleted first, so that a running host stops this before any other file goes.
-       Get-ChildItem -LiteralPath $data -Force -ErrorAction Stop | Sort-Object { $_.Name -ne 'rooms.lock' } | Remove-Item -Recurse -Force -ErrorAction Stop
-       Get-ChildItem -LiteralPath $backup -Force -ErrorAction Stop | Copy-Item -Destination $data -Recurse -ErrorAction Stop
-   } else { 'Nothing was changed: that folder holds no backup of rooms\data.' }
+   try {
+       $backup = '<the folder that H1, step 2 printed before the upgrade>'
+       $data   = 'C:\Program Files\PoeWin\rooms\data'
+       $result = 'Nothing was changed.'
+       if (-not (Test-Path -LiteralPath "$backup\rooms.sqlite") -or (Test-Path -LiteralPath "$backup\INCOMPLETE")) { throw 'That folder holds no complete backup.' }
+       # As in H1, this stops here if a host runs.
+       $lock = [IO.File]::Open((Join-Path $data 'rooms.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+       $result = 'The data is incomplete. Do not start the host.'
+       Get-ChildItem -LiteralPath $data -Force -ErrorAction Stop | Where-Object Name -ne 'rooms.lock' | Remove-Item -Recurse -Force -ErrorAction Stop
+       Get-ChildItem -LiteralPath $backup -Force -ErrorAction Stop | Where-Object Name -ne 'rooms.lock' | Copy-Item -Destination $data -Recurse -ErrorAction Stop
+       'Restore complete.'
+   } catch {
+       Write-Warning $result
+       throw
+   } finally {
+       if ($lock) { $lock.Dispose() }
+   }
    ```
 
-   If it prints an error, do not start the host. Remove the cause and run it again.
+   Start the host only after `Restore complete.` Otherwise:
+
+   - `Nothing was changed.` The host still runs, or the folder is not a complete backup. `data` is as it was.
+   - `The data is incomplete. Do not start the host.` Some files are deleted or not yet back, and a host could start with an empty or damaged history. Both backups are unchanged. Remove the cause, for example a full disk or another program that has a file in `data` open, and run the commands again. They start from the beginning.
+   - None of these lines, because the window closed or Windows restarted: treat the data as incomplete.
 5. Enrol the seats again, then run the check run.
 
 ### H3. Sign-out and reboot evidence (Owner action, OWNER GATE)

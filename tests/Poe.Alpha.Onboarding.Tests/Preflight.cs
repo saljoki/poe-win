@@ -44,8 +44,8 @@ public static class Preflight
         var findings = new List<Finding>();
         findings.AddRange(Machine(options));
         findings.AddRange(Installation(options));
-        var config = Config(options, now, findings);
-        findings.Add(Port(config?.Port ?? options.DefaultPort));
+        var config = Config(options, now, findings, out int? port);
+        findings.Add(port is { } known ? Port(known) : new("rooms.port", "SKIP", "Not checked: no port was read from rooms\\pilot.json."));
         findings.Add(OperatorCertificate(config, now));
         findings.Add(ServerTrust(config));
         findings.AddRange(Clients(options.ClientsRoot));
@@ -114,8 +114,10 @@ public static class Preflight
             yield return new("install.trusted", "OWNER", "Run again with --expect-exe <payload/PoeWin.exe SHA-256 that verify-package printed> (Guide: B1).");
     }
 
-    static PilotConfigReport.Report? Config(PreflightOptions options, DateTimeOffset now, List<Finding> findings)
+    // port is the default without a pilot.json, the file's own if it was read, also from a refused file, and otherwise null.
+    static PilotConfigReport.Report? Config(PreflightOptions options, DateTimeOffset now, List<Finding> findings, out int? port)
     {
+        port = null;
         if (!options.Elevated && Directory.Exists(options.InstallRoot))
         {
             findings.Add(new("rooms.config", "SKIP", NotElevated));
@@ -124,6 +126,7 @@ public static class Preflight
         string file = Path.Combine(options.InstallRoot, "rooms", "pilot.json");
         if (!File.Exists(file))
         {
+            port = options.DefaultPort;
             findings.Add(new("rooms.config", "OWNER", "No rooms\\pilot.json: Rooms is off. Guide: Part C."));
             return null;
         }
@@ -135,6 +138,7 @@ public static class Preflight
             return null;
         }
         var report = PilotConfigReport.Read(bytes, now);
+        port = report.Port;
         findings.Add(new("rooms.config", report.Valid ? "PASS" : "FAIL", report.Detail));
         return report.Valid && report.Enabled ? report : null;
     }

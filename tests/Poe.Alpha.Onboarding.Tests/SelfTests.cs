@@ -273,8 +273,11 @@ internal static class SelfTests
 
     static PilotConfigReport.Report R(string json) => PilotConfigReport.Read(Encoding.UTF8.GetBytes(json), Now);
 
+    // The claude seat has 1 and 2 as its agent and provider, the codex seat 3 and 4.
+    static string Id(int n) => $"{n}0000000-0000-4000-8000-000000000000";
+
     static string Seat(string family, string consent = "2026-12-12T10:00:00Z", bool risk = true) =>
-        $"{{\"Family\":\"{family}\",\"AgentId\":\"{Guid.Empty}\",\"ProviderId\":\"{Guid.Empty}\",\"ModelId\":\"m\",\"AccountSid\":\"S-1-5-21-1-2-3-1001\",\"Executable\":\"C:\\\\x.exe\",\"ExecutableSha256\":\"{new string('c', 64)}\",\"OperatorConsentUtc\":\"{consent}\"" +
+        $"{{\"Family\":\"{family}\",\"AgentId\":\"{Id(family == "codex" ? 3 : 1)}\",\"ProviderId\":\"{Id(family == "codex" ? 4 : 2)}\",\"ModelId\":\"m\",\"AccountSid\":\"S-1-5-21-1-2-3-1001\",\"Executable\":\"C:\\\\clients\\\\{family}.exe\",\"ExecutableSha256\":\"{new string('c', 64)}\",\"OperatorConsentUtc\":\"{consent}\"" +
         (family == "codex" && risk ? ",\"AcceptedRisks\":[\"codex.apply_patch_reads\"]" : "") + "}";
 
     static void Config()
@@ -321,8 +324,8 @@ internal static class SelfTests
 
         var seats = R(basic + $",\"Seats\":[{Seat("claude")},{Seat("codex")}]}}");
         Check(seats.Valid && seats.Seats == 2 && seats.Families.SequenceEqual(["claude", "codex"]), "two consented seats are accepted");
-        Check(!seats.Detail.Contains("S-1-5-21") && !seats.Detail.Contains("x.exe") && !seats.Detail.Contains("cccc"),
-            "the report never prints seat SIDs, paths or hashes");
+        Check(!seats.Detail.Contains("S-1-5-21") && !seats.Detail.Contains("clients") && !seats.Detail.Contains(Id(1)) && !seats.Detail.Contains("cccc"),
+            "the report never prints seat SIDs, IDs, paths or hashes");
         Check(R(basic + $",\"Seats\":[{Seat("codex", risk: false)}]}}").Code == "config.risk", "a codex seat without its accepted risk refuses");
         // ActivationChecks in the seat runtime tests compares more lists with the host's own rule.
         Check(R(basic + $",\"Seats\":[{Seat("codex").Replace("reads\"]", "reads\",\"codex.other\"]")}]}}").Code == "config.risk", "a codex seat with a risk the host does not know refuses");
@@ -330,6 +333,13 @@ internal static class SelfTests
         foreach (string member in new[] { "AgentId", "ProviderId", "ModelId", "AccountSid", "Executable", "ExecutableSha256" })
             Check(R(basic + $",\"Seats\":[{System.Text.RegularExpressions.Regex.Replace(Seat("claude"), $",\"{member}\":\"[^\"]*\"", "")}]}}") is { Code: "config.seats" } lost && lost.Detail.Contains("Paste the Seats fragment again"),
                 $"a seat without {member} refuses");
+        string codex = Seat("codex"), hash = new('c', 64), node = codex.Replace("codex.exe", "node.exe").Replace("\"ModelId\"", $"\"ScriptSha256\":\"{hash}\",\"ModelId\"");
+        Check(R(basic + $",\"Seats\":[{Seat("claude")},{node}]}}").Valid, "a seat that starts a script with node.exe is accepted");
+        foreach (var (what, damaged) in new[] {
+            ("an ID that is not a GUID", codex.Replace(Id(3), "agent")), ("an empty ID", codex.Replace(Id(4), Guid.Empty.ToString())),
+            ("a GUID in a form that the host does not read", codex.Replace(Id(3), Id(3).Replace("-", ""))), ("the same ID twice", codex.Replace(Id(4), Id(3))), ("an ID of the other seat", codex.Replace(Id(3), Id(2))),
+            ("a cut hash", codex.Replace(hash, hash[1..])), ("a script hash that is not a text", node.Replace($"\"ScriptSha256\":\"{hash}\"", "\"ScriptSha256\":1")), ("an ID that is not a text", codex.Replace($"\"{Id(3)}\"", "3")) })
+            Check(damaged != codex && R(basic + $",\"Seats\":[{Seat("claude")},{damaged}]}}").Code == "config.seats", $"a seat with {what} refuses");
         Check(R(basic + $",\"Seats\":[{Seat("claude", "2026-12-13T10:00:00Z")}]}}").Code == "config.consent", "consent in the future refuses");
         Check(R(basic + $",\"Seats\":[{Seat("claude", "")}]}}").Detail.Contains("Part E, step 7"), "a missing consent names the guide step that adds it");
         Check(R(basic + $",\"Seats\":[{Seat("claude", "2026-12-12T10:00:00+00:00")}]}}").Code == "config.consent", "consent without Z refuses");
@@ -375,6 +385,7 @@ internal static class SelfTests
         var judged = ordinary.Where(f => f.Id.StartsWith("install.") || f.Id == "rooms.config").ToList();
         Check(judged.Select(f => f.Id).SequenceEqual(["install.present", "rooms.config"]) && judged.All(f => f.Status == "SKIP" && f.Detail.Contains("Run as administrator")),
             "without elevation the installation and the configuration are not judged, and the check says what it needs");
+        Check(ordinary.Single(f => f.Id == "rooms.port") is { Status: "SKIP" } unknown && unknown.Detail.Contains("no port was read"), "without elevation no other port is tested in the place of the configured one");
         Check(ordinary.Where(f => f.Id.StartsWith("cert.")).All(f => f.Status == "SKIP" && f.Detail.Contains("was read")), "the certificate checks do not claim that there is no configuration");
         Check(Preflight.Installation(opts with { InstallRoot = Path.Combine(scratch, "none"), Elevated = false }).Single().Status == "OWNER", "a machine without an installation is still recognised without elevation");
         Operator();
@@ -403,6 +414,15 @@ internal static class SelfTests
             int port = ((IPEndPoint)busy.LocalEndpoint).Port;
             var used = Preflight.Port(port);
             Check(used.Status == "WARN" && !used.Detail.Contains(port.ToString()), "a port in use is reported without its number (Codex #185 finding)");
+            string Rooms(string? json)
+            {
+                string file = Path.Combine(root, "rooms", "pilot.json");
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                if (json is null) File.Delete(file); else File.WriteAllText(file, json);
+                return Preflight.Run(opts with { DefaultPort = port }, Now).Single(f => f.Id == "rooms.port").Status;
+            }
+            Check(Rooms("{\"Enabled\":true}") == "SKIP" && Rooms("{") == "SKIP" && Rooms("{\"Enabled\":false}") == "SKIP" && Rooms(null) == "WARN", "the default port is tested only without a pilot.json");
+            Check(Rooms($"{{\"Enabled\":true,\"Port\":{port}}}") == "WARN", "the port of a refused file is still tested");
         }
         finally { busy.Stop(); }
         var probe = new TcpListener(IPAddress.Loopback, 0);

@@ -13,9 +13,9 @@ This page is the companion to [alpha-onboarding.md](alpha-onboarding.md). Find t
 
 | You see | What it means | Fix |
 | --- | --- | --- |
-| `Candidate archive SHA-256 mismatch.` (AlphaReleaseVerify) | The ZIP is not the reviewed candidate, you copied the hash for another version, or you built it with another SDK or PowerShell version. | Do not install. Delete the ZIP. Copy the ZIP SHA-256 from the release issue, never from the `.sha256` file beside the ZIP, then build it again with the versions named there (onboarding B1). |
+| `Candidate archive SHA-256 mismatch.` (AlphaReleaseVerify) | The ZIP is not the reviewed candidate, you copied the hash for another version, or you built it with another SDK or PowerShell version. | Do not install. Delete the ZIP. Copy the ZIP SHA-256 from the release issue, never from the `.sha256` file beside the ZIP, then build it again with the versions named there (onboarding B1). Delete the `.sha256` file too, or the build refuses to replace it. |
 | `Candidate manifest does not match the expected revision, version and runtime.` | The ZIP is for another revision or version. | Check that the revision (40 characters) and the version you typed match the release issue. Otherwise, stop. |
-| `Candidate executable SHA-256 mismatch.` or `Missing candidate file ...` | The ZIP is damaged or was altered. | Delete it and build it again (onboarding B1). Report the problem if it repeats. |
+| `Candidate executable SHA-256 mismatch.` or `Missing candidate file ...` | The ZIP is damaged or was altered. | Delete it and its `.sha256` file, and build it again (onboarding B1). Report the problem if it repeats. |
 | `Verification requires a new extraction directory.` | The destination folder already exists. | Choose a new folder. Never extract over an earlier version, because that version is your rollback target. |
 | `#Requires -Version 7.4` or a parse error from the verifier | You ran it in Windows PowerShell 5.1. | Run B1 in `pwsh` (PowerShell 7.4 or later). Run the installer (B2) in elevated Windows PowerShell 5.1. |
 | `NOT TRUSTED manifest.revision` or `manifest.version` (verify-package) | The extracted folder is not the one you verified for this revision or version. | Use the folder that `AlphaReleaseVerify.ps1` created in B1, with the same revision and version. |
@@ -39,7 +39,8 @@ The Rooms host listens on `127.0.0.1` only, on the port in `pilot.json` (8741 in
 | You see | What it means | Fix |
 | --- | --- | --- |
 | `rooms.port WARN` (in use) while the host is **stopped** | Another program uses the port, or an old host is still running. | Check with `Get-NetTCPConnection -LocalPort <your port> -State Listen \| Select OwningProcess` and then `Get-Process -Id <id>`. If it is an old `PoeWin.exe rooms`, stop it (onboarding C5). Otherwise choose another port from 1024 to 65535, change `Port` in `pilot.json` (keep its owner) and open the new address. |
-| The host window shows an address-in-use error at start | As above. | As above. |
+| The host window shows an address-in-use error at start | Another program uses the port. | Find it, or choose another port, as above. |
+| `Unavailable` as the only reason when the host does not start | Another process holds `rooms\data\rooms.lock`: a host that still runs, or the backup or restore commands (onboarding H1 and H2). | Stop the old host (onboarding C5), or wait until the commands are done. Then start the host again. |
 | `Rooms requires a loopback port and two distinct SHA-256 certificate pins.` | `Port` is below 1024 or above 65535, or the pins are wrong. | See the configuration section below. |
 | The browser cannot connect | The host is not running, or it stopped at sign-out or reboot. | Start it again (C5). The host does not start by itself. |
 
@@ -60,7 +61,7 @@ No firewall rule is needed, because loopback traffic does not leave the machine.
 | The host refuses `AlphaRoom` as an unknown member, or refuses to start | The installed build predates A01 (#184). | Restore the previous `pilot.json`. Use `AlphaRoom` only with a candidate that includes #184. |
 | A room is created when the host starts while `AlphaRoom` is on | Unexpected: the Alpha profile never creates a room by itself. | Stop and report it, together with the evidence summary. |
 | `Rooms pilot disabled.` and the host exits | `pilot.json` is missing, or `"Enabled": false`. | Expected when Rooms is off. |
-| `os.elevated FAIL`, with `install.present` and `rooms.config` on `SKIP` | Preflight was not elevated, so it could not read the installation or `pilot.json`. | Run it from a **Run as administrator** window. |
+| `os.elevated FAIL`, with `install.present`, `rooms.config` and `rooms.port` on `SKIP` | Preflight was not elevated, so it could not read the installation or `pilot.json`. | Run it from a **Run as administrator** window. |
 | The drill says it is run from a folder that other accounts can change (exit 2) | The checkout is in a shared folder such as `C:\src`. | Clone it under `C:\Users\<you>`. |
 
 ## Certificates and the browser
@@ -107,10 +108,12 @@ Stop at once and do not accept. Then:
 
 ## Rooms that pause or stop
 
+The dashboards write most reasons out. For `hostStopped` the two-seat page says `Host stopped during the turn`, and Alpha says `the host stopped; check the transcript before resuming`. For `turnUnknown` the two-seat page says `Provider reported an unknown turn outcome`. Alpha says `a turn outcome is unknown`, also for `recoveredUnknown`.
+
 | You see | What it means | Fix |
 | --- | --- | --- |
-| A paused room with `Host stopped during the turn`, or in Alpha `the host stopped; check the transcript before resuming` | The host stopped (or you signed out or rebooted) during a turn. | Read the transcript, then resume. The same slot is tried again with a fresh turn. |
-| A paused room with `Provider reported an unknown turn outcome` or `recoveredUnknown`, or in Alpha `a turn outcome is unknown` | Poe could not confirm how a turn ended. | Read the transcript and the drill summary before resuming. Do not resume on a guess. |
+| A room paused with `hostStopped` | The host stopped (or you signed out or rebooted) during a turn. | Read the transcript, then resume. The same slot is tried again with a fresh turn. |
+| A room paused with `turnUnknown` or `recoveredUnknown` | Poe could not confirm how a turn ended. | Read the transcript and the drill summary before resuming. Do not resume on a guess. |
 | Repeated scheduler warnings in the host window | Another process holds the database, or the store has a problem. | Stop the host, check that no other `PoeWin.exe rooms` runs, then start it again. |
 | `Rooms requires SQLite 3.37.0 or later for STRICT tables.` | Windows' built-in SQLite is too old. | Update Windows 11. The guide needs a current Windows 11 Pro. |
 
@@ -129,4 +132,4 @@ Stop at once and do not accept. Then:
 | --- | --- | --- |
 | `Could not run: ...` and exit 2 | Wrong options, or the evidence folder already exists. | Check the command against the guide. `collect-evidence` never overwrites, so choose a new `--out` or leave it out. |
 | `Evidence still names this user or machine; nothing was written.` | A detail would have included your user or machine name. | Nothing was written. Report the check ID (not the text) on the release issue. |
-| `dotnet` not found | The .NET SDK is not installed. | Install the x64 .NET 10 SDK, or use the PowerShell-only hash check in onboarding B1. |
+| `dotnet` not found | The .NET SDK is not installed. | Install the x64 .NET 10 SDK, in the version that the release issue names (onboarding B1). |

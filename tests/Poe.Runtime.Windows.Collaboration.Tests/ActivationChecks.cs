@@ -73,7 +73,7 @@ internal static class ActivationChecks
         static bool Preflight(WindowsSeat seat,string?[]? risks,string? without=null)
         {
             var entry=new Dictionary<string,object?>{["Family"]=seat.FamilyName,["AgentId"]=seat.AgentId,["ProviderId"]=seat.ProviderId,["ModelId"]=seat.ModelId,
-                ["AccountSid"]=seat.AccountSid,["Executable"]=seat.Executable,["ExecutableSha256"]=seat.ExecutableSha256,["OperatorConsentUtc"]="2026-12-04T10:00:00Z",["AcceptedRisks"]=risks};
+                ["AccountSid"]=seat.AccountSid,["Executable"]=seat.Executable,["ExecutableSha256"]=seat.ExecutableSha256,["ScriptSha256"]=seat.ScriptSha256,["OperatorConsentUtc"]="2026-12-04T10:00:00Z",["AcceptedRisks"]=risks};
             if(without!=null)entry.Remove(without);
             return PilotConfigReport.Read(JsonSerializer.SerializeToUtf8Bytes(new {Enabled=true,Port=8741,ServerCertificate=new string('1',64),
                 OperatorCertificate=new string('2',64),Seats=new[]{entry}}),DateTimeOffset.UtcNow).Valid;
@@ -92,6 +92,19 @@ internal static class ActivationChecks
                 ("OperatorConsentUtc",seat with {OperatorConsentUtc=default})];
             check(lost.All(l=>!Host(()=>SeatActivation.Create(l.Read,required,Settings(family))) && !Preflight(seat,required,l.Name)),
                 family+": the onboarding preflight refuses a seat without a member that the host needs");
+            string sha=new('b',64), folder=@"C:\Program Files\Stand-in\";
+            WindowsSeat node=seat with {Executable=folder+"node.exe",Script=folder+"cli.js",ScriptSha256=sha};
+            WindowsSeat[] good=[seat,node,node with {ScriptSha256=sha.ToUpperInvariant()},seat with {Executable=seat.Executable.ToUpperInvariant()},seat with {ExecutableSha256=sha.ToUpperInvariant()},
+                seat with {ModelId=new('m',128)},seat with {AccountSid="S-1-5-21-1-2-3-1000"},seat with {AccountSid="S-1-5-21-4294967295-2-3-1001"}];
+            WindowsSeat[] damaged=[seat with {AgentId=Guid.Empty},seat with {ProviderId=Guid.Empty},seat with {ModelId=" "},seat with {ModelId=new('m',129)},
+                ..new[]{"S-1-5-32-544","S-1-5-21-1-2-3-999","S-1-5-21-1-2-1001","S-1-5-21-4294967296-2-3-1001","S-1-5-21-0-2-3-1001"," "+SeatSid,SeatSid+"\n"}.Select(s=>seat with {AccountSid=s}),
+                ..new[]{"",sha[1..],sha+"b",new('g',64)}.SelectMany(h=>new[]{seat with {ExecutableSha256=h},node with {ScriptSha256=h}}),
+                ..new[]{seat.FamilyName+".exe",@"\\server\share\"+seat.FamilyName+".exe","C:/clients/"+seat.FamilyName+".exe",folder+"other.exe",folder+"node.exe",folder+"x"+seat.FamilyName+".exe",
+                    @"C:\"+new string('p',260)+@"\"+seat.FamilyName+".exe"}.Select(f=>seat with {Executable=f}),
+                node with {ScriptSha256=null},node with {Executable=seat.Executable},seat with {ScriptSha256=sha}];
+            check(good.All(s=>Preflight(s,required) && Host(()=>SeatActivation.Create(s,required,Settings(family)))) &&
+                !damaged.Any(s=>Preflight(s,required) || Host(()=>SeatActivation.Create(s,required,Settings(family)))),
+                family+": the onboarding preflight accepts and refuses the same values in a seat as the host");
         }
     }
 

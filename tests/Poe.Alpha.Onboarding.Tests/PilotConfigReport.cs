@@ -14,8 +14,6 @@ public static class PilotConfigReport
     static readonly string[] TopLevel = ["Enabled", "Port", "ServerCertificate", "OperatorCertificate", "Seats", "ConfigVersion", "Features"];
     static readonly string[] FeatureNames = ["AgentRegistry", "ProjectMemory", "Tools", "AdditionalProviders", "LiveSessions", "Engineering", "Channels", "Artifacts", "SyntheticRoom", "AlphaRoom"];
     static readonly string[] SeatMembers = ["Family", "AgentId", "ProviderId", "ModelId", "AccountSid", "Executable", "ExecutableSha256", "ScriptSha256", "OperatorConsentUtc", "AcceptedRisks"];
-    // What Enable-RoomSeats.ps1 prints for every seat, besides Family. It prints ScriptSha256 only for a seat that starts a script.
-    static readonly string[] SeatPrinted = ["AgentId", "ProviderId", "ModelId", "AccountSid", "Executable", "ExecutableSha256"];
 
     public sealed record Report(bool Valid, string Code, string Detail, bool Enabled, int? Port, int Seats,
         IReadOnlyList<string> Families, IReadOnlyList<string> EnabledFeatures, string? OperatorPin, string? ServerPin = null);
@@ -66,6 +64,7 @@ public static class PilotConfigReport
             }
 
             var families = new List<string>();
+            var ids = new HashSet<Guid>();
             if (root.TryGetProperty("Seats", out var seats) && seats.ValueKind != JsonValueKind.Null)
             {
                 if (seats.ValueKind != JsonValueKind.Array) return Bad("config.seats", "\"Seats\" must be the array printed by Enable-RoomSeats.ps1.", port);
@@ -78,8 +77,8 @@ public static class PilotConfigReport
                     if (family is not ("claude" or "codex")) return Bad("config.seats", "A seat's Family must be \"claude\" or \"codex\".", port);
                     if (families.Contains(family)) return Bad("config.seats", "The same seat family appears twice.", port);
                     families.Add(family);
-                    if (!SeatPrinted.All(name => seat.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(value.GetString())))
-                        return Bad("config.seats", $"The {family} seat lacks something that Enable-RoomSeats.ps1 printed. Paste the Seats fragment again.", port);
+                    if (!Printed(seat, family, ids))
+                        return Bad("config.seats", $"The {family} seat lacks something that Enable-RoomSeats.ps1 printed, or a value in it is damaged. Paste the Seats fragment again.", port);
                     if (!seat.TryGetProperty("OperatorConsentUtc", out var consent) || consent.ValueKind != JsonValueKind.String ||
                         !Consent(consent.GetString()!, now))
                         return Bad("config.consent", $"The {family} seat needs your consent time in UTC ending in Z, not in the future (Guide: Part E, step 7).", port);
@@ -107,6 +106,23 @@ public static class PilotConfigReport
 
     static string? Pin(JsonElement root, string name) =>
         root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && CandidatePackage.IsSha256(v.GetString()) ? v.GetString() : null;
+
+    static readonly System.Text.RegularExpressions.Regex LocalAccount = new(@"\AS-1-5-21-(?:[1-9][0-9]{0,9}-){3}[1-9][0-9]{0,9}\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    static readonly System.Text.RegularExpressions.Regex LocalFile = new(@"\A[A-Za-z]:\\(?:[^\\/:*?""<>|\x00-\x1f]+\\)*[^\\/:*?""<>|\x00-\x1f]+\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    // What the host requires of the printed values, as far as the file alone shows it. ActivationChecks in the seat runtime tests
+    // compares this with the host. Only the enrolment record shows whether a well-formed value is the right one.
+    static bool Printed(JsonElement seat, string family, HashSet<Guid> ids)
+    {
+        string? Text(string name) => seat.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        bool Id(string name) => Text(name) is not null && seat.GetProperty(name).TryGetGuid(out var id) && id != Guid.Empty && ids.Add(id);
+        // A seat that starts a script has the script's hash and runs node.exe.
+        bool script = seat.TryGetProperty("ScriptSha256", out var hash) && hash.ValueKind != JsonValueKind.Null;
+        return Id("AgentId") && Id("ProviderId") && Text("ModelId") is { Length: <= 128 } model && !string.IsNullOrWhiteSpace(model) &&
+            Text("AccountSid") is { } sid && LocalAccount.IsMatch(sid) && sid.Split('-').Skip(4).All(n => uint.TryParse(n, out _)) && uint.Parse(sid.Split('-')[^1]) >= 1000 &&
+            Text("Executable") is { Length: <= 260 } file && LocalFile.IsMatch(file) && file.EndsWith(script ? @"\node.exe" : $@"\{family}.exe", StringComparison.OrdinalIgnoreCase) &&
+            CandidatePackage.IsSha256(Text("ExecutableSha256")) && (!script || CandidatePackage.IsSha256(Text("ScriptSha256")));
+    }
 
     // An absent or null list is empty, as in the host. Anything that is not a text becomes a null, which matches no risk.
     static string?[] Listed(JsonElement seat, string name) =>
