@@ -398,11 +398,14 @@ public sealed class PeerCoordinator
             if (outcome.Status == TurnStatus.Success && !outcome.Intents.IsEmpty)
                 events.Add(New(PeerEventKind.Suppressed) with { ItemId = item.ItemId, Reason = reason });
         }
-        // The host stop ended this turn without an answer, so the room is not finished.
-        void PauseForHostStop()
+        // The host stop ended this turn without an answer, so the room is not finished and is paused. After its deadline it is
+        // over instead, as it is for a stop between turns: a pause would leave only Cancel, because Resume is then refused.
+        void EndForHostStop()
         {
-            if (schedule is not null && hostStopped && state.State == PeerRoomState.Running)
-                events.Add(New(PeerEventKind.Paused) with { Reason = PeerReasons.HostStopped });
+            if (schedule is null || !hostStopped || state.State != PeerRoomState.Running) return;
+            events.Add(clock.GetUtcNow() >= state.Room.Budget.DeadlineUtc
+                ? New(PeerEventKind.Stopped) with { Reason = PeerReasons.Deadline }
+                : New(PeerEventKind.Paused) with { Reason = PeerReasons.HostStopped });
         }
         if (outcome.Status == TurnStatus.Unknown)
         {
@@ -415,10 +418,15 @@ public sealed class PeerCoordinator
         else if (confirmedStop)
         {
             events.Add(Settled(TurnStatus.Cancelled, PeerReasons.Interrupted));
-            PauseForHostStop();
+            EndForHostStop();
         }
         // The authoritative deadline passed during the turn: the late answer and its intents are discarded.
-        else if (late) { events.Add(Settled(TurnStatus.TimedOut, PeerReasons.LateSettlement)); DropIntents(PeerReasons.LateSettlement); }
+        else if (late)
+        {
+            events.Add(Settled(TurnStatus.TimedOut, PeerReasons.LateSettlement));
+            DropIntents(PeerReasons.LateSettlement);
+            EndForHostStop();
+        }
         // A pause, cancel or host stop reached this claim but the agent finished anyway (frozen Amendment 3, rooms-contract-v1-amendments.md §10 points 1-2):
         // the claim settles once as Cancelled, its answer, dissent and intents are discarded, and it is never run again.
         // A limit or a sign-in failure that came first is no answer. It is recorded as itself, so that the account is held.
@@ -426,7 +434,7 @@ public sealed class PeerCoordinator
         {
             events.Add(Settled(TurnStatus.Cancelled, PeerReasons.InterruptedLate));
             DropIntents(PeerReasons.InterruptedLate);
-            PauseForHostStop();
+            EndForHostStop();
         }
         else
         {

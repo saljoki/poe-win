@@ -91,7 +91,7 @@ The full inventory poll suits this small pilot. A larger installation needs a me
 
 Press Ctrl+C or Ctrl+Break in the host's window. Every profile stops in the same order ([Amendment 4](../specs/rooms-contract-v1-amendments.md#11-amendment-4)):
 
-1. The host starts no new turn and cancels the turn in flight at once. It records that turn as Cancelled and pauses the room with `hostStopped`. A provider returning Unknown pauses it with `turnUnknown`, also when the host is stopping or a deadline has passed. That turn is recorded as Unknown with the provider's diagnostic, such as `runtime.cleanup_unverified`.
+1. The host starts no new turn and cancels the turn in flight at once. It records that turn as Cancelled and pauses the room with `hostStopped`. An Alpha room whose deadline has passed by then is completed instead, because it could not be resumed. A provider returning Unknown pauses it with `turnUnknown`, also when the host is stopping or a deadline has passed. That turn is recorded as Unknown with the provider's diagnostic, such as `runtime.cleanup_unverified`.
 2. It closes the dashboard's connections. A connection that is still open after five seconds is dropped.
 3. It pauses a room that is still running between turns. If the room is over, because its last turn is recorded or its time has run out, it completes the room instead. An Alpha room is also over if a turn failed and the discussion cannot go on. There is then nothing to resume.
 

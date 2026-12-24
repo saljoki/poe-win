@@ -391,7 +391,13 @@ internal static partial class Program
     sealed class AlphaClock : TimeProvider
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        public override DateTimeOffset GetUtcNow() => now;
+        internal TimeSpan? AfterNextRead;
+        public override DateTimeOffset GetUtcNow()
+        {
+            var read = now;
+            if (AfterNextRead is { } by) { AfterNextRead = null; Advance(by); }
+            return read;
+        }
         internal void Advance(TimeSpan by) => now += by;
     }
 
@@ -478,6 +484,28 @@ internal static partial class Program
                 (PeerEventKind.Paused, null, PeerReasons.HostStopped)]), "an answer that comes after the host stop is discarded, and the room is paused with it");
         }, PeerRoomState.Paused, PeerReasons.HostStopped, adds: 0,
             run: (work, _) => { if (work.Item.Kind == PeerWorkKind.Synthesis) host!.Cancel(); return Task.FromResult(Reply(work)); });
+
+        // The deadline passes while the host is stopping a turn. A pause would leave only Cancel, so the room is over, whatever
+        // the agent does and whenever its answer is written.
+        foreach (var (agent, reason, run) in new (string, string, Func<PeerWork, CancellationToken, Task<PeerOutcome>>)[]
+        {
+            ("confirms the stop after the deadline", PeerReasons.Interrupted, (_, ct) => { clock.Advance(TimeSpan.FromHours(1)); return Task.FromCanceled<PeerOutcome>(ct); }),
+            ("answers after the deadline", PeerReasons.LateSettlement, (work, _) => { clock.Advance(TimeSpan.FromHours(1)); return Task.FromResult(Reply(work)); }),
+            ("answers just before the deadline", PeerReasons.InterruptedLate, (work, _) => { clock.AfterNextRead = TimeSpan.FromHours(1); return Task.FromResult(Reply(work)); }),
+        })
+        {
+            await Ends("room whose agent " + agent, async (service, room) =>
+            {
+                host = null;
+                await Finish(service, room, 1);
+                host = new();
+                await service.StepAsync(Operator, room, host.Token);
+                var ended = await service.GetAsync(Operator, room, None);
+                Check(ended.Events[^2..].Select(e => (e.Kind, e.Reason)).SequenceEqual([(PeerEventKind.Settled, reason), (PeerEventKind.Stopped, PeerReasons.Deadline)]) &&
+                    ended.Events[^2].Answer is null, $"a room whose agent {agent} ends with that turn ({ended.Events[^2].Reason}, {ended.Events[^1].Kind}, {ended.Events[^1].Reason})");
+            }, PeerRoomState.Completed, PeerReasons.Deadline, adds: 0,
+                run: (work, ct) => { if (host is null) return Task.FromResult(Reply(work)); host.Cancel(); return run(work, ct); });
+        }
 
         // A schedule that cannot read the room must not keep the host from stopping or starting.
         await Ends("room with an unreadable schedule", (service, room) => Finish(service, room, 2), PeerRoomState.Paused, PeerReasons.HostStopped,
