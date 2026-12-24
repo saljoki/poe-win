@@ -621,15 +621,26 @@ Write-Output ($notes -join ',')
     if (-not $wrong.Code -or -not ($wrong.Output -replace '\s+','').Contains('TheRoomshostaccountmustdifferfromtheenrolledcodexseataccount') -or (Get-HoldHash) -cne $heldHash -or
         (Get-Acl -LiteralPath $holds).Sddl -cne $holdRules) { Fail "enrolment accepted a seat's account as the Rooms host: $($wrong.Output)" }
     Pass 'enrolment refuses the account of the other enrolled seat as the Rooms host and keeps the records out of its reach'
-    foreach ($move in @(@('other-host-move',$stranger),@('move-back',$hostAccount))) {
-        $moved = Invoke-Enrolment $move[0] (Join-Path $work "$($move[0]).json")
-        $left = @(Get-ChildItem -LiteralPath $poeData -Force | ForEach-Object Name | Sort-Object) -join ','
-        if ($moved.Code -or (Get-HoldHash) -cne $heldHash -or -not (Test-PoeSeatHoldFolder (Get-PoeFolderEvidence $holds) $move[1].Sid) -or $left -cnotmatch '\Aseat-holds,seat-holds\.moved-[0-9TZ]+\z' -or
-            @(Get-ChildItem -LiteralPath $holds | Where-Object { -not (Test-PoeSeatHoldFile (Get-PoeEntryEvidence $_.FullName $false) $move[1].Sid 'S-1-5-32-544') }).Count) { Fail "$($move[0]) did not move the records ($left): $($moved.Output)" }
-        # The documented last step, after the records were checked.
-        Get-Item -Path "$holds.moved-*" | Remove-Item -Recurse -Force
+    function Assert-Moved([string]$Mode,$Account,[string]$Folders) {
+        $moved = Invoke-Enrolment $Mode (Join-Path $work "$Mode.json")
+        $left = @(Get-ChildItem -LiteralPath $poeData -Force | ForEach-Object { $_.Name -creplace 'moved-[0-9TZ]+\z','moved' } | Sort-Object) -join ','
+        if ($moved.Code -or $left -cne $Folders -or (Get-HoldHash) -cne $heldHash -or -not (Test-PoeSeatHoldFolder (Get-PoeFolderEvidence $holds) $Account.Sid) -or
+            @(Get-ChildItem -LiteralPath $holds | Where-Object { -not (Test-PoeSeatHoldFile (Get-PoeEntryEvidence $_.FullName $false) $Account.Sid 'S-1-5-32-544') }).Count) { Fail "$Mode did not move the records ($left): $($moved.Output)" }
     }
-    Pass '-MoveSeatHolds moves the held and the clear record to another host account and back, byte for byte, into folders with the rules for that account'
+    Assert-Moved 'other-host-move' $stranger 'seat-holds,seat-holds.moved'
+    # What an interruption between the last two renames of that move leaves.
+    $original = (Get-Item -Path "$holds.moved-*").FullName
+    [IO.Directory]::Move($holds,"$holds.ready")
+    $stopped = Invoke-Enrolment 'other-host' (Join-Path $work 'interrupted-move.json')
+    $flat = $stopped.Output -replace '\s+',''
+    if (-not $stopped.Code -or -not $flat.Contains('Enrolmentchangednothing') -or -not $flat.Contains('-MoveSeatHolds') -or (Test-Path -LiteralPath $holds)) { Fail "enrolment without -MoveSeatHolds did not stop at an interrupted move: $($stopped.Output)" }
+    Assert-Moved 'other-host-move' $stranger 'seat-holds,seat-holds.moved'
+    # And one just before them. The records then go on to the first host, from the complete copy.
+    [IO.Directory]::Move($holds,"$holds.ready"); [IO.Directory]::Move($original,"$holds.old")
+    Assert-Moved 'move-back' $hostAccount 'seat-holds,seat-holds.moved,seat-holds.moved'
+    # The documented last step, after the records were checked.
+    Get-Item -Path "$holds.moved-*" | Remove-Item -Recurse -Force
+    Pass '-MoveSeatHolds moves the held and the clear record to another host account and back, byte for byte, into folders with the rules for that account, and finishes an interrupted move'
     # Set aside in the same folder tree, so the record comes back with the rules and owner it had.
     [IO.File]::Move((Get-HoldRecord 'codex'),$aside)
     $lost = Invoke-Enrolment 'enrol' (Join-Path $work 'lost.json')

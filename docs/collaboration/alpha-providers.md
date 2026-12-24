@@ -39,15 +39,15 @@ A hold is keyed by `SeatHoldKey(Provider, AccountSid)`, the Windows account the 
 The folder gives access to one Rooms host account. Enrollment for another host account stops and changes nothing. To move the records:
 
 1. Stop the Rooms host.
-2. Run `Enable-RoomSeats.ps1` with the new `-RoomsHost` and `-MoveSeatHolds`. The new account must never have been a seat with a record in this folder: enrollment refuses such an account, because the host can change every record. The command writes the marker of every seat it finds in the folder, and stops if it cannot. Then it renames the folder to `seat-holds.old`, copies each readable record to a new folder for the new account, renames the old folder to `seat-holds.moved-<time>` and enrolls the seats.
-3. If it is interrupted, run the same command again. It goes on from `seat-holds.old`. Without `-MoveSeatHolds`, enrollment stops, so it cannot start with an empty folder. If it names a file that does not belong to a seat, find out what the file is, move it out of the folder and run the command again. If it prints its usage, first install the `PoeWin.exe` that came with the script.
+2. Run `Enable-RoomSeats.ps1` with the new `-RoomsHost` and `-MoveSeatHolds`. The new account must never have been a seat with a record in this folder: enrollment refuses such an account, because the host can change every record. The command writes the marker of every seat it finds in the folder, and stops if it cannot. Then it renames the folder to `seat-holds.old` and copies each readable record to a new folder for the new account, which is named `seat-holds.ready` when the copy is complete. Last, it renames the old folder to `seat-holds.moved-<time>` and `seat-holds.ready` to `seat-holds`, and enrolls the seats.
+3. If it is interrupted at any point, or fails, run the same command again. It goes on from `seat-holds.ready` if that folder exists, and otherwise from the original records. You can also give another host account, or the first one again. Until the records have moved, enrollment without `-MoveSeatHolds` stops, changes nothing and tells you to add it. Delete nothing until the command has finished. If it names a file that does not belong to a seat, find out what the file is, move it out of the folder and run the command again. If it prints its usage, first install the `PoeWin.exe` that came with the script.
 4. Read what it prints for each seat before you start the host:
    - `existing record kept`: the record has moved.
    - A warning: the old folder had no readable record for this seat, only a trace of one. The seat stays held. Read the next section.
    - `record created`: the old folder named this seat nowhere, so it counts as new and is clear. If the seat was in use with the old host, do not start the host. Look for the record, as in the next section.
 5. Then delete the `seat-holds.moved-…` folder, and any `seat-holds.new-…` folder that an interruption left.
 
-Do not rename or copy the folder by hand. Enrollment would not see the old records, and for a seat without a marker it would print `record created`: the host would then read a held seat as clear. If both `seat-holds` and `seat-holds.old` exist, enrollment stops. Keep the one with the latest records as `seat-holds` and rename the other, for example to `seat-holds.unused`.
+Do not rename or copy the folder by hand. Enrollment might not see the old records, and for a seat without a marker it would print `record created`: the host would then read a held seat as clear. If `seat-holds` exists beside `seat-holds.old` or `seat-holds.ready`, enrollment stops: a move never leaves that. Keep the one with the latest records as `seat-holds` and rename the other, for example to `seat-holds.unused`.
 
 Enrollment also stops at a folder whose rules fit no Rooms host account, for example one that was created by hand. Check that no other account could change the records. Then give the folder, in place, exactly the owner and rules above, without inherited ones, and enroll again.
 
@@ -56,9 +56,11 @@ Enrollment also stops at a folder whose rules fit no Rooms host account, for exa
 Enrollment warns when a seat was enrolled or used before and its record is gone, or when the record cannot be read. The record may have held the seat, so nothing creates a clear one in its place.
 
 1. Stop the Rooms host.
-2. Look for the record. If a move was interrupted just now, it is in `seat-holds.moved-…`. If you find it, copy it into `seat-holds` and enroll again. Copy it, do not move it: a moved file keeps the rules of its old folder, and enrollment then stops. Do not use an older copy, also not from `seat-holds.moved-…` after the new host has run: it may lack a later hold.
+2. Look for the record. If you find it, copy it into `seat-holds` and enroll again. Copy it, do not move it: a moved file keeps the rules of its old folder, and enrollment then stops. Do not use an older copy, also not from `seat-holds.moved-…` after the new host has run: it may lack a later hold.
 3. If there is no good record, treat the seat's last turn as Unknown. Check on the vendor's page that the plan has reset, and in the rooms that no turn of this seat is unsettled.
 4. Only then, the owner moves a damaged record out of `seat-holds`, deletes the seat's marker in `%ProgramFiles%\PoeWin\state` and any `.lock` or `.tmp` file of that seat in `seat-holds`, enrolls again and records the decision on #175. The new record is clear.
+
+**The whole folder is gone.** If `seat-holds` is missing but another folder named `seat-holds.…` exists, enrollment stops and changes nothing. No interrupted move leaves that: someone renamed or deleted the folder. Find it and give it its name back, then enroll again. If it is lost, rename the other folder so that its name no longer begins with `seat-holds.`, and enroll again. Each seat that was enrolled before is then reported as missing and stays held. Go on with step 2 above.
 
 **The first enrollment after an upgrade.** This warning is expected once on a machine where the folder was made by hand and an Alpha host already ran with its seats. That host left a `.lock` file, but no program could create a record then. To tell this from a lost record, look at the seat's files:
 

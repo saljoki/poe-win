@@ -52,10 +52,9 @@ internal static class SeatHoldEnrollment
             throw new ArgumentException("Invalid stage folder.");
         CheckFolder(Present(folder) ? folder : Aside(folder), from);
         CheckFolder(stage, host);
-        var (retired, left) = Move(folder, stage, state, host);
-        CorrectOwners(folder);
-        foreach (var key in left) Console.WriteLine($"Usage hold {key.Id}: the record cannot be read and stays in {retired}.");
-        Console.WriteLine($"Usage holds moved. The original records stay in {retired}.");
+        var left = Move(folder, stage, state, host);
+        CorrectOwners(stage);
+        foreach (var key in left) Console.WriteLine($"Usage hold {key.Id}: the record cannot be read. It was not copied and stays with the original records.");
         return 0;
     }
 
@@ -101,11 +100,12 @@ internal static class SeatHoldEnrollment
         file.Flush(true);
     }
 
-    // Moves the records from the folder of one Rooms host account to stage, a new folder for another. Returns where the
-    // original folder is now, and the seats whose record cannot be read and was left there. Every seat it knows is marked
-    // while it is still in place, so an interrupted move never makes one look new. The records are read only after the
-    // folder has its other name: from then on the old host finds no record, launches nothing and changes none.
-    internal static (string Retired, SeatHoldKey[] Left) Move(string folder, string stage, string state, string host)
+    // Copies the records from the folder of one Rooms host account to stage, a new folder for another, and returns the seats
+    // whose record cannot be read and was left out. The original folder is seat-holds.old afterwards. The installer gives the
+    // complete copy its name (Move-PoeSeatHolds). Every seat it knows is marked while the folder is still in place, so an
+    // interrupted move never makes one look new. The records are read only after the folder has its other name: from then on
+    // the old host finds no record, launches nothing and changes none.
+    internal static SeatHoldKey[] Move(string folder, string stage, string state, string host)
     {
         string aside = Aside(folder);
         bool first = Present(folder);
@@ -118,11 +118,7 @@ internal static class SeatHoldEnrollment
         if (first) Directory.Move(folder, aside);
         var recorded = keys.Where(key => Present(Record(aside, key))).ToLookup(key => Readable(aside, key));
         foreach (var key in recorded[true]) SeatUsageHoldFile.Copy(aside, stage, key);
-        // Before the new folder is in use. A later move must never go on from these records, which then lack newer holds.
-        string retired = $"{folder}.moved-{DateTime.UtcNow:yyyyMMdd'T'HHmmssfff'Z'}";
-        Directory.Move(aside, retired);
-        Directory.Move(stage, folder);
-        return (retired, [.. recorded[false]]);
+        return [.. recorded[false]];
     }
 
     internal static string Aside(string folder) => folder + ".old";

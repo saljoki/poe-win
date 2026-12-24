@@ -306,7 +306,7 @@ internal static class AlphaHostNativeChecks
     // #174: records of an older installation, which has no markers, move to a folder for another Rooms host account.
     static void CheckMovedHolds()
     {
-        string root = Integration.PrivateDirectory(), folder = Path.Combine(root, "seat-holds"), aside = folder + ".old", state = Integration.PrivateDirectory();
+        string root = Integration.PrivateDirectory(), folder = Path.Combine(root, "seat-holds"), aside = folder + ".old", retired = folder + ".moved-1", state = Integration.PrivateDirectory();
         SeatHoldKey Key(int number) => SeatHoldKey.Create(number % 2 == 0 ? NativeSeatProvider.Codex : NativeSeatProvider.Claude, "S-1-5-21-100-200-300-" + number);
         SeatHoldKey held = Key(1001), clear = Key(1002), locked = Key(1003), unfinished = Key(1004), damaged = Key(1005);
         SeatHoldKey[] all = [held, clear, locked, unfinished, damaged];
@@ -316,6 +316,16 @@ internal static class AlphaHostNativeChecks
         bool Marked(SeatHoldKey key) => File.Exists(Path.Combine(state, "seat-hold-" + key.Id));
         Dictionary<string, string> Files(string directory) => Directory.GetFiles(directory).Where(f => !f.EndsWith(".lock"))
             .ToDictionary(f => Path.GetFileName(f), f => Convert.ToHexString(File.ReadAllBytes(f)));
+        // The installer's last steps (Move-PoeSeatHolds). tests/RoomSeatsEnrollment.ps1 interrupts each of them.
+        SeatHoldKey[] Finish()
+        {
+            string stage = Stage();
+            var left = SeatHoldEnrollment.Move(folder, stage, state, NewHost);
+            Check(!Directory.Exists(folder) && Directory.Exists(aside), "PoeWin.exe leaves the names of a finished move to the installer");
+            Directory.Move(aside, retired);
+            Directory.Move(stage, folder);
+            return left;
+        }
         try
         {
             Directory.CreateDirectory(folder);
@@ -356,9 +366,18 @@ internal static class AlphaHostNativeChecks
             Directory.CreateDirectory(folder);
             Check(all.All(key => SeatHoldEnrollment.Enroll(folder, state, key) == SeatHoldEnrollment.Outcome.Missing && Refused(folder, key)) &&
                 Files(folder).Count == 0, "enrolling after an interrupted move creates no clear record for any seat, with a record or only a trace");
-
             Directory.Delete(folder, true);
-            var (retired, left) = SeatHoldEnrollment.Move(folder, Stage(), state, NewHost);
+
+            // Interrupted before the first copy, and before the other. A stage that another run left is never used.
+            foreach (var key in new[] { held, clear })
+            {
+                string stage = Stage();
+                File.WriteAllText(Path.Combine(stage, Name(key)), "partial");
+                Throws<IOException>(() => SeatHoldEnrollment.Move(folder, stage, state, NewHost));
+                Check(!Directory.Exists(folder) && Files(aside).Count == before.Count && Files(aside).All(f => before[f.Key] == f.Value),
+                    $"a move that fails to copy {key.Id} still has every original record");
+            }
+            var left = Finish();
             var moved = Files(folder);
             Check(left.SequenceEqual([damaged]) && moved.Count == 2 && new[] { held, clear }.All(key => moved[Name(key)] == before[Name(key)]) &&
                 SeatUsageHoldFile.Open(folder, held).Read().Held && Files(retired).Count == before.Count,
