@@ -1,5 +1,6 @@
 using System.Text;
 using Microsoft.Extensions.Hosting;
+using Poe.Contracts;
 using Poe.Runtime.Linux;
 
 namespace Poe.Host.Linux;
@@ -79,6 +80,12 @@ internal static class Program
             Console.Error.WriteLine("Rooms host refused to start: " + e.Message);
             return 3;
         }
+        // The store's own refusal, for example because another process has held the database for more than five seconds.
+        catch (ContractException e)
+        {
+            Console.Error.WriteLine($"Rooms host refused to start: the Rooms database answered {e.Code}.");
+            return 3;
+        }
     }
 
     // Every check runs before the store or a listener opens. None of them degrades to a weaker mode.
@@ -98,7 +105,6 @@ internal static class Program
         using var server = Certificates.LoadServer(Encoding.ASCII.GetString(store.ReadPrivate(store.ServerKey, 64 * 1024)));
         string data = store.PrepareData();
         await using var host = await LinuxRoomsHost.BuildAsync(options, server, data, new LauncherClient(launcherSocket));
-        await host.RunAsync();
-        return 0;
+        return await LinuxRoomsHost.RunAsync(host);
     }
 }

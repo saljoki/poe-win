@@ -106,15 +106,19 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 Restart=on-failure
 RestartSec=5s
-TimeoutStopSec=60s
+# The host's own bounds: 45 s to stop, then up to 780 s for a turn that is still settling.
+TimeoutStopSec=15min
 
 [Install]
 WantedBy=multi-user.target
 UNIT
+# This installer's own unit from before the longer stop limit. It is upgraded like any other release, with its rollback copy.
+sed -e "/^# The host's own bounds: /d" -e 's/^TimeoutStopSec=15min$/TimeoutStopSec=60s/' "$stage/poe-rooms-host.service" > "$stage/previous.service"
 # Refuse before changing anything: an unrelated or edited unit, or a state directory that is not private.
 if [[ -e $unit ]]; then
     [[ -f $dest/.host-owned-v1 ]] || die 'Existing poe-rooms-host.service is not installer-owned'
-    [[ -f $unit && $(stat -c '%u:%g:%a' "$unit") == '0:0:644' ]] && cmp -s -- "$stage/poe-rooms-host.service" "$unit" ||
+    [[ -f $unit && $(stat -c '%u:%g:%a' "$unit") == '0:0:644' ]] &&
+        { cmp -s -- "$stage/poe-rooms-host.service" "$unit" || cmp -s -- "$stage/previous.service" "$unit"; } ||
         die 'Existing poe-rooms-host.service differs; inspect it before reinstalling'
 fi
 if [[ -e $state ]]; then
@@ -128,7 +132,7 @@ if [[ -n $digest ]]; then
 fi
 chmod 0755 "$tmp"
 self_check "$tmp" || die 'Published host failed its self-check; nothing changed'
-if [[ -f $dest/host ]] && cmp -s -- "$tmp" "$dest/host" && [[ -e $unit ]]; then
+if [[ -f $dest/host ]] && cmp -s -- "$tmp" "$dest/host" && [[ -e $unit ]] && cmp -s -- "$stage/poe-rooms-host.service" "$unit"; then
     printf 'Rooms host release already installed; nothing changed.\n'
     exit 0
 fi

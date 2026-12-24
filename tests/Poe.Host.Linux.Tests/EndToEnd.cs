@@ -142,7 +142,8 @@ internal static partial class HostChecks
                 using var res = await http.GetAsync(RoomApi.Prefix + "/agents");
                 Check(false, "non-loopback peer reached HTTP (" + res.StatusCode + ")");
             }
-            catch (HttpRequestException) { Check(true, "connection from a non-loopback address is dropped before TLS"); }
+            // A drop that lands while the client is still setting up its socket reaches it as a bare SocketException.
+            catch (Exception e) when (e is HttpRequestException or SocketException) { Check(true, "connection from a non-loopback address is dropped before TLS"); }
             using var loop = Client(new Uri($"https://127.0.0.1:{options.Port}/"), server, operatorCert);
             using (var ok = await loop.GetAsync(RoomApi.Prefix + "/agents"))
                 Check(ok.IsSuccessStatusCode, "the same listener still serves a loopback operator");
