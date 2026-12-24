@@ -451,7 +451,7 @@ The pilot is one disposable room with two rounds. Note your credit balance befor
    You have a backup only when the last line says `Backup complete:`. Write down the folder that it names. The folder holds every file, with any `-wal` and `-shm` file, except `rooms.lock`, which is empty and which the host makes again. It is in the profile of `poe-rooms`, which other ordinary accounts cannot open, and it goes when you delete that profile (H4).
 
    `There is no backup.` comes with the reason, for example that another process uses `rooms.lock` because the host still runs. `data` is as it was. Remove the cause and run the commands again. A folder in `poe-rooms-backup` that holds a file named `INCOMPLETE` is an unfinished copy: delete it.
-3. Build the new ZIP and verify it as in B1: run `AlphaReleaseVerify.ps1` with the release issue's ZIP SHA-256, revision and version into a **new** folder, then run `verify-package`. Then, from **that** folder in elevated Windows PowerShell, run `& "$pkg\install\Install.ps1" -Payload "$pkg\payload" -ExpectedSha256 <its payload SHA-256>`. A new version folder appears. The old version folder stays as it is.
+3. Verify the new package as in B1: run `AlphaReleaseVerify.ps1` with the release issue's ZIP SHA-256, revision and version into a **new** folder, then run `verify-package`. Then, from **that** folder in elevated Windows PowerShell, run `& "$pkg\install\Install.ps1" -Payload "$pkg\payload" -ExpectedSha256 <its payload SHA-256>`. A new version folder appears. The old version folder stays as it is.
 4. If you use seats, enrol again (release.md step 5), because the seat records name the installed program.
 5. Run preflight with `--expect-exe` for the new hash, start the host and open the dashboard.
 
