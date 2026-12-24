@@ -1,6 +1,13 @@
 # Room artifacts and usage accounting
 
-These libraries support offline C30 integration. The Rooms host mounts the artifact store only for the opt-in [synthetic room](release.md#opt-in-to-the-three-agent-synthetic-room); that room and Alpha rooms use the usage ledger. The host supplies separate, already-open SQLite connections in protected local storage. A dedicated connection belongs to one component at a time. Preserve both databases across restart. Only the trusted host can configure budgets, invoke expiry, supply caller identities and adjudicate grants. No credentials, provider account balance, provider client, network destination or user-supplied filename enters either library.
+These libraries implement C30. The Windows Rooms host uses them only behind feature switches that are off by default:
+- `AlphaRoom` keeps a usage ledger in `alpha-usage.sqlite`.
+- `SyntheticRoom` keeps a usage ledger in memory.
+- `SyntheticRoom` with `Artifacts` also stores the synthesis as a report in `synthetic-reports.sqlite`. The host can publish and read that report, and save one copy of it if the operator approves.
+
+The default two-seat pilot and the desktop Roundtable use neither library.
+
+The host supplies separate, already-open SQLite connections in protected local storage. A dedicated connection belongs to one component at a time. Preserve both databases across restart. Only the trusted host can configure budgets, invoke expiry, supply caller identities and adjudicate grants. No credentials, provider account balance, provider client, network destination or user-supplied filename enters either library.
 
 ## Artifact lifecycle
 

@@ -4,9 +4,10 @@ using Poe.Contracts;
 
 namespace Poe.Collaboration.Engine.Peer;
 
-// C15 peer coordination: engine-local value types. They map one-to-one onto the C26 v2 contract (#107) once it merges:
-// PeerRoom ~ RoomSpec seats, PeerWork ~ WorkRequest, PeerOutcome ~ WorkResult, capability codes ~ Capabilities.
-// Nothing here is on the wire yet and no route exposes it.
+// C15 peer coordination: engine-local value types. Their C26 v2 counterparts (#107) are RoomSpec seats for PeerRoom,
+// WorkRequest for PeerWork, WorkResult for PeerOutcome and Capabilities for the capability codes.
+// The hosts' routes send their own views, not these types. The Rooms store does keep each PeerEvent, with its PeerRoom
+// and WorkItem, as JSON, so changing those members changes stored history.
 
 public enum PeerWorkKind { Assessment, Question, ReviewRequest, Delegation, Synthesis }
 public enum PeerVisibility { Room, Recipients }

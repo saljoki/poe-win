@@ -213,19 +213,18 @@ internal static class DeletedContent
             memory.Reopen();
         }
         int steps=0;
-        // Two of these, 676 and 679, need the wipe. Each history has its own store, so they run side by side: one after
-        // another they take two minutes on Windows.
-        Parallel.For(660,700,seed=>
+        // Two of these, 676 and 679, need the wipe.
+        for (int seed=660;seed<700;seed++)
         {
             using var memory=new MemoryFixture();
             var owner=memory.Register(Owner);
             Play(memory,owner,Mixed(seed,forgotten=>
             {
                 var left=Left(memory.PathToDb,forgotten);
-                if (left.Length!=0) throw new InvalidOperationException($"deleted content: random history {seed} left {string.Join(' ',left)}");
-                Interlocked.Increment(ref steps);
+                if (left.Length!=0) check(false,$"deleted content: random history {seed} left {string.Join(' ',left)}");
+                steps++;
             }));
-        });
+        }
         check(steps==1200,"deleted content: nothing is left behind any step of 40 random histories");
     }
 
