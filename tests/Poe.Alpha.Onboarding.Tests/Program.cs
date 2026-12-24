@@ -85,7 +85,7 @@ internal static class Program
         if (exe is not null && !CandidatePackage.IsSha256(exe)) throw new ArgumentException("--expect-exe needs 64 hex digits.");
         string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         if (string.IsNullOrEmpty(pf)) pf = Path.GetTempPath();
-        return new(Path.Combine(pf, "PoeWin"), Path.Combine(pf, "PoeClients"), exe);
+        return new(Path.Combine(pf, "PoeWin"), Path.Combine(pf, "PoeClients"), exe, Elevated: Preflight.IsElevated());
     }
 
     static int RunPreflight(string[] args)

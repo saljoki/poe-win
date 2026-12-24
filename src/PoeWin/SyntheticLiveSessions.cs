@@ -29,7 +29,7 @@ internal sealed class SyntheticLiveSessions : IAsyncDisposable
     volatile bool disposed;
 
     internal SyntheticLiveSessions(string directory, Caller owner, RoomSpec room, AgentRegistration registration,
-        long enrollmentRevision, TimeProvider clock)
+        long enrollmentRevision, SqlitePolicyDecisionLog decisions, TimeProvider clock)
     {
         this.owner = owner;
         this.room = room;
@@ -48,8 +48,7 @@ internal sealed class SyntheticLiveSessions : IAsyncDisposable
         binding = new(InteractiveProtocolKind.SyntheticFixture, pin.ProviderId, account, pin.AgentId, room.RoomId, project,
             pin.ExecutionProfile, Path.Combine(directory, "synthetic-interactive"));
         bindingDigest = binding.ComputeDigest();
-        var policy = new CapabilityPolicyEngine(new(PolicyProfile.V2BoundedExtension, room.PolicyVersion, owner.ActorId,
-            [new(owner, PrincipalRole.Operator, [project], CanApproveActions: true)], []), grants, clock);
+        var policy = HostPolicy.Engine(decisions, owner, project, room.PolicyVersion, grants, clock);
         sessions = new(policy, [new SyntheticInteractiveAdapter { EndpointKindToReturn = InteractiveEndpointKind.LocalStdio }],
             new(Enabled: true, MaxConcurrentSessions: 1), clock);
     }
@@ -109,8 +108,22 @@ internal sealed class SyntheticLiveSessions : IAsyncDisposable
             approval = null;
             launched = true;
         }
-        return await sessions.LaunchAsync(new(caller, confirmed, binding, turnId, room.Classification, room.PolicyVersion,
-            pin, pinDigest, pin.EnrollmentRevision, Capabilities, SessionLifetime), cancellation);
+        try
+        {
+            return await sessions.LaunchAsync(new(caller, confirmed, binding, turnId, room.Classification, room.PolicyVersion,
+                pin, pinDigest, pin.EnrollmentRevision, Capabilities, SessionLifetime), cancellation);
+        }
+        catch when (sessions.GetInventory(owner).Sessions.IsEmpty)
+        {
+            // Refused before a session was reserved, for example because the decision could not be recorded. Nothing can be
+            // running, so the operator may confirm and launch again.
+            lock (gate)
+            {
+                grants.RevokeScope(room.RoomId, pin.AgentId);
+                launched = false;
+            }
+            throw;
+        }
     }
 
     internal Task<InteractiveSessionDescriptor> ReconnectAsync(Caller caller, Guid id, long revision, CancellationToken cancellation)

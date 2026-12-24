@@ -374,7 +374,8 @@ internal static class SyntheticWorkspaceChecks
             var reportData = Path.Combine(alias, "data");
             Directory.Move(data, reportData);
             var actor = new Caller(Guid.NewGuid());
-            var workspace = await SyntheticWorkspace.StartAsync(actor, origin, default);
+            using var decisions = new PolicyDecisionChecks.Fixture();
+            var workspace = await SyntheticWorkspace.StartAsync(actor, origin, decisions.Log, default);
             workspace.PublishReport(reportData);
             var digest = (await workspace.GetOverviewAsync(actor, default)).Engineering.Artifacts.Single().ContentDigest;
             var target = Path.Combine(root, "target");

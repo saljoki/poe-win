@@ -18,8 +18,12 @@ internal static class WorkerChecks
         public string? ScreenExtra;
         public readonly Dictionary<Guid, ChannelGrant> Access = [];
         public readonly Dictionary<Guid, List<Grant>> Egress = [];
-        public readonly HashSet<Guid> Approved = [];
+        public readonly Dictionary<Guid, Guid> Approved = [];
+        public Action? AfterApproval;
         readonly Dictionary<Guid, Guid> ids = [];
+
+        // A new single-use approval of this message.
+        public Guid Approve(Message message) => Approved[message.MessageId] = Guid.NewGuid();
 
         public ChannelGrant Allow(Guid room, long revision = 1, RoomPermission[]? operations = null, long ttl = 3600, string? destination = null,
             Guid? grantId = null, Guid? recordRoom = null)
@@ -52,12 +56,18 @@ internal static class WorkerChecks
             },
             text => ThrowScreen ? throw new InvalidOperationException("synthetic screen fault") :
                 text.Contains(HostSecret, StringComparison.Ordinal) || ScreenExtra != null && text.Contains(ScreenExtra, StringComparison.Ordinal),
-            consent ? (_, _, message) => Consent && Approved.Contains(message.MessageId) : null);
+            consent ? (_, _, message) =>
+            {
+                Guid? approval = Consent && Approved.TryGetValue(message.MessageId, out var id) ? id : null;
+                AfterApproval?.Invoke();
+                return approval;
+            } : null);
     }
 
     internal static async Task RunAll(Action<bool, string> check)
     {
         foreach (var kind in Enum.GetValues<ChatChannel>()) await Worker(kind, check);
+        foreach (var kind in Enum.GetValues<ChatChannel>()) await SingleUse(kind, check);
         await Host(check);
         await HostEnumerators(check);
         Regression(check);
@@ -194,13 +204,13 @@ internal static class WorkerChecks
                 // Content: consent for the exact message, then the secret screen, before it leaves.
                 service.History[(Room1, 4)] = service.Row(Room1, 4, "approved synthetic text");
                 await Expect(worker, Ev(Cmd(Room1, "show 4")), ChannelResult.Denied, "content without operator consent refused");
-                policy.Approved.Add(service.History[(Room1, 4)].MessageId);
+                policy.Approve(service.History[(Room1, 4)]);
                 await Expect(worker, Ev(Cmd(Room1, "show 4")), ChannelResult.Delivered, "consented content delivered");
                 check(transport.Sent[^1].Text == "approved synthetic text", lane + ": exact consented text sent");
                 foreach (var (sequence, content) in new[] { (6L, "token ghp_" + new string('a', 30)), (7L, "note " + HostSecret),
                     (8L, "token ghs_1234567_eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJmaXh0dXJlIn0.c2lnbmF0dXJl") })
                 {
-                    var row = service.Row(Room1, sequence, content); service.History[(Room1, sequence)] = row; policy.Approved.Add(row.MessageId);
+                    var row = service.Row(Room1, sequence, content); service.History[(Room1, sequence)] = row; policy.Approve(row);
                     await Expect(worker, Ev(Cmd(Room1, "show " + sequence)), ChannelResult.Denied, "consented content with a credential withheld #" + sequence);
                 }
                 policy.Consent = false;
@@ -343,6 +353,87 @@ internal static class WorkerChecks
                 check((File.GetUnixFileMode(db) & (UnixFileMode.GroupRead | UnixFileMode.OtherRead | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite)) == 0,
                     lane + ": store file is owner-only");
             await StoreRefusals(lane, root, check);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    // One approval sends one message, once: also after a lost answer, a crash or a restart.
+    static async Task SingleUse(ChatChannel kind, Action<bool, string> check)
+    {
+        string lane = kind + "/approval", root = Directory.CreateTempSubdirectory("poe-c22-once-").FullName;
+        try
+        {
+            var clock = new ManualClock();
+            var frames = new Frames(kind, clock, "rooms-once");
+            var service = new ServiceDouble();
+            var policy = new Policy(clock, ChannelWorker.DestinationId(frames.Destination));
+            var transport = new FakeTransport(kind, "rooms-once");
+            string db = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "state")).FullName, "channel.db");
+            string receipts = Directory.CreateDirectory(Path.Combine(root, "receipts")).FullName;
+            ChannelWorker Open(bool ack = false) => new(new(frames.Destination, new Caller(Guid.NewGuid()), receipts, db, null, ack), transport, service, policy.Build(), clock);
+            async Task<ChannelResult> Do(ChannelWorker worker, string action) => await worker.HandleAsync(new(frames.Make($"/room {Room1:D} {action}").Bytes, true));
+            policy.Allow(Room1); policy.Egress[Room1] = [policy.EgressGrant(Room1)];
+            var message = service.History[(Room1, 4)] = service.Row(Room1, 4, "approved synthetic text");
+            DeliveryState? State(ChannelWorker worker, Guid approval) => worker.Store.FindDelivery(ChannelWorker.ApprovalKey(approval));
+
+            var first = policy.Approve(message);
+            using (var worker = Open())
+            {
+                await Do(worker, "select");
+                check(State(worker, first) is null && await Do(worker, "show 4") == ChannelResult.Delivered && State(worker, first) == DeliveryState.Sent, lane + ": the approved message is sent under its approval");
+                check(await Do(worker, "show 4") == ChannelResult.Denied && transport.Sent.Count == 1 &&
+                    worker.Store.ReadAudit().Any(a => a.Code == "delivery.approval-used" && a.RoomId == Room1), lane + ": a used approval is refused and recorded");
+                policy.Approved[message.MessageId] = Guid.Empty;
+                check(await Do(worker, "show 4") == ChannelResult.Denied, lane + ": an approval without an ID is refused");
+
+                var failed = policy.Approve(message);
+                transport.FailSend = true;
+                check(await Do(worker, "show 4") == ChannelResult.Unavailable && State(worker, failed) == DeliveryState.Failed, lane + ": a failed send uses the approval");
+                transport.FailSend = false;
+                check(await Do(worker, "show 4") == ChannelResult.Denied && transport.Sent.Count == 1, lane + ": a failed send is not repeated");
+
+                var hung = policy.Approve(message);
+                transport.HangSend = new();
+                using var stop = new CancellationTokenSource();
+                var pending = worker.HandleAsync(new(frames.Make($"/room {Room1:D} show 4").Bytes, true), stop.Token);
+                check(!pending.IsCompleted && State(worker, hung) == DeliveryState.Claimed, lane + ": the approval is used up before the transport has the text");
+                transport.HangSend.SetResult(); transport.HangSend = null;
+                check(await pending == ChannelResult.Delivered && State(worker, hung) == DeliveryState.Sent, lane + ": a late answer settles the approval");
+            }
+
+            // What a crash leaves behind: the approval is claimed and nothing says whether the text went out.
+            var crashed = policy.Approve(message);
+            using (var store = ChannelStore.Open(db)) store.ClaimDelivery(ChannelWorker.ApprovalKey(crashed), kind, "d", clock.GetUtcNow());
+            using (var restarted = Open(ack: true))
+            {
+                await Do(restarted, "select");
+                int sent = transport.Sent.Count;
+                check(await Do(restarted, "show 4") == ChannelResult.Denied && State(restarted, crashed) == DeliveryState.Claimed &&
+                    transport.Sent.Skip(sent).All(s => s.Text != message.Content), lane + ": an approval claimed before a crash is never sent after it");
+
+                // The grant goes between the approval and the send. The refusal that is then acknowledged is not the approved text.
+                var kept = policy.Approve(message);
+                policy.AfterApproval = () => policy.Access.Remove(Room1);
+                sent = transport.Sent.Count;
+                check(await Do(restarted, "show 4") == ChannelResult.Denied && transport.Sent.Count == sent + 1 && transport.Sent[^1].Text.StartsWith("Command refused.", StringComparison.Ordinal) &&
+                    State(restarted, kept) is null, lane + ": a refusal does not use the approval");
+                policy.AfterApproval = null;
+                policy.Allow(Room1);
+                check(await Do(restarted, "show 4") == ChannelResult.Delivered && transport.Sent[^1] == (frames.Creator, message.Content) && State(restarted, kept) == DeliveryState.Sent,
+                    lane + ": the unused approval still sends its message");
+
+                // Between the approval and the send another one takes its place, or none does. The room still allows a message.
+                var replaced = policy.Approve(message);
+                var newer = Guid.Empty;
+                policy.AfterApproval = () => { policy.AfterApproval = null; newer = policy.Approve(message); };
+                sent = transport.Sent.Count;
+                check(await Do(restarted, "show 4") == ChannelResult.Unavailable && transport.Sent.Count == sent && State(restarted, replaced) is null && State(restarted, newer) is null &&
+                    restarted.Store.ReadAudit().Any(a => a.Code == "delivery.approval-withdrawn"), lane + ": an approval replaced before the send sends nothing");
+                policy.AfterApproval = () => { policy.AfterApproval = null; policy.Approved.Clear(); };
+                check(await Do(restarted, "show 4") == ChannelResult.Unavailable && transport.Sent.Count == sent && State(restarted, newer) is null, lane + ": an approval that ends before the send sends nothing");
+                policy.Approved[message.MessageId] = newer;
+                check(await Do(restarted, "show 4") == ChannelResult.Delivered && transport.Sent.Count == sent + 1 && State(restarted, newer) == DeliveryState.Sent, lane + ": an approval that did not send is still good");
+            }
         }
         finally { Directory.Delete(root, true); }
     }

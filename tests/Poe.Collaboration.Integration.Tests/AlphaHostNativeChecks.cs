@@ -37,6 +37,8 @@ internal static partial class AlphaHostNativeChecks
             peer.GetCertHashString(HashAlgorithmName.SHA256),
             [Seat("codex", "1001"), Seat("claude", "1002")], 2, new(AlphaRoom: true));
         var activations = Plan(options);
+        await CheckEnrolledHoldsAsync(server, options, activations);
+        CheckMovedHolds();
         var keys = activations.Select(SeatHoldKey.For).ToArray();
         var participants = Participants(options);
         var requests = new List<TurnRequest>();
@@ -208,6 +210,200 @@ internal static partial class AlphaHostNativeChecks
             await Denied(() => Create(host, owner, Participants(reenrolled)));
             Check(uncertainCalls == 1, "re-enrolled Unknown account cannot contact the broker again");
         }
+    }
+
+    // #174: the host opens the records that enrolment created, and no later enrolment clears, replaces or re-creates one.
+    static async Task CheckEnrolledHoldsAsync(X509Certificate2 server, RoomsPilot.Options options, IReadOnlyList<SeatActivation> activations)
+    {
+        string data = Integration.PrivateDirectory(), folder = Integration.PrivateDirectory(), state = Integration.PrivateDirectory();
+        var keys = activations.Select(SeatHoldKey.For).ToArray();
+        string Record(SeatHoldKey key) => Path.Combine(folder, key.Id + ".hold.json");
+        SeatHoldEnrollment.Outcome[] Enroll() => [.. keys.Select(key => SeatHoldEnrollment.Enroll(folder, state, key))];
+        byte[][] Records() => [.. keys.Select(key => File.ReadAllBytes(Record(key)))];
+        void LoseFolder() { Directory.Delete(folder, true); Directory.CreateDirectory(folder); }
+        bool Unchanged(byte[][] before) => Records().Zip(before).All(pair => pair.First.SequenceEqual(pair.Second));
+        async Task<string?[]> CatalogAsync()
+        {
+            await using var app = await RoomsPilot.BuildAsync(options, server, data, activations,
+                alphaHooks: new(NativeFixture: ForBroker(folder, (_, _, _) => throw new InvalidOperationException("No turn is expected."))));
+            var (host, owner) = Services(app.Services);
+            var agents = await host.AgentsAsync(owner, default);
+            return [.. options.Seats!.Select(seat => agents.Single(a => a.Id == seat.AgentId)).Select(a => a.Selectable ? "ready" : a.Reason)];
+        }
+        try
+        {
+            Check(Enroll().All(o => o == SeatHoldEnrollment.Outcome.Created) &&
+                keys.All(key => SeatUsageHoldFile.Open(folder, key).Read() is { Held: false, Pending.Count: 0 }) &&
+                (await CatalogAsync()).SequenceEqual(["ready", "ready"]), "the host opens the hold records that a first enrolment created");
+            var before = Records();
+            Check(Enroll().All(o => o == SeatHoldEnrollment.Outcome.Kept) && Unchanged(before), "enrolling again keeps a clear hold record");
+
+            var launch = Guid.NewGuid();
+            var limited = SeatUsageHoldFile.Open(folder, keys[0]);
+            limited.TryBegin(Guid.NewGuid(), launch);
+            limited.End(launch, usageLimited: true);
+            SeatUsageHoldFile.Open(folder, keys[1]).TryBegin(Guid.NewGuid(), Guid.NewGuid());
+            before = Records();
+            Check(Enroll().All(o => o == SeatHoldEnrollment.Outcome.Kept) && Unchanged(before) && limited.Read().Held &&
+                SeatUsageHoldFile.Open(folder, keys[1]).Read().Pending.Count == 1 &&
+                (await CatalogAsync()).SequenceEqual(["usageHeld", PeerReasons.TurnUnknown]), "enrolling again keeps a usage hold and an unended launch");
+            foreach (var key in keys) File.Delete(Path.Combine(state, "seat-hold-" + key.Id));
+            Check(Enroll().All(o => o == SeatHoldEnrollment.Outcome.Kept) && Unchanged(before) &&
+                keys.All(key => File.Exists(Path.Combine(state, "seat-hold-" + key.Id))),
+                "a record without its marker is kept and marked");
+            byte[] other = File.ReadAllBytes(Record(keys[1]));
+            foreach (byte[] damaged in new[] { [], "{}"u8.ToArray(), other })
+            {
+                File.WriteAllBytes(Record(keys[0]), damaged);
+                before = Records();
+                Check(Enroll().SequenceEqual([SeatHoldEnrollment.Outcome.Unreadable, SeatHoldEnrollment.Outcome.Kept]) && Unchanged(before) &&
+                    (await CatalogAsync())[0] == "usageHeld", $"a damaged record ({damaged.Length} bytes) is reported, not changed, and the seat stays held");
+            }
+
+            File.Delete(Record(keys[0]));
+            Check(Enroll().SequenceEqual([SeatHoldEnrollment.Outcome.Missing, SeatHoldEnrollment.Outcome.Kept]) && !File.Exists(Record(keys[0])) &&
+                (await CatalogAsync())[0] == "usageHeld", "a record lost after enrolment is reported, not created again, and the seat stays held");
+            LoseFolder();
+            Check(Enroll().All(o => o == SeatHoldEnrollment.Outcome.Missing) && !Directory.EnumerateFileSystemEntries(folder).Any(),
+                "losing the whole hold folder is noticed for every seat enrolled before");
+
+            // A host that opened the seat's hold leaves a lock file even when it found no record. A key for each trace, and
+            // the folder lost afterwards, so that only the marker of this run can answer the second time.
+            foreach (var (trace, sid) in new[] { (".lock", "S-1-5-21-100-200-300-1004"), (".tmp", "S-1-5-21-100-200-300-1006") })
+            {
+                var used = SeatHoldKey.Create(NativeSeatProvider.Claude, sid);
+                File.WriteAllText(Record(used) + trace, "");
+                Throws<DirectoryNotFoundException>(() => SeatHoldEnrollment.Enroll(folder, Path.Combine(state, "absent"), used));
+                Check(!File.Exists(Record(used)), $"a {trace} file whose seat cannot be marked stops enrolment without a record");
+                Check(SeatHoldEnrollment.Enroll(folder, state, used) == SeatHoldEnrollment.Outcome.Missing && !File.Exists(Record(used)),
+                    $"a {trace} file without a record is a sign of a lost record");
+                // The operator guide tells a first warning from a lost record by the marker's time, so a later run keeps it.
+                string marker = Path.Combine(state, "seat-hold-" + used.Id);
+                var marked = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+                File.SetLastWriteTimeUtc(marker, marked);
+                LoseFolder();
+                Check(SeatHoldEnrollment.Enroll(folder, state, used) == SeatHoldEnrollment.Outcome.Missing && File.GetLastWriteTimeUtc(marker) == marked && !File.Exists(Record(used)) && Refused(folder, used),
+                    $"a seat known only by a {trace} file stays held after the hold folder is lost");
+            }
+            var unused = SeatHoldKey.Create(NativeSeatProvider.Claude, "S-1-5-21-100-200-300-1007");
+            Check(SeatHoldEnrollment.Enroll(folder, state, unused) == SeatHoldEnrollment.Outcome.Created && !Refused(folder, unused),
+                "a seat without any trace still gets a clear record");
+
+            var stopped = SeatHoldKey.Create(NativeSeatProvider.Codex, "S-1-5-21-100-200-300-1005");
+            Throws<DirectoryNotFoundException>(() => SeatHoldEnrollment.Enroll(folder, Path.Combine(state, "absent"), stopped));
+            Check(!File.Exists(Record(stopped)), "no record is created that could not be marked first");
+            // The record's own check of its folder refuses this spelling, after the marker is on disk.
+            Throws<ArgumentException>(() => SeatHoldEnrollment.Enroll(Path.Combine(folder, "."), state, stopped));
+            Check(SeatHoldEnrollment.Enroll(folder, state, stopped) == SeatHoldEnrollment.Outcome.Missing,
+                "an enrolment interrupted between the marker and the record leaves the seat held");
+        }
+        finally { foreach (string directory in new[] { data, folder, state }) Directory.Delete(directory, true); }
+    }
+
+    // The host never launches: neither its reading of the hold nor its admission succeeds.
+    static bool Refused(string folder, SeatHoldKey key)
+    {
+        try { return SeatUsageHoldFile.Open(folder, key).TryBegin(Guid.NewGuid(), Guid.NewGuid()) != SeatUsageAdmission.Admitted; }
+        catch (IOException) { return true; }
+    }
+
+    // #174: records of an older installation, which has no markers, move to a folder for another Rooms host account.
+    static void CheckMovedHolds()
+    {
+        string root = Integration.PrivateDirectory(), folder = Path.Combine(root, "seat-holds"), aside = folder + ".old", retired = folder + ".moved-1", state = Integration.PrivateDirectory();
+        SeatHoldKey Key(int number) => SeatHoldKey.Create(number % 2 == 0 ? NativeSeatProvider.Codex : NativeSeatProvider.Claude, "S-1-5-21-100-200-300-" + number);
+        SeatHoldKey held = Key(1001), clear = Key(1002), locked = Key(1003), unfinished = Key(1004), damaged = Key(1005);
+        SeatHoldKey[] all = [held, clear, locked, unfinished, damaged];
+        const string NewHost = "S-1-5-21-100-200-300-1100";
+        string Name(SeatHoldKey key) => key.Id + ".hold.json";
+        string Stage() => Directory.CreateDirectory(Path.Combine(root, "seat-holds.new-" + Guid.NewGuid().ToString("N"))).FullName;
+        bool Marked(SeatHoldKey key) => File.Exists(Path.Combine(state, "seat-hold-" + key.Id));
+        Dictionary<string, string> Files(string directory) => Directory.GetFiles(directory).Where(f => !f.EndsWith(".lock"))
+            .ToDictionary(f => Path.GetFileName(f), f => Convert.ToHexString(File.ReadAllBytes(f)));
+        // The installer's last steps (Move-PoeSeatHolds). tests/RoomSeatsEnrollment.ps1 interrupts each of them.
+        SeatHoldKey[] Finish()
+        {
+            string stage = Stage();
+            var left = SeatHoldEnrollment.Move(folder, stage, state, NewHost);
+            Check(!Directory.Exists(folder) && Directory.Exists(aside), "PoeWin.exe leaves the names of a finished move to the installer");
+            Directory.Move(aside, retired);
+            Directory.Move(stage, folder);
+            return left;
+        }
+        try
+        {
+            Directory.CreateDirectory(folder);
+            var launch = Guid.NewGuid();
+            foreach (var key in new[] { held, clear }) SeatUsageHoldFile.Initialize(folder, key);
+            SeatUsageHoldFile.Open(folder, held).TryBegin(Guid.NewGuid(), launch);
+            SeatUsageHoldFile.Open(folder, held).End(launch, usageLimited: true);
+            File.WriteAllText(Path.Combine(folder, Name(locked) + ".lock"), "");
+            File.WriteAllText(Path.Combine(folder, Name(unfinished) + ".tmp"), "");
+            File.WriteAllText(Path.Combine(folder, Name(damaged)), "{}");
+            var before = Files(folder);
+
+            Throws<DirectoryNotFoundException>(() => SeatHoldEnrollment.Move(folder, Stage(), Path.Combine(state, "absent"), NewHost));
+            Check(Directory.Exists(folder) && !Directory.Exists(aside), "a move that cannot mark a seat leaves the hold folder in place");
+            foreach (string name in new[] { "notes.txt", "claude-S-1-5-18.hold.json", "0-S-1-5-21-100-200-300-1001.hold.json" })
+            {
+                File.WriteAllText(Path.Combine(folder, name), "");
+                Throws<InvalidDataException>(() => SeatHoldEnrollment.Move(folder, Stage(), state, NewHost));
+                Check(Directory.Exists(folder) && !Directory.Exists(aside), $"a move stops at {name}, which names no seat");
+                File.Delete(Path.Combine(folder, name));
+            }
+            foreach (var key in new[] { held, locked, unfinished })
+            {
+                Throws<UnauthorizedAccessException>(() => SeatHoldEnrollment.Move(folder, Stage(), state, key.AccountSid.ToLowerInvariant()));
+                Check(Directory.Exists(folder) && !Directory.Exists(aside) && all.All(k => File.Exists(Path.Combine(folder, Name(k) + (k == locked ? ".lock" : k == unfinished ? ".tmp" : "")))),
+                    $"a move refuses {key.Id}, a seat that the folder names, as the new host");
+            }
+            Directory.CreateDirectory(aside);
+            Throws<IOException>(() => SeatHoldEnrollment.Move(folder, Stage(), state, NewHost));
+            Check(Directory.Exists(folder) && !Directory.EnumerateFileSystemEntries(aside).Any(), "a move does not mix the records with those of an earlier move");
+            Directory.Delete(aside);
+            foreach (var key in all) File.Delete(Path.Combine(state, "seat-hold-" + key.Id));
+
+            // Interrupted after the original folder has gone, and then enrolled by someone who does not finish the move.
+            Throws<DirectoryNotFoundException>(() => SeatHoldEnrollment.Move(folder, Path.Combine(root, "absent"), state, NewHost));
+            Check(!Directory.Exists(folder) && all.All(Marked) && Files(aside).Count == before.Count && Files(aside).All(f => before[f.Key] == f.Value),
+                "an interrupted move has marked every seat and still has every record");
+            Directory.CreateDirectory(folder);
+            Check(all.All(key => SeatHoldEnrollment.Enroll(folder, state, key) == SeatHoldEnrollment.Outcome.Missing && Refused(folder, key)) &&
+                Files(folder).Count == 0, "enrolling after an interrupted move creates no clear record for any seat, with a record or only a trace");
+            Directory.Delete(folder, true);
+
+            // Interrupted before the first copy, and before the other. A stage that another run left is never used.
+            foreach (var key in new[] { held, clear })
+            {
+                string stage = Stage();
+                File.WriteAllText(Path.Combine(stage, Name(key)), "partial");
+                Throws<IOException>(() => SeatHoldEnrollment.Move(folder, stage, state, NewHost));
+                Check(!Directory.Exists(folder) && Files(aside).Count == before.Count && Files(aside).All(f => before[f.Key] == f.Value),
+                    $"a move that fails to copy {key.Id} still has every original record");
+            }
+            var left = Finish();
+            var moved = Files(folder);
+            Check(left.SequenceEqual([damaged]) && moved.Count == 2 && new[] { held, clear }.All(key => moved[Name(key)] == before[Name(key)]) &&
+                SeatUsageHoldFile.Open(folder, held).Read().Held && Files(retired).Count == before.Count,
+                "the move is finished from the set-aside folder: valid records arrive unchanged and a damaged one stays behind");
+            Check(all.Select(key => SeatHoldEnrollment.Enroll(folder, state, key)).SequenceEqual([SeatHoldEnrollment.Outcome.Kept,
+                SeatHoldEnrollment.Outcome.Kept, SeatHoldEnrollment.Outcome.Missing, SeatHoldEnrollment.Outcome.Missing, SeatHoldEnrollment.Outcome.Missing]) &&
+                Refused(folder, held) && !Refused(folder, clear), "after the move only the seats with a valid record have one, and a held seat is still held");
+
+            // The old records are a stale copy from now on: the clear seat reaches its limit, and then the new folder is lost.
+            SeatUsageHoldFile.Open(folder, clear).End(Guid.NewGuid(), usageLimited: true);
+            Directory.Delete(folder, true);
+            Throws<DirectoryNotFoundException>(() => SeatHoldEnrollment.Move(folder, Stage(), state, NewHost));
+            Check(!Directory.Exists(folder) && !Directory.Exists(aside), "a finished move is not taken for an interrupted one, so its old records never come back");
+        }
+        finally { foreach (string directory in new[] { root, state }) Directory.Delete(directory, true); }
+    }
+
+    static void Throws<T>(Action action) where T : Exception
+    {
+        try { action(); }
+        catch (T) { return; }
+        throw new InvalidOperationException($"FAIL expected {typeof(T).Name}.");
     }
 
     static async Task CheckCleanStopAsync(X509Certificate2 server, RoomsPilot.Options options,

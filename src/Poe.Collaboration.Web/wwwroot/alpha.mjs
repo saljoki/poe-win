@@ -72,7 +72,7 @@ export function actionsOf(room) {
 
 export function parseRoom(r, expectedId = null, agents = []) {
   need(isObject(r) && validId(r.id) && text(r.title, LIMITS.titleBytes) && code(r.mode) && HOST_RUNTIMES.has(r.execution) && STATES.has(r.state) &&
-    optCode(r.reason ?? null) && text(r.brief, LIMITS.briefBytes, true) && (r.deadlineUtc === null || utc(r.deadlineUtc)) &&
+    optCode(r.reason ?? null) && optCode(r.refusal ?? null) && text(r.brief, LIMITS.briefBytes, true) && (r.deadlineUtc === null || utc(r.deadlineUtc)) &&
     int(r.revision, 1, Number.MAX_SAFE_INTEGER) && utc(r.updatedAtUtc));
   if (expectedId !== null) need(key(r.id) === key(expectedId));
   need(Array.isArray(r.participants) && r.participants.length >= LIMITS.seatsMin && r.participants.length <= LIMITS.seatsMax);

@@ -44,8 +44,8 @@ internal sealed record ChannelHooks(Func<ChannelEnrollmentRecord, string, IChann
     TimeProvider? Clock = null, TimeSpan? HealthInterval = null, TimeSpan? RetryDelay = null);
 
 // Mounts the enrolled chat channels on the Rooms host (#126, #119). Each channel is its own worker: it can select a room,
-// post the creator's words into it and, with a separate permission, send its status. Nothing here can start a room, approve
-// a turn, run a tool or send message text.
+// post the creator's words into it and, with a separate permission, send its status. It sends message text only for an
+// approval the operator gave at the console, once. Nothing here can start a room, approve a turn or run a tool.
 internal sealed class RoomsChannels : BackgroundService
 {
     // The owner's approval for a real Telegram or WhatsApp account. It changes only in a reviewed commit.
@@ -94,7 +94,7 @@ internal sealed class RoomsChannels : BackgroundService
                 }
                 transports.Add(transport);
                 mounts.Add(new(new(destination, owner, files.Receipts(enrolled.Channel), files.Store(enrolled.Channel),
-                    entry.Rooms.ToDictionary(r => r.Alias, r => r.RoomId)), transport, Policy(entry)));
+                    entry.Rooms.ToDictionary(r => r.Alias, r => r.RoomId)), transport, Policy(files, clock, entry)));
             }
             host = ChannelHost.Create(new HostConfiguration(1, [new(ChannelHost.TelegramFeature, 1, true), new(ChannelHost.WhatsAppFeature, 1, true),
                 new(ChannelHost.LiveFeature, 1, live)], []), mounts, rooms, ReservedLanes, hooks?.Clock, hooks?.RetryDelay);
@@ -117,23 +117,29 @@ internal sealed class RoomsChannels : BackgroundService
     // Every decision reads the protected file again, so pausing, denying a room or revoking applies to the next command.
     // A file that cannot be read makes the worker refuse. The worker keeps the short names it was mounted with, so a room
     // counts only while the file still has it under that same name. A name moved to another room works after a restart.
-    ChannelPolicy Policy(ChannelEntry mounted)
+    internal static ChannelPolicy Policy(ChannelFiles files, TimeProvider clock, ChannelEntry mounted)
     {
         var enrolled = mounted.Enrollment;
         ChannelEntry? Current() => files.Load().Find(enrolled.Channel) is { Paused: false } entry && entry.Enrollment == enrolled ? entry : null;
         ChannelRoom? Room(Guid room) => Current()?.Rooms.FirstOrDefault(r => r.RoomId == room &&
             mounted.Rooms.Any(m => m.RoomId == room && m.Alias == r.Alias));
+        // While a room holds a live approval the phone may ask for a message. The last lines below decide whether it is that
+        // one, from one read of the file. The worker asks them again just before it sends.
+        bool Approved(ChannelRoom room) => room.Approval?.Live(clock.GetUtcNow()) == true;
         string destination = ChannelWorker.DestinationId(new(enrolled.Channel, enrolled.Account, enrolled.CreatorId));
         return new(() => Current() is not null,
             (target, room) => target == destination && Room(room) is { } allowed
-                ? new ChannelGrant(allowed.GrantId, destination, room, allowed.Status
-                    ? [RoomPermission.Select, RoomPermission.Reply, RoomPermission.Status] : [RoomPermission.Select, RoomPermission.Reply], 1, allowed.ExpiresUtc)
+                ? new ChannelGrant(allowed.GrantId, destination, room, [RoomPermission.Select, RoomPermission.Reply,
+                    .. allowed.Status ? [RoomPermission.Status] : Array.Empty<RoomPermission>(),
+                    .. Approved(allowed) ? [RoomPermission.ShowMessage] : Array.Empty<RoomPermission>()], 1, allowed.ExpiresUtc)
                 : null,
-            room => Room(room) is { Status: true } allowed
+            room => Room(room) is { } allowed && (allowed.Status || Approved(allowed))
                 ? [new Grant(allowed.GrantId, new(room, null, null), ["network.egress"],
                     [new(ResourceKind.Destination, destination, ResourceEffect.Export)], PolicyVersion, 1, allowed.ExpiresUtc)]
                 : [],
-            SecretScan.Matches);
+            SecretScan.Matches,
+            (target, _, message) => Room(message.RoomId) is { Approval: { } approval } allowed && Approved(allowed) &&
+                approval.Digest == ChannelApproval.DigestOf(target, allowed.GrantId, message) ? approval.ApprovalId : null);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stopping)

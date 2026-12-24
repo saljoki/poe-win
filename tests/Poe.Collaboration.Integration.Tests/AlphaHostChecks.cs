@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -13,6 +14,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Poe.AgentRegistry;
 using Poe.Collaboration.Engine;
 using Poe.Collaboration.Engine.Peer;
@@ -48,6 +50,16 @@ internal static class AlphaHostChecks
             var room = await host.Rooms.GetAsync(turn.Owner, turn.Work.RoomId, default);
             await Command(host, turn.Owner, room, AlphaRoomCommand.Steer, "Update the focus.");
         });
+        await CheckPolicyRefusalAsync(server, peer, "policy.budget_exhausted", (turn, _) =>
+            turn.Usage.Reserve(Guid.NewGuid(), new(turn.Work.RoomId, turn.Work.RoomId,
+                turn.Registry.List(turn.Owner, null, 10).Single(a => a.AgentId == turn.Work.Item.To).ProviderId), 1400));
+        await CheckPolicyRefusalAsync(server, peer, RecordedPolicyEngine.Unrecorded, (_, data) =>
+            PolicyDecisionChecks.Execute(Path.Combine(data, HostPolicy.DecisionFile), "DROP TABLE decisions"));
+        // The host's own checks, before and after it asks policy. The log does not explain these.
+        await CheckPolicyRefusalAsync(server, peer, "host.admission_refused", (turn, _) =>
+            turn.Grants.RevokeScope(turn.Work.RoomId, turn.Work.Item.To), logged: "");
+        await CheckPolicyRefusalAsync(server, peer, "host.admission_refused", (turn, _) =>
+            turn.Usage.SetBudget(turn.Work.RoomId, BudgetDimension.Room, turn.Work.RoomId, 1), logged: "Permitted:policy.permitted");
         await CheckPostReservationAsync();
         await CheckQueuedDispatchAsync(server, peer, "private assessment", PeerReasons.PolicyDenied,
             item => item with { Visibility = PeerVisibility.Recipients, Audience = [item.To] });
@@ -258,6 +270,62 @@ internal static class AlphaHostChecks
         finally { Directory.Delete(data, true); }
     }
 
+    // The reason for a refused turn reaches the room's record and the operator's view of it. logged is what the decision log
+    // says of the turn: by default the same refusal, if it could be written.
+    static async Task CheckPolicyRefusalAsync(X509Certificate2 server, X509Certificate2 peer, string reason, Action<AlphaDispatch, string> refuse,
+        string? logged = null)
+    {
+        string data = Integration.PrivateDirectory();
+        try
+        {
+            int calls = 0;
+            Guid turnId = Guid.Empty;
+            var listener = new InMemoryServer();
+            var hooks = new AlphaHostHooks(a => new Observer(a, (request, ct) =>
+            {
+                calls++;
+                return a.InvokeAsync(request, ct);
+            }), (turn, _) =>
+            {
+                turnId = turn.Work.Item.ItemId;
+                refuse(turn, data);
+                return Task.CompletedTask;
+            });
+            await using var app = await RoomsPilot.BuildAsync(Options(server, peer), server, data, listenerOverride: listener, alphaHooks: hooks);
+            var host = app.Services.GetRequiredService<AlphaRooms>();
+            var owner = app.Services.GetRequiredService<Caller>();
+            async Task<JsonElement> View(Guid room)
+            {
+                var http = new DefaultHttpContext();
+                http.Connection.RemoteIpAddress = IPAddress.Loopback;
+                http.Connection.ClientCertificate = peer;
+                (http.Request.Method, http.Request.Scheme, http.Request.Host, http.Request.Path) = ("GET", "https", new("127.0.0.1:8741"), $"{Rooms}/{room:D}");
+                using var body = new MemoryStream();
+                http.Response.Body = body;
+                await listener.Dispatch(http.Features);
+                return JsonDocument.Parse(body.ToArray()).RootElement.GetProperty("data").Clone();
+            }
+            var draft = await Create(host, owner);
+            await app.StartAsync();
+            Check((await View(draft.Room.RoomId)).GetProperty("refusal").ValueKind == JsonValueKind.Null, "alpha a room with no refused turn gives no reason");
+            await app.Services.GetRequiredService<AlphaRoomsPump>().StopAsync(default);
+            var room = await Command(host, owner, draft, AlphaRoomCommand.Start);
+            await host.Rooms.StepAsync(owner, room.Room.RoomId, default);
+            room = await host.Rooms.GetAsync(owner, room.Room.RoomId, default);
+            Check(calls == 0 && room.State.StateReason == PeerReasons.DispatchDenied &&
+                room.Events.Single(e => e.Kind == PeerEventKind.Settled) is { Status: TurnStatus.Denied } settled && settled.Reason == reason &&
+                (await View(room.Room.RoomId)).GetProperty("refusal").GetString() == reason, $"alpha shows why a turn was refused ({reason})");
+            if (logged is not null)
+                Check(string.Join(' ', app.Services.GetRequiredService<SqlitePolicyDecisionLog>().Read().Select(r => $"{r.Outcome}:{r.Reason}")) == logged,
+                    $"alpha the decision log does not explain a refusal by the host itself ({(logged.Length == 0 ? "no row" : logged)})");
+            else if (reason != RecordedPolicyEngine.Unrecorded)
+                Check(app.Services.GetRequiredService<SqlitePolicyDecisionLog>().Read() is [{ Kind: PolicyDecisionKind.Turn, Outcome: PolicyOutcome.Denied } row] &&
+                    row.Reason == reason && row.TurnId == turnId && row.RoomId == room.Room.RoomId && row.PolicyVersion == "host.alpha.fixture",
+                    "alpha the same refusal is in the decision log");
+        }
+        finally { Directory.Delete(data, true); }
+    }
+
     static async Task CheckPostReservationAsync()
     {
         using var registryDb = new SqliteConnection("Data Source=:memory:");
@@ -284,7 +352,8 @@ internal static class AlphaHostChecks
             new(2, 5, 45, 60, 65536), Classification.NonSensitive, "host.alpha.fixture",
             SyntheticTurnAuthority.RegistryWatermark(registry, owner), SyntheticTurnAuthority.Capabilities);
         var usage = new UsageLedger(usageDb);
-        var authority = new SyntheticTurnAuthority(owner, spec, registry, usage, selected, new InMemoryGrantAuthority(),
+        using var decisions = new PolicyDecisionChecks.Fixture();
+        var authority = new SyntheticTurnAuthority(owner, spec, registry, usage, selected, new InMemoryGrantAuthority(), decisions.Log,
             clock.GetUtcNow().AddMinutes(1), clock);
         const long version = 5;
         long currentVersion = version;
@@ -552,7 +621,7 @@ internal static class AlphaHostChecks
         string data = Integration.PrivateDirectory();
         try
         {
-            foreach (var name in new[] { "alpha-registry.sqlite", "alpha-usage.sqlite" })
+            foreach (var name in new[] { "alpha-registry.sqlite", "alpha-usage.sqlite", HostPolicy.DecisionFile })
             {
                 // Use a side file so SQLite cannot mistake the fixture bytes for a corrupt database
                 // and pass the permission assertion for the wrong reason.
@@ -730,6 +799,52 @@ internal static class AlphaHostChecks
             }
         }
         finally { Directory.Delete(data, true); }
+    }
+
+    // #174/#177: the real host on loopback with disposable certificates and synthetic agents, for a person at a browser or,
+    // given alpha-host-browser.cjs, for that suite: it runs its journey, then reopens the rooms after a host restart.
+    internal static async Task ServeAsync(X509Certificate2 server, X509Certificate2 peer, string? suite)
+    {
+        string root = Integration.PrivateDirectory();
+        try
+        {
+            using var reservation = new TcpListener(IPAddress.Loopback, 0);
+            reservation.Start();
+            int port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+            reservation.Stop();
+            string pfx = Path.Combine(root, "operator.pfx");
+            File.WriteAllBytes(pfx, peer.Export(X509ContentType.Pfx));
+            // Fixture turns finish at once. A long first turn lets the operator steer and pause a room before its revision moves,
+            // and the later turns are slow enough to see it running after Resume.
+            var begun = new HashSet<Guid>();
+            var hooks = new AlphaHostHooks(a => new Observer(a, async (request, ct) =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(begun.Add(request.RoomId) ? 30 : 2), ct);
+                return await a.InvokeAsync(request, ct);
+            }));
+            foreach (string? phase in suite is null ? new string?[] { null } : ["journey", "reopen"])
+            {
+                await using var app = await RoomsPilot.BuildAsync(Options(server, peer, port), server, Path.Combine(root, "data"), alphaHooks: hooks);
+                await app.StartAsync();
+                if (phase is null)
+                {
+                    Console.WriteLine($"Synthetic host: https://127.0.0.1:{port}/collaboration/");
+                    Console.WriteLine($"Operator certificate, no password: {pfx}");
+                    Console.WriteLine("Ctrl+C stops the host and deletes its rooms and certificate.");
+                    await app.WaitForShutdownAsync();
+                    continue;
+                }
+                var start = new ProcessStartInfo("node", [suite!]) { UseShellExecute = false };
+                foreach (var (name, value) in new[] { ("ALPHA_HOST", $"https://127.0.0.1:{port}"), ("ALPHA_CLIENT_PFX", pfx),
+                    ("ALPHA_STATE", Path.Combine(root, "rooms.json")), ("ALPHA_PHASE", phase), ("ALPHA_CONTROLS", "1") })
+                    start.Environment[name] = value;
+                using var browser = Process.Start(start)!;
+                await browser.WaitForExitAsync();
+                Check(browser.ExitCode == 0, "alpha dashboard " + phase + " in a browser against the real host");
+                await app.StopAsync();
+            }
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);

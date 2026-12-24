@@ -90,6 +90,7 @@ internal static class OllamaTurnChecks
         SqliteConnection policyDb = null!, usageDb = null!;
         SqliteGrantAuthority grants = null!;
         FixturePolicyService policy = null!;
+        readonly PolicyDecisionChecks.Fixture decisions = new();
         UsageLedger usage = null!;
         Room room;
 
@@ -227,7 +228,7 @@ internal static class OllamaTurnChecks
             return Task.FromResult(Evidence(new(Line, Daemon, Isolation, "1", [BrokerSid], [], [], Model, License)));
         }
 
-        internal OllamaTurnAdmission Admission() => new(rooms, policy.Engine, usage, records, coordinator, operatorCaller.ActorId, Turn,
+        internal OllamaTurnAdmission Admission() => new(rooms, new RecordedPolicyEngine(policy.Engine, decisions.Log, Clock), usage, records, coordinator, operatorCaller.ActorId, Turn,
             new("fixture.local", 1, [PolicyCapabilities.NetworkEgress]), [PolicyCapabilities.NetworkEgress], Enabled, Clock);
         OllamaBroker? Broker => HasBroker ? OpenDaemon : null;
         internal OllamaTurnAuthority Authority() => new(Admission(), Broker, Turn, Clock);
@@ -250,6 +251,7 @@ internal static class OllamaTurnChecks
         public void Dispose()
         {
             CloseStores();
+            decisions.Dispose();
             Directory.Delete(root, true);
             Directory.Delete(records, true);
         }

@@ -401,13 +401,14 @@ internal static class SavedSessionChecks
     static async Task Endings(Caller owner, SyntheticDispatchContext room)
     {
         var seat = room.Spec.Seats[0];
+        using var decisions = new PolicyDecisionChecks.Fixture();
         foreach (bool recovers in new[] { true, false })
         {
             string folder = Integration.PrivateDirectory();
             try
             {
                 var saved = new SyntheticSavedSessions(folder, owner, room.Spec, room.Enrollments[seat.AgentId].Approved, seat.ExpectedEnrollmentRevision,
-                    DateTimeOffset.UtcNow.AddMinutes(5), TimeProvider.System);
+                    decisions.Log, DateTimeOffset.UtcNow.AddMinutes(5), TimeProvider.System);
                 await saved.Seat(new Watched(null!, _ => new(TurnStatus.Success, "answer", null, null, []))).InvokeAsync(new(room.Spec.RoomId, Guid.NewGuid(), seat.AgentId, 1,
                     TurnPurpose.InitialAssessment, RoomMode.Roundtable, "Planner", new([], false, null), DateTimeOffset.UtcNow.AddMinutes(1), [Capability.StructuredResponse]), default);
                 string conversation;
@@ -433,8 +434,9 @@ internal static class SavedSessionChecks
         var seat = room.Spec.Seats[0];
         var registration = room.Enrollments[seat.AgentId].Approved;
         var now = DateTimeOffset.UtcNow;
+        using var decisions = new PolicyDecisionChecks.Fixture();
         SyntheticSavedSessions Open(Caller caller, AgentRegistration agent, TimeSpan life) =>
-            new(folder, caller, room.Spec, agent, seat.ExpectedEnrollmentRevision, now + life, TimeProvider.System);
+            new(folder, caller, room.Spec, agent, seat.ExpectedEnrollmentRevision, decisions.Log, now + life, TimeProvider.System);
         var binding = new SessionBinding(registration.ProviderId, SyntheticSavedSessions.Account, seat.AgentId, room.Spec.RoomId, "fixture.synthetic");
         var good = new ResumeAuthorization(binding, Guid.NewGuid(), new(Guid.NewGuid(), room.Spec.RoomId, seat.AgentId, 1, now.AddMinutes(5)));
         using (var saved = Open(owner, registration, TimeSpan.FromMinutes(5)))

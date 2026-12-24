@@ -119,6 +119,11 @@ public sealed class RoomChannel : IDisposable
                 TaskContinuationOptions.ExecuteSynchronously|TaskContinuationOptions.OnlyOnFaulted,TaskScheduler.Default);
     }
 
+    // The one message asked for, posted to the whole room and short enough for a phone. The local approval step uses the
+    // same rule, so an operator is never asked to approve what this bridge would refuse.
+    public static bool Showable(Message item,Guid room,long sequence)=>item.RoomId==room && item.Sequence==sequence &&
+        item.Visibility==Visibility.Room && item.RecipientIds.Length==0 && Encoding.UTF8.GetByteCount(item.Content)<=MaxTextBytes;
+
     static bool ValidAlias(string alias)=>alias.Length is >=1 and <=24 && alias[0] is >= 'a' and <= 'z' &&
         alias.All(c=>c is >= 'a' and <= 'z' or >= '0' and <= '9' or '-');
 
@@ -203,8 +208,7 @@ public sealed class RoomChannel : IDisposable
             long wanted=sequence!.Value;
             var page=await Track(rooms.MessagesAsync(actor,id,wanted-1,1,ct)).WaitAsync(ct);
             page.Validate();
-            if(page.Items is not [var item] || item.RoomId!=id || item.Sequence!=wanted || item.Visibility!=Visibility.Room ||
-               item.RecipientIds.Length!=0 || Encoding.UTF8.GetByteCount(item.Content)>MaxTextBytes ||
+            if(page.Items is not [var item] || !Showable(item,id,wanted) ||
                approveExport?.Invoke(destination,actor,item)!=true)return ChannelResult.Denied;
             text=item.Content;
         }

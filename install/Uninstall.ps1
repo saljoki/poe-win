@@ -97,10 +97,11 @@ try {
     # Last, because a process left running as a seat can hold a file in them open: the Rooms seat folders (their
     # tasks went with the list above; each is closed, then every file in it, links removed and never followed,
     # and the folder go; a file the host planted does not stop uninstall), then rooms-drill. A failure here
-    # comes after everything else is done, and names what is left.
+    # comes after everything else is done, and names what is left. The seats' usage holds in %ProgramData%\PoeWin and
+    # their seat-hold-* markers in the state folder stay, so a reinstall cannot clear one.
     $seatFailures = @()
     foreach ($folder in $seatFolders) { try { Remove-PoeRoomSeatDirectory $folder -Everything } catch { $seatFailures += $_.Exception.Message } }
     try { Remove-PoeRoomDrillFolder $drillFolder } catch { $seatFailures += $_.Exception.Message }
     if ($seatFailures.Count) { throw "Uninstall removed everything else. $($seatFailures -join ' ') If a seat holds it, sign the seat account out or end its processes, then run install\Uninstall.ps1 again." }
 } finally { $guard.Dispose() }
-Write-Output 'Tasks and worker removed. Ledger, dashboard, workspace and versioned binaries retained for operator inspection.'
+Write-Output 'Tasks and worker removed. Ledger, dashboard, workspace, seat usage holds and versioned binaries retained for operator inspection.'

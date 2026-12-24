@@ -52,7 +52,7 @@ public static class AntigravityEnrollmentCheck
         var findings = ImmutableArray.CreateBuilder<EnrollmentFinding>();
 
         findings.Add(pin is not null && pin.WellFormed()
-            ? new("client.pin", "pass", "antigravity.client-pinned", "reviewed pin " + pin.Version)
+            ? new("client.pin", "pass", "antigravity.client-pinned", $"reviewed pin {pin.Version} is compiled in; the installed file is not examined here")
             : new("client.pin", "fail", "antigravity.client-not-verified", "no reviewed pin; run the pin candidate and have it reviewed"));
 
         // The overnight profile rules, deny by default: no MCP, hooks, plugins, skills, rules, legacy settings, model
@@ -127,8 +127,9 @@ public static class AntigravityEnrollmentCheck
     }
 
     // The enrollment record to save in the protected operator directory, for review, from a report with no failures and the
-    // operator's own attestations. Returns null if anything failed, no pin is reviewed or an attestation is not the
-    // subscription value: the tool never writes a record that could not establish the route.
+    // operator's own attestations. Returns null if anything failed, no pin is reviewed, either review is not bound yet
+    // (containment would never match the record) or an attestation is not the subscription value: the tool never writes a
+    // record that could not establish the route.
     public static string? DraftRecord(AntigravityEnrollmentReport report, string plan, string loginMethod, string creditOverages, DateTimeOffset recordedUtc) =>
         DraftRecord(report, plan, loginMethod, creditOverages, recordedUtc, AntigravityClientPin.Pinned, AntigravityApprovals.Current);
 
@@ -138,7 +139,8 @@ public static class AntigravityEnrollmentCheck
         ArgumentNullException.ThrowIfNull(report);
         // Drafts only from a full check with no failure that passed against this very pin.
         if (!report.NoFailures || pin is null || !pin.WellFormed() || report.PinVersion != pin.Version ||
-            !report.Findings.Select(f => f.Item).Order(StringComparer.Ordinal).SequenceEqual(Items, StringComparer.Ordinal) || approvals.OwnerDecision is null || recordedUtc.Offset != TimeSpan.Zero ||
+            !report.Findings.Select(f => f.Item).Order(StringComparer.Ordinal).SequenceEqual(Items, StringComparer.Ordinal) ||
+            approvals.OwnerDecision is null || approvals.PolicyReview is null || approvals.RuntimeReview is null || recordedUtc.Offset != TimeSpan.Zero ||
             plan is not ("google-ai-pro" or "google-ai-ultra") || loginMethod != "google-account" || creditOverages != "never")
             return null;
         return JsonSerializer.Serialize(new AntigravityEnrollmentRecord(AntigravityEnrollmentRecord.Version, recordedUtc, approvals.OwnerDecision, plan,
