@@ -91,7 +91,7 @@ Before launch, `GrokLaunch.Prepare` checks three things in order:
 1. `initialize` with `protocolVersion` 1 and client capabilities that offer no file system and no terminal. Another protocol version is refused.
 2. `session/new` with the turn directory and **no MCP servers**. One fresh session per turn; its ID never leaves the transcript.
 3. **Model:** `session/new` must offer exactly one `model` config option. The client then selects the pinned model with `session/set_config_option` (`configId: "model"`), and the complete option list returned must report it as current. Otherwise the turn fails before any prompt is sent: `grok.setup.model-unverifiable` or `grok.setup.model-mismatch`. An earlier interactive `/model` observation is never relied on. [Session config options](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/15-agent-mode.md#session-config-options)
-4. `session/prompt` with the rendered room prompt as one text block. The answer is the concatenated `agent_message_chunk` text from `session/update` between the prompt and its answer. Text before or after that, such as a notice at the start, is dropped.
+4. `session/prompt` with the rendered room prompt as one text block. The answer is the concatenated `agent_message_chunk` text from `session/update` between the prompt and its answer. Text before or after that, such as a notice at the start, is dropped. So is text that arrives together with the last setup answer. ACP does not say which prompt a chunk belongs to, so a notice that is still on its way when the prompt is sent cannot be told from the answer.
 
 | Event | Outcome |
 | --- | --- |
@@ -115,8 +115,9 @@ Before launch, `GrokLaunch.Prepare` checks three things in order:
 | Host cancellation of an agent that has already gone | It cannot be asked, but what it had said is read. The row above applies, except that `cancelled` confirms nothing then: Unknown `grok.cancelled-unrequested`. If it said nothing more, the turn is Unknown `grok.no-result` |
 | Host cancellation when the answer to the prompt had already been read | The answer decides, as without a cancellation |
 | Host cancellation, or end of stream, after a tool or protocol violation | The violation's code is kept: Failed if the stop was confirmed or came before the prompt, Unknown otherwise. Never Cancelled. A usage limit that answers a setup call is still UsageLimited |
-| A tool or protocol violation before the prompt is sent | No prompt is sent. The turn is Failed with the violation's code, unless a setup call was answered with an error: that decides as above, so a usage limit still holds the seat |
-| A tool or protocol violation by an agent that has already gone, or that has not read what it was sent for 2 s | It cannot be refused or asked to stop, but the rest of what it said is still read and decides as above. An answer to the prompt leaves the turn Failed. A usage limit does not, and neither does `cancelled`, which nobody asked for: both are Unknown |
+| A tool or protocol violation before the prompt is sent | No prompt is sent. The client waits at most 2 s for the answer to its open setup call. The turn is Failed with the violation's code, also when that answer would have been refused by itself. Only an answer that is an error decides instead, as above, so a usage limit still holds the seat |
+| A tool or protocol violation by an agent that has already gone, or that reads nothing more | The client reads on without waiting for the agent to take its refusals, of which at most 16 wait at a time. The rest of what the agent said decides as above. An answer to the prompt leaves the turn Failed. A usage limit leaves it Unknown |
+| `cancelled` while the client's request to stop is still on its way to the agent | It counts as asked for once the request has been written. The client waits up to 2 s for that |
 
 ## Adapter (`GrokAdapter`)
 
@@ -291,7 +292,7 @@ Open a PR that sets `GrokClientPin.Pinned` to the candidate's `pinSource`, with 
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 457 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
+`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 479 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
 - the launch vector and environment, the handshake and setup refusals;
 - usage and stop reasons, permission and tool refusals, foreign sessions, Unknown after the prompt and cancellation;
 - the adapter gates and the usage-limit hold;

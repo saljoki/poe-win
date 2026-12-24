@@ -215,12 +215,12 @@ internal static class WindowsAttendedDrill
                 ", expected UsageLimited; until then the client " + (seen is null ? "never reported" : ran ? "was running" : "had not kept running"));
         }
 
-        // 3b. A scratch that stays in use leaves the cleanup unproven. The turn then is Unknown, and the step and its code go to the drill alone.
-        using (var plant = new Plant(stage, fixture, "hold"))
+        // 3b. A scratch that stays in use leaves the cleanup unproven. The turn then is Unknown and loses the answer that the client gave, as it
+        // does in 3c. The step and its code go to the drill alone.
+        using (var plant = new Plant(stage, fixture, "orphan"))
         {
             var steps = new List<SeatCleanup>();
-            using var cts = new CancellationTokenSource();
-            var running = new WindowsAttendedRunner(ordinaryTokenOnly: false, steps.Add).TurnAsync(Launch(AttendedLaunchKind.Turn, plant.Executable, digest, sid, input), cts.Token);
+            var running = new WindowsAttendedRunner(ordinaryTokenOnly: false, steps.Add).TurnAsync(Launch(AttendedLaunchKind.Turn, plant.Executable, digest, sid, input), default);
             var watch = Stopwatch.StartNew();
             Report? seen = null;
             while (seen is null && watch.Elapsed < TimeSpan.FromSeconds(60) && !running.IsCompleted)
@@ -230,10 +230,10 @@ internal static class WindowsAttendedDrill
             }
             if (seen is null) throw new InvalidDataException("attended drill: the client never reported its scratch");
             TurnResult result;
-            using (WindowsSeatDrill.HoldFolder(seen.Cwd)) { cts.Cancel(); result = await running; }
+            using (WindowsSeatDrill.HoldFolder(seen.Cwd)) result = await running;
             Require(result is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.cleanup_unverified", Answer: null } && steps is [{ Code: 32 }] &&
                 Exited(seen.Pid) && Exited(seen.Child) && Directory.Exists(seen.Cwd),
-                $"attended drill: a scratch that stays in use leaves the turn {result.Status} ({result.DiagnosticCode ?? "ok"}); reported: {string.Join("; ", steps.Select(s => $"{s.Step}, Win32 {s.Code}"))}");
+                $"attended drill: a scratch that stays in use leaves the turn {result.Status} ({result.DiagnosticCode ?? "ok"}), {(result.Answer is null ? "without" : "with")} the answer that the client gave; reported: {string.Join("; ", steps.Select(s => $"{s.Step}, Win32 {s.Code}"))}");
             Directory.Delete(seen.Cwd, true);
         }
 

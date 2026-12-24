@@ -49,13 +49,15 @@ internal static class FixedSeatProbe
         return await Observed(plan,async (observation,report)=>{
             using var prompt=JsonDocument.Parse(await Console.In.ReadToEndAsync());
             var role=prompt.RootElement.GetProperty("role").GetString();
-            if(role is not ("fixture-complete" or "fixture-hold" or "fixture-limit")) throw new InvalidDataException();
+            if(role is not (ContainedStandIn.Complete or ContainedStandIn.Orphan or ContainedStandIn.Hold or "fixture-limit")) throw new InvalidDataException();
             if ((mounted!=null)!=(observation.ToolMessage!=null)) throw new InvalidDataException();
             string? read=mounted==null ? null : await mounted.ReadAsync(observation.ToolMessage!.Value);
             // The usage limit is in the pipe before the drill hears of this client, and so before it stops the turn.
             if(role=="fixture-limit") Console.WriteLine(UsageLimit);
-            report(role!="fixture-complete");
-            if(role!="fixture-complete") {await Task.Delay(TimeSpan.FromMinutes(2)); return 11;}
+            report(role!=ContainedStandIn.Complete);
+            if(role is not (ContainedStandIn.Complete or ContainedStandIn.Orphan)) {await Task.Delay(TimeSpan.FromMinutes(2)); return 11;}
+            // This turn ends soon after this: first let the drill open both processes, and the folder.
+            if(role==ContainedStandIn.Orphan) await Task.Delay(TimeSpan.FromSeconds(2));
             if (mounted==null) Answer(family,toolCall:false);
             else foreach (string line in mounted.Transcript(read!)) Console.WriteLine(line);
             return 0;
@@ -210,6 +212,8 @@ internal static class FixedSeatProbe
             Active=limits.Basic.ActiveProcesses,ProcessBytes=(long)limits.ProcessBytes,JobBytes=(long)limits.JobBytes,
             Input=Convert.ToHexString(SHA256.HashData(input.ToArray())).ToLowerInvariant()})+"\n");
         if (limited || (child!=null && plan.Scenario=="hold") || (probe && plan.Scenario=="hang-probe")) { await Task.Delay(TimeSpan.FromMinutes(2)); return 11; }
+        // orphan: first let the drill open the folder.
+        if (child!=null) await Task.Delay(TimeSpan.FromSeconds(2));
         using var stdout=Console.OpenStandardOutput();
         if (plan.Scenario=="flood")
         {

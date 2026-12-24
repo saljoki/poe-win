@@ -208,17 +208,21 @@ foreach (var (call, named) in new[] { ("initialize", false), ("initialize", true
     Check(early.Result is { Status: TurnStatus.Failed, DiagnosticCode: "grok.foreign-session" }, $"an update {(named ? "for the coming session" : "that names no session")} before the answer to {call} fails the turn ({early.Result.DiagnosticCode ?? "ok"})");
 }
 // The room gets what the agent said to the prompt: nothing from before it, such as a notice at the start, and nothing from after its answer.
+foreach (string notice in new[] { "session/new", "session/set_config_option" })
 foreach (var (text, expected) in new (string?, TurnResult)[] { ("ok", new(TurnStatus.Success, "ok", null, null, [])), (null, new(TurnStatus.Failed, null, null, "grok.empty-answer", [])) })
 {
     int right = 0;
     for (int i = 0; i < 50; i++)
     {
         var (said, _) = await Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) switch {
-            "initialize" => L(Init(m["id"]!)), "session/new" => [string.Join("\n", L(New(m["id"]!), Chunk("Welcome, alice. ")))],
-            "session/prompt" => [string.Join("\n", L([.. text is null ? Array.Empty<JsonObject>() : [Chunk(text)], End(m["id"]!), .. Enumerable.Range(0, 40).Select(_ => Chunk("late"))]))], _ => [] }));
+            "initialize" => L(Init(m["id"]!)),
+            "session/new" => [string.Join("\n", L([New(m["id"]!), .. notice == "session/new" ? [Chunk("Welcome, alice. ")] : Array.Empty<JsonObject>()]))],
+            "session/set_config_option" => [string.Join("\n", L([Ok(m["id"]!, new JsonObject { ["configOptions"] = Options(TestModel) }),
+                .. notice != "session/new" ? [Chunk("Model set for alice. ")] : Array.Empty<JsonObject>()]))],
+            "session/prompt" => [string.Join("\n", L([.. text is null ? Array.Empty<JsonObject>() : [Chunk(text)], End(m["id"]!), .. Enumerable.Range(0, 40).Select(_ => Chunk("late"))]))], _ => [] }), autoModel: false);
         if ((said.Status, said.Answer, said.DiagnosticCode) == (expected.Status, expected.Answer, expected.DiagnosticCode)) right++;
     }
-    Check(right == 50, $"text before the prompt and after its answer is no part of the answer: {expected.DiagnosticCode ?? "the answer alone"} ({right} of 50)");
+    Check(right == 50, $"text right behind the answer to {notice} and behind the answer to the prompt is no part of the answer: {expected.DiagnosticCode ?? "the answer alone"} ({right} of 50)");
 }
 // Only that answer names the session, and only a usable name counts.
 {
@@ -565,24 +569,112 @@ foreach (var (call, shape, member) in new[] {
     Check(bad == 0, "a tool call right behind the last setup answer: the prompt is never sent after session/cancel, and the turn fails cleanly");
 }
 
-// An agent that stops reading its input cannot hold the client: neither the refusal nor the request to stop is waited for long.
+// An agent that reads its input late or no more. What it is sent waits for it, and nothing it says does: neither its answers nor its limit.
 {
-    var toAgent = new PipeStream(); var fromAgent = new PipeStream();
-    var full = new TaskCompletionSource();
-    toAgent.Writing = line =>
+    // The agent answers inside the write, in one write of its own. Once it sets Full, nothing more reaches it until that ends.
+    async Task<(TurnResult? Result, List<string> Read, double Seconds)> Slow(Func<JsonObject, PipeStream, IEnumerable<JsonObject>> agent, CancellationToken stop = default)
     {
-        var m = JsonNode.Parse(line)!.AsObject();
-        foreach (string reply in M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
-            "session/set_config_option" => L(Ok(m["id"]!, new JsonObject { ["configOptions"] = Options(TestModel) })), "session/prompt" => L(FileRequest()), _ => [] })
-            fromAgent.Feed(Encoding.UTF8.GetBytes(reply + "\n"));
-        if (M(m) == "session/prompt") toAgent.Full = full.Task;
-    };
-    var took = System.Diagnostics.Stopwatch.StartNew();
-    var turn = GrokAcp.RunAsync(toAgent, fromAgent, "/tmp/turn", "the room prompt", TestModel, default);
-    bool ended = await Task.WhenAny(turn, Task.Delay(TimeSpan.FromSeconds(15))) == turn;
-    full.TrySetResult(); fromAgent.Complete();
-    var result = await turn;
-    Check(ended && result is { Status: TurnStatus.Unknown, DiagnosticCode: GrokAcp.ToolCall }, $"a forbidden request from an agent that no longer reads ends the turn within seconds ({result.DiagnosticCode}, {took.Elapsed.TotalSeconds:0} s)");
+        var toAgent = new PipeStream(); var fromAgent = new PipeStream();
+        var read = new List<string>();
+        toAgent.Writing = line =>
+        {
+            var m = JsonNode.Parse(line)!.AsObject();
+            lock (read) read.Add((string?)m["method"] ?? "");
+            string said = string.Concat(L([.. agent(m, toAgent)]).Select(l => l + "\n"));
+            if (said.Length > 0) fromAgent.Feed(Encoding.UTF8.GetBytes(said));
+        };
+        var took = System.Diagnostics.Stopwatch.StartNew();
+        var turn = GrokAcp.RunAsync(toAgent, fromAgent, "/tmp/turn", "the room prompt", TestModel, stop);
+        bool ended = await Task.WhenAny(turn, Task.Delay(TimeSpan.FromSeconds(12))) == turn;
+        double seconds = took.Elapsed.TotalSeconds;
+        fromAgent.Complete();
+        var result = ended ? await turn : null;
+        return (result, read, seconds);
+    }
+    IEnumerable<JsonObject> Usual(JsonObject m) => M(m) switch { "initialize" => [Init(m["id"]!)], "session/new" => [New(m["id"]!)],
+        "session/set_config_option" => [Ok(m["id"]!, new JsonObject { ["configOptions"] = Options(TestModel) })], "session/prompt" => [Chunk("ok"), End(m["id"]!)], _ => [] };
+    var never = new TaskCompletionSource().Task;
+    string Told((TurnResult? Result, List<string> Read, double Seconds) t) => $"{t.Result?.Status.ToString() ?? "still running"}, {t.Result?.DiagnosticCode ?? "ok"}, {t.Seconds:0.0} s";
+
+    var full = await Slow((m, pipe) => { if (M(m) != "session/prompt") return Usual(m); pipe.Full = never; return [FileRequest()]; });
+    Check(full.Result is { Status: TurnStatus.Unknown, DiagnosticCode: GrokAcp.ToolCall } && full.Seconds < 8, $"a forbidden request in the turn from an agent that reads no more ends it within seconds ({Told(full)})");
+    foreach (string call in new[] { "initialize", "session/new", "session/set_config_option" })
+    {
+        var setup = await Slow((m, pipe) => { if (M(m) != call) return Usual(m); pipe.Full = never; return [FileRequest(), .. Usual(m)]; });
+        Check(setup.Result is { Status: TurnStatus.Failed, DiagnosticCode: GrokAcp.ToolCall } && setup.Seconds < 5 && !setup.Read.Contains("session/prompt"),
+            $"a forbidden request beside the answer to {call} from an agent that reads no more fails the turn within seconds, before any prompt ({Told(setup)})");
+        var silent = await Slow((m, _) => M(m) == call ? [ToolCallUpdate()] : Usual(m));
+        Check(silent.Result is { Status: TurnStatus.Failed } && silent.Result.DiagnosticCode == (call == "session/set_config_option" ? GrokAcp.ToolCall : "grok.foreign-session") && silent.Seconds < 5,
+            $"an agent that breaks the rules in place of answering {call} is not waited for ({Told(silent)})");
+        using var halt = new CancellationTokenSource();
+        var limited = await Slow((m, pipe) => { if (M(m) != call) return Usual(m); pipe.Full = never; halt.Cancel(); return [FileRequest(), Err(m["id"]!, "You have reached your weekly usage limit")]; }, halt.Token);
+        Check(limited.Result is { Status: TurnStatus.UsageLimited }, $"a usage limit behind a forbidden request during {call} is kept through a stop, also when the agent reads no more ({Told(limited)})");
+    }
+    // The prompt is still on its way when the stop comes. The agent then reads both, and confirms.
+    using var late = new CancellationTokenSource();
+    JsonNode? asked = null;
+    var confirmed = await Slow((m, pipe) =>
+    {
+        if (M(m) == "session/prompt") asked = m["id"]!.DeepClone();
+        if (M(m) == "session/set_config_option") { pipe.Full = Task.Delay(3000); late.CancelAfter(300); }
+        return M(m) switch { "session/prompt" => [], "session/cancel" => [End(asked!, "cancelled")], _ => Usual(m) };
+    }, late.Token);
+    Check(confirmed.Result is { Status: TurnStatus.Cancelled, DiagnosticCode: null } && confirmed.Read[^1] == "session/cancel",
+        $"an agent that reads the prompt and the request to stop three seconds late, and then confirms, is Cancelled ({Told(confirmed)})");
+    // The message before the prompt has reached the agent, but its write has not ended when the stop comes.
+    using var early = new CancellationTokenSource();
+    var ends = new TaskCompletionSource();
+    var withdrawn = await Slow((m, pipe) => { if (M(m) == "session/set_config_option") { pipe.Ends = ends.Task; early.CancelAfter(300); } return Usual(m); }, early.Token);
+    ends.SetResult(); await Task.Delay(200);
+    lock (withdrawn.Read) Check(withdrawn.Result is { Status: TurnStatus.Cancelled, DiagnosticCode: null } && withdrawn.Seconds < 8 && !withdrawn.Read.Contains("session/prompt"),
+        $"a stop while the prompt still waits to be written is Cancelled, and the prompt is not sent afterwards either ({Told(withdrawn)})");
+    // An agent that asks for more and more and reads nothing. What it is owed does not pile up.
+    var greedy = await Slow((m, pipe) => { if (M(m) != "session/prompt") return Usual(m); pipe.Full = Task.Delay(1000); return Enumerable.Range(0, 500).Select(_ => FileRequest()); });
+    int refusals; lock (greedy.Read) refusals = greedy.Read.Count(m => m == "");
+    Check(greedy.Result is { Status: TurnStatus.Unknown, DiagnosticCode: GrokAcp.ToolCall } && refusals is > 0 and <= 16, $"of 500 requests by an agent that reads none of the answers, {refusals} are answered ({Told(greedy)})");
+}
+// What has arrived is read at once, however it falls into the client's 4096-byte reads.
+{
+    // One turn whose answer to method is exactly these bytes, in one write. Null if it is still running after five seconds.
+    async Task<TurnResult?> Sent(string method, Func<JsonObject, byte[]> bytes)
+    {
+        var toAgent = new PipeStream(); var fromAgent = new PipeStream();
+        toAgent.Writing = line =>
+        {
+            var m = JsonNode.Parse(line)!.AsObject();
+            JsonObject? usual = M(m) switch { "initialize" => Init(m["id"]!), "session/new" => New(m["id"]!), "session/set_config_option" => Ok(m["id"]!, new JsonObject { ["configOptions"] = Options(TestModel) }), _ => null };
+            if (M(m) == method) fromAgent.Feed(bytes(m)); else if (usual is not null) fromAgent.Feed(Encoding.UTF8.GetBytes(L(usual).Single() + "\n"));
+        };
+        var turn = GrokAcp.RunAsync(toAgent, fromAgent, "/tmp/turn", "the room prompt", TestModel, default);
+        bool ended = await Task.WhenAny(turn, Task.Delay(TimeSpan.FromSeconds(5))) == turn;
+        fromAgent.Complete();
+        var result = await turn;
+        return ended ? result : null;
+    }
+    byte[] Said(JsonNode id, string text) => Encoding.UTF8.GetBytes(string.Concat(new[] { Chunk(text), End(id) }.Select(m => m.ToJsonString(new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }) + "\n")));
+    foreach (int size in new[] { 4095, 4096, 4097, 8192 })
+    {
+        string text = ""; int length = 0;
+        var result = await Sent("session/prompt", m =>
+        {
+            int left = size - Said(m["id"]!, "").Length;
+            text = new string('\u00e4', left / 2) + new string('a', left % 2);
+            var bytes = Said(m["id"]!, text); length = bytes.Length;
+            return bytes;
+        });
+        Check(length == size && result is { Status: TurnStatus.Success } && result.Answer == text, $"an answer with two-byte letters that ends after {size} bytes is read at once ({result?.Status.ToString() ?? "still running"})");
+    }
+    foreach (string call in new[] { "initialize", "session/new", "session/set_config_option" })
+    {
+        var result = await Sent(call, m => [.. Encoding.UTF8.GetBytes(L(Err(m["id"]!, "You have reached your weekly usage limit")).Single() + "\n"), 0xFF, (byte)'\n']);
+        Check(result is { Status: TurnStatus.UsageLimited }, $"a usage limit that answers {call} is kept when what follows in the same read is no text ({result?.Status}, {result?.DiagnosticCode})");
+    }
+}
+// The rules were broken before the setup failed for another reason. That comes first.
+{
+    var (mismatch, _) = await Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) switch { "initialize" => L(Init(m["id"]!)), "session/new" => L(New(m["id"]!)),
+        "session/set_config_option" => L(ToolCallUpdate(), Ok(m["id"]!, new JsonObject { ["configOptions"] = Options("another-model") })), _ => [] }), autoModel: false);
+    Check(mismatch is { Status: TurnStatus.Failed, DiagnosticCode: GrokAcp.ToolCall }, $"a tool call before a setup answer with another model is what the turn reports ({mismatch.DiagnosticCode})");
 }
 
 // B2: the 16 KiB bound is Amendment 1's canonical JSON-escaped size (what TurnResult.Validate checks), not raw UTF-8.
@@ -931,7 +1023,9 @@ sealed class PipeStream : Stream
     byte[] current = []; int offset;
     // Sees each write first, and may refuse it.
     public Action<string>? Writing;
-    // Once set, the other end reads no more: a write takes until this ends.
+    // Once set, a write that has arrived ends only with this.
+    public Task? Ends;
+    // Once set, the other end reads no more until this ends.
     public Task? Full;
     public void Feed(byte[] data) => chunks.Writer.TryWrite(data);
     public void Complete() => chunks.Writer.TryComplete();
@@ -956,9 +1050,10 @@ sealed class PipeStream : Stream
     public override void Write(byte[] buffer, int o, int count) => Feed(buffer.AsSpan(o, count).ToArray());
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        if (Full is { } full) return new(full);
-        Writing?.Invoke(Encoding.UTF8.GetString(buffer.Span)); Feed(buffer.ToArray()); return ValueTask.CompletedTask;
+        if (Full is { IsCompleted: false } full) return Later(full, buffer.ToArray());
+        Writing?.Invoke(Encoding.UTF8.GetString(buffer.Span)); Feed(buffer.ToArray()); return Ends is { } ends ? new(ends) : ValueTask.CompletedTask;
     }
+    async ValueTask Later(Task full, byte[] line) { await full; Writing?.Invoke(Encoding.UTF8.GetString(line)); Feed(line); }
     public override long Seek(long o, SeekOrigin origin) => throw new NotSupportedException();
     public override void SetLength(long value) => throw new NotSupportedException();
 }
