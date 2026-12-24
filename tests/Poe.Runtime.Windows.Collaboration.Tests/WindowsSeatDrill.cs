@@ -560,7 +560,7 @@ internal static class WindowsSeatDrill
             if(!ready.IsCompletedSuccessfully && execution.IsCompleted)
             {
                 var missing=await execution;
-                throw new InvalidDataException($"{seat.Name}/{mode}: no attested fixture report ({missing.Status}/{missing.DiagnosticCode}); worker exited={worker?.HasExited}.");
+                throw new InvalidDataException($"{seat.Name}/{mode}: no attested fixture report ({missing.Status}/{missing.DiagnosticCode}); worker exited={worker?.HasExited}{await CleanupReport(new byte[MetricsFrame])}");
             }
             phase="child observation";
             await ready;
