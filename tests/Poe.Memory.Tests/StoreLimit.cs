@@ -14,14 +14,14 @@ internal static class StoreLimit
     static int sources;
 
     // Leaves this many bytes below the limit, or goes over it by as many when the number is negative.
-    static void Fill(MemoryFixture memory,long spare,int retain=20)
+    static void Fill(MemoryFixture memory,long spare,int retain=20,string project="alpha",string room="room-1")
     {
         Raw(memory.PathToDb,run=>
         {
             long bytes=ProjectMemory.MaxStoredTextBytes-(long)run("SELECT coalesce(sum(length(CAST(body AS BLOB))),0) FROM notes")!-spare;
             run($"""
                 INSERT INTO notes(id,project,version,kind,body,source,origin,revision,clearance,provider,shared,valid,retain,sourceAuthor,promotedBy,promotion)
-                VALUES('{Large}','{Id("alpha")}',1,0,substr(hex(zeroblob({bytes/2+1})),1,{bytes}),'{Id("large source")}','{Id("room-1")}',1,1,'{Id("mock-a")}',0,2,{retain},'{Id("alice")}','{Id("owner")}',0)
+                VALUES('{Large}','{Id(project)}',1,0,substr(hex(zeroblob({bytes/2+1})),1,{bytes}),'{Id("large source")}','{Id(room)}',1,1,'{Id("mock-a")}',0,2,{retain},'{Id("alice")}','{Id("owner")}',0)
                 """);
         });
     }
@@ -29,7 +29,7 @@ internal static class StoreLimit
     static long Stored(MemoryFixture memory)
     {
         long total=0;
-        Raw(memory.PathToDb,run=>total=(long)run("SELECT sum(length(CAST(body AS BLOB))) FROM notes")!);
+        Raw(memory.PathToDb,run=>total=(long)run("SELECT coalesce(sum(length(CAST(body AS BLOB))),0) FROM notes")!);
         return total;
     }
 
@@ -100,22 +100,24 @@ internal static class StoreLimit
         var owner=memory.Register(new("alpha","room-1","owner","",2,true));
         var kept=Approve(memory,owner,"cedar survey evidence"); var due=Approve(memory,owner,"birch",retain:3);
         check(Try(memory,owner,kept) is null && Try(memory,owner,due) is null,"store limit: two short notes are stored");
-        memory.Close(); Fill(memory,-1000); memory.Reopen();
+        // The limit is for the whole store, so the large note belongs to another project.
+        memory.Close(); Fill(memory,-1000,project:"beta",room:"room-2"); memory.Reopen();
         owner=memory.Register(new("alpha","room-1","owner","",2,true));
+        var otherOwner=memory.Register(new("beta","room-2","owner","",2,true));
         var agent=memory.Register(new("alpha","room-1","alice","mock-a",1));
         memory.Observe(new Source("limit source "+(sources-2),"alpha","room-1",1,kept.Note.Excerpt,SourceChannel.Visible,1,AllowProjectSharing:true));
         Exception? Put(string text,Guid? note=null,long expected=0) => Try(memory,owner,Approve(memory,owner,text,note,expected));
 
         check(Stored(memory)==ProjectMemory.MaxStoredTextBytes+1000 && Wire.Decode<Packet>(memory.Service.Context(agent,"cedar",65536)).Items.Single().Text==kept.Note.Excerpt,
             "store limit: a store over the limit opens with every note and can be read");
-        check(Full(Put("x")),"store limit: a store over the limit refuses a new note");
+        check(Full(Put("x")),"store limit: a store over the limit refuses a new note, also when the text belongs to another project");
         check(Full(Put(kept.Note.Excerpt+"!",kept.Note.Note,1)),"store limit: a store over the limit refuses a longer replacement");
         check(Put(kept.Note.Excerpt.ToUpperInvariant(),kept.Note.Note,1) is null && Put("cedar",kept.Note.Note,2) is null && Stored(memory)>ProjectMemory.MaxStoredTextBytes,
             "store limit: a store over the limit accepts replacements that are no longer than the note, also when it stays over");
         memory.Today=3; memory.Service.Expire();
         check(Stored(memory)==ProjectMemory.MaxStoredTextBytes+1000-5-(kept.Note.Excerpt.Length-5),"store limit: a store over the limit removes a note on its retention day");
-        memory.Service.Delete(owner,kept.Note.Note,3); memory.Service.Delete(owner,Large,1);
-        check(memory.Service.Export(owner).Length==0 && Put("x") is null,"store limit: a store over the limit accepts deletions, and then a new note");
+        memory.Service.Delete(owner,kept.Note.Note,3); memory.Service.Delete(otherOwner,Large,1);
+        check(Stored(memory)==0 && Put("x") is null,"store limit: a store over the limit accepts deletions, and then a new note");
     }
 
     static void Overdue(Action<bool,string> check)
