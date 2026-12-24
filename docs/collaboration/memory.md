@@ -51,9 +51,22 @@ A program that keeps reading the content file does more than put off a wipe. Eve
 
 A promotion can fail after SQLite has begun to write it. It is rolled back, but the refused text can stay in a free page that the change had reused. SQLite writes nothing before the commit (`cache_spill` is off), and the host reserves its checkpoint just before that. So the host finds the abandoned change at its next start and then owes a wipe. A standalone `ProjectMemory` has no checkpoint to tell it, so that text stays until its next wipe.
 
-A wipe holds the host lock, so a recall that arrives meanwhile waits for it. Its cost grows with the notes that are left, and the store has no size limit. One Linux run took about 0.06 seconds with 1,000 notes of 1,000 bytes, 0.2 seconds with 1,000 of 3,000 bytes and 5 seconds with 10,000 of 8,000 bytes. A new note costs no wipe. `VACUUM` needs free disk space of about twice the file size. It builds its copy in memory (`temp_store=MEMORY`), so it needs about the file size in memory too, and no note goes to a temporary file.
+A wipe holds the host lock, so a recall that arrives meanwhile waits for it. Its cost grows with the notes that are left, up to the [size limit](#size-limit). One Linux run took about 0.06 seconds with 1,000 notes of 1,000 bytes and 0.2 seconds with 1,000 of 3,000 bytes. At the limit, with a file of 170 to 190 MB, four runs took between 4 and 8 seconds. A new note costs no wipe. `VACUUM` needs free disk space of about twice the file size. It builds its copy in memory (`temp_store=MEMORY`), so it needs about the file size in memory too, and no note goes to a temporary file.
 
 The control file holds no note text and is not rewritten. A wipe does not reach the deleted rollback journal, backups, snapshots or an SSD’s own spare blocks.
+
+### Size limit
+
+The store holds at most 64 MB of note text: 67,108,864 bytes of UTF-8, counted over all projects (`ProjectMemory.MaxStoredTextBytes`). A wipe writes the whole file again while recalls wait, and the limit bounds that wait. The file is larger than the text, because the search index keeps a second copy of it.
+
+- A note that would take the total over the limit is refused with `MemoryFullException`: “Project memory is full. Delete notes to make room.” A refused grant and a stale revision keep their own errors and are reported first, because deleting notes would not help them.
+- A replacement that is no longer than the note it replaces is always accepted. A longer one has to fit.
+- Deletion, expiry, retirement and withdrawal are never refused for size. A store that an earlier build filled beyond the limit still opens and can be read, and nothing is deleted to make it fit.
+- A note past its retention day counts until a sweep removes it, because its text is still in the file. The host sweeps before the first operation of a day.
+
+The refusal comes before the host reserves a checkpoint. It writes nothing to either file, owes no wipe and does not stop the host. The approval stays usable until it expires, as after a stale revision, so the operator can delete notes and promote the same note again.
+
+The total is not stored. Each promotion adds up the notes in its own transaction, under the write lock, so an earlier build that changes the file cannot make it wrong. At the limit a promotion took about 0.05 seconds in the same runs, a third to a half of it for this sum, and about a second when the file was not in memory yet.
 
 ### Checks
 

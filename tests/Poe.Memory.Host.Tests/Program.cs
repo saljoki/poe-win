@@ -26,6 +26,7 @@ ControlGuardChecks.Run(Check);
 LiveReaderChecks.Run(Check);
 RetentionLifecycle.Run(Check);
 ClearedFiles.Run(Check);
+FullStore.Run(Check);
 PendingRecovery.Run(Check);
 AuthorityChecks.Run(Check);
 FreshnessChecks.Run(Check);
