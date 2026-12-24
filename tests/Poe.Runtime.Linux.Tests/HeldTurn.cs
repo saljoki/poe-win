@@ -14,6 +14,10 @@ internal static class HeldTurn
 {
     const string DropIn = "/run/systemd/system/poe-rooms-turn-.service.d";
     const string Throttle = "5000 100000"; // CPUQuota=5%
+    // Under QEMU software emulation the 5% CPU fixture can take longer than 45 s to start.
+    // Its deadline must leave time to observe the frozen tree even at the setup limit.
+    static readonly TimeSpan PinTimeout = TimeSpan.FromSeconds(120);
+    static readonly TimeSpan DeadlineBudget = PinTimeout + TimeSpan.FromSeconds(15);
     const string ClientDirectory = "/var/tmp/poe-rooms-drill-client";
     const string Slice = "/sys/fs/cgroup/system.slice";
 
@@ -172,13 +176,15 @@ internal static class HeldTurn
             {
                 var before = Existing();
                 using var running = Start(client, uid, gid, mode);
-                var held = await WaitPinnedAndFreeze(before, running.Outcome, TimeSpan.FromSeconds(120), running.Errors);
+                var held = await WaitPinnedAndFreeze(before, running.Outcome, PinTimeout, running.Errors);
                 var timer = Stopwatch.StartNew();
                 if (mode == "cancel") running.Cancel();
                 if (mode == "stop")
                     Check(Run("/usr/bin/systemctl", "stop", "poe-rooms-launcher.service").StartsWith("0:", StringComparison.Ordinal),
                         "installed launcher stops while its turn is held");
-                var (status, code) = Parse(await running.Outcome.WaitAsync(TimeSpan.FromSeconds(90)));
+                // A fast start can leave nearly the entire deadline ahead of us. Allow settlement after it.
+                var wait = mode == "deadline" ? DeadlineBudget + TimeSpan.FromSeconds(30) : TimeSpan.FromSeconds(90);
+                var (status, code) = Parse(await running.Outcome.WaitAsync(wait));
                 var expected = mode == "deadline" ? (TurnStatus.TimedOut, "runtime.deadline") : (TurnStatus.Cancelled, "runtime.cancelled");
                 Check((status, code) == expected, "host LauncherClient receives the launcher's settled " + expected.Item1 + " after a " + mode +
                     " through the installed launcher (" + timer.Elapsed.TotalSeconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + " s)");
@@ -201,7 +207,7 @@ internal static class HeldTurn
         if (Posix.geteuid() == 0 || mode is not ("cancel" or "deadline" or "stop" or "plain")) return 2;
         var request = Request(Guid.NewGuid()) with {
             AgentId = LauncherProtocol.Registration.AgentId,
-            DeadlineUtc = DateTimeOffset.UtcNow + (mode == "deadline" ? TimeSpan.FromSeconds(45) : TimeSpan.FromMinutes(5)) };
+            DeadlineUtc = DateTimeOffset.UtcNow + (mode == "deadline" ? DeadlineBudget : TimeSpan.FromMinutes(5)) };
         using var cancel = new CancellationTokenSource();
         _ = Task.Run(async () => {
             while (await Console.In.ReadLineAsync() is { } line)
