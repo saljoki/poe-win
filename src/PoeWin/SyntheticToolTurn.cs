@@ -127,8 +127,5 @@ internal sealed class SyntheticToolTurn
             cancellation.ThrowIfCancellationRequested();
             return Task.FromResult<Message?>(roomId == brief.RoomId && messageId == brief.MessageId ? brief : null);
         }
-
-        public Task<RoomEvidence?> EvidenceAsync(Guid roomId, Guid agentId, Guid evidenceId, CancellationToken cancellation) =>
-            Task.FromResult<RoomEvidence?>(null);
     }
 }
