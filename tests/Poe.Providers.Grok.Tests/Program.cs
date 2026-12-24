@@ -184,6 +184,39 @@ Check(fs.Sent.Any(x => x["id"]?.ToString() == "901" && x["error"]?["code"]?.GetV
     "a file-system request the client never offered is refused and fails the turn");
 var foreign = await Run(Script(m => L(Chunk("injected", "another-session"), Chunk("ok"), End(m["id"]!))));
 Check(foreign.Result is { Status: TurnStatus.Failed, DiagnosticCode: "grok.foreign-session" }, "an update for another session fails the turn");
+// ACP lets an agent list its commands as soon as a session exists. That line can be read before this client has seen the session's ID.
+JsonObject Commands(string session) => new() { ["jsonrpc"] = "2.0", ["method"] = "session/update", ["params"] = new JsonObject { ["sessionId"] = session,
+    ["update"] = new JsonObject { ["sessionUpdate"] = "available_commands_update", ["availableCommands"] = new JsonArray() } } };
+foreach (var (session, status, code, what) in new (string, TurnStatus, string?, string)[] {
+    (Sid, TurnStatus.Success, null, "belongs to the turn"), ("another-session", TurnStatus.Failed, "grok.foreign-session", "for another session fails the turn") })
+{
+    int right = 0;
+    for (int i = 0; i < 50; i++)
+    {
+        var behind = await Run((m, _) => Task.FromResult<IEnumerable<string>?>(M(m) switch {
+            "initialize" => L(Init(m["id"]!)), "session/new" => [string.Join("\n", L(New(m["id"]!), Commands(session)))], "session/prompt" => L(Chunk("ok"), End(m["id"]!)), _ => [] }));
+        if (behind.Result.Status == status && behind.Result.DiagnosticCode == code) right++;
+    }
+    Check(right == 50, $"an update right behind the answer that opens the session {what} ({right} of 50)");
+}
+// Only that answer names the session, and only a usable name counts.
+{
+    var toAgent = new PipeStream(); var fromAgent = new PipeStream();
+    var session = new GrokAcp.Session(toAgent, fromAgent);
+    int calls = 0;
+    async Task Answer(string method, string id)
+    {
+        var call = session.Call(method, new JsonObject(), default);
+        fromAgent.Feed(Encoding.UTF8.GetBytes(Ok(JsonValue.Create(++calls), new JsonObject { ["sessionId"] = id }).ToJsonString() + "\n"));
+        await call.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+    await Answer("initialize", "early"); string? early = session.SessionId;
+    await Answer("session/new", new string('x', 257)); string? unusable = session.SessionId;
+    await Answer("session/new", Sid); string? opened = session.SessionId;
+    await Answer("session/set_config_option", "later"); string? later = session.SessionId;
+    await session.DisposeAsync();
+    Check(early is null && unusable is null && opened == Sid && later == Sid, "only the answer to session/new names the session, and only with a usable ID");
+}
 
 // ---- After the prompt: anything unverified is Unknown ----
 Check((await Run(Script(m => ["{not json"]))).Result is { Status: TurnStatus.Unknown, DiagnosticCode: "grok.malformed" }, "malformed output after the prompt is Unknown");

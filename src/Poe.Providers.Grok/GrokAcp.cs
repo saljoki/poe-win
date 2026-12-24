@@ -67,8 +67,7 @@ public static class GrokAcp
 
             var created = await session.Call("session/new", new JsonObject { ["cwd"] = cwd, ["mcpServers"] = new JsonArray() }, cancellation);
             if (created.Error is { } newError) return Classify(newError, false);
-            if (created.SessionId is not { Length: > 0 and <= 256 } sessionId) return Stop(TurnStatus.Failed, "grok.setup.session");
-            session.SessionId = sessionId;
+            if (session.SessionId is not { } sessionId) return Stop(TurnStatus.Failed, "grok.setup.session");
 
             // The turn is bound to the reviewed model before any prompt: the model is selected explicitly through the
             // session's standard ACP config option, and the complete option list returned must report it as current.
@@ -189,6 +188,8 @@ public static class GrokAcp
         int nextId;
         // Why the reading ended, once it has. Nothing is answered after that.
         string? ended;
+        // The call that opens the session. Only its answer names it.
+        int opening;
         internal string? SessionId;
         internal readonly StringBuilder Answer = new();
         internal string? Violation;
@@ -226,6 +227,7 @@ public static class GrokAcp
             {
                 if (ended is { } code) throw new AcpStreamException(code);
                 id = ++nextId; waiting[id] = done;
+                if (method == "session/new") opening = id;
             }
             Prompted |= method == "session/prompt";
             await Write(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters });
@@ -314,7 +316,12 @@ public static class GrokAcp
                 // Decoded while the call still waits, so that an answer that cannot be decoded ends the turn like any other malformed line.
                 var reply = Reply.Decode(message);
                 TaskCompletionSource<Reply>? done;
-                lock (waiting) { waiting.Remove(id, out done); }
+                lock (waiting)
+                {
+                    waiting.Remove(id, out done);
+                    // Known before the next line is read: an update for the new session can be right behind.
+                    if (done is not null && id == opening && reply.SessionId is { Length: > 0 and <= 256 } sessionId) SessionId = sessionId;
+                }
                 if (done is null) throw new AcpStreamException("grok.malformed");
                 done.TrySetResult(reply);
                 return;
