@@ -18,6 +18,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-2025]
+        # collaboration: the Poe.Collaboration.* suites and the steps that use their builds. other: every other suite and step.
+        suites: [collaboration, other]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -30,39 +32,51 @@ jobs:
           dotnet-version: 10.0.x
       - name: Run frozen contract, component and integrated Rooms checks
         shell: pwsh
+        env:
+          SUITES: ${{ matrix.suites }}
         run: |
           dotnet --info
           foreach ($project in Get-ChildItem tests -Directory -Filter 'Poe.*.Tests' | Sort-Object Name) {
+            if (($project.Name -like 'Poe.Collaboration.*') -ne ($env:SUITES -ceq 'collaboration')) { continue }
             dotnet run --project $project.FullName -c Release
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
       - name: Review a staged Git change and reopen the recorded Roundtable
+        if: matrix.suites == 'collaboration'
         shell: pwsh
         run: ./tests/Desktop/GitRoom.ps1
       - name: Run collaboration mode strategies and turn-boundary checks
+        if: matrix.suites == 'collaboration'
         run: dotnet run --project tests/Poe.Collaboration.Engine.Tests/Modes/Poe.Collaboration.Engine.Modes.Tests.csproj -c Release
       - name: Run memory endpoint checks
+        if: matrix.suites == 'collaboration'
         run: dotnet run --project tests/Poe.Collaboration.Web.Tests/Features/Memory/Poe.Collaboration.Web.Memory.Tests.csproj -c Release
       - uses: actions/setup-node@v4
+        if: matrix.suites == 'collaboration'
         with:
           node-version: 22
       - name: Run Rooms, unified workspace and memory client tests
+        if: matrix.suites == 'collaboration'
         run: node --test tests/Poe.Collaboration.Web.Tests/rooms.test.mjs tests/Poe.Collaboration.Web.Tests/workspace.test.mjs tests/Poe.Collaboration.Web.Tests/Features/Memory/memory-ui.test.mjs
       - name: Verify the offline project memory genesis document
+        if: matrix.suites == 'other'
         shell: pwsh
         run: ./tests/Poe.Memory.Host.Tests/CheckpointDocument.ps1
       - name: Recover interrupted operator enrollment
+        if: matrix.suites == 'collaboration'
         run: dotnet run --project tests/Poe.Collaboration.Integration.Tests --no-build -c Release -- --enrollment-crash
       - name: Recover project memory across 150 interrupted writes
+        if: matrix.suites == 'other'
         run: dotnet run --project tests/Poe.Memory.Host.Tests --no-build -c Release -- --crash-stress
       - name: Reopen the Rooms store across a rollback and forward upgrade
+        if: matrix.suites == 'collaboration'
         shell: pwsh
         run: ./tests/RoomStoreRollback/Run.ps1
       - name: Run disposable Windows boundary checks
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.suites == 'other'
         run: dotnet run --project tests/Poe.Runtime.Windows.Collaboration.Tests --no-build -c Release -- --disposable-windows
       - name: Check that the drill's capture read never waits on an oplock
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.suites == 'other'
         shell: pwsh
         run: |
           ./tests/DrillCaptureOplock.ps1
@@ -70,7 +84,7 @@ jobs:
           powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./tests/DrillCaptureOplock.ps1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Check the Rooms seat enrolment rules
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.suites == 'other'
         shell: pwsh
         run: |
           Get-ChildItem install,tests -Filter *.ps1 -Recurse | ForEach-Object {
