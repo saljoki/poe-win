@@ -4,7 +4,8 @@ using System.Text.Json.Nodes;
 namespace Poe.Rooms.BoundaryFixture;
 
 // One turn of Grok (ACP on standard input and output) and of Antigravity (stream-json), as far as a seat needs it. Shared by the
-// drill's stand-in client and the portable checks. It states the launch it expects itself, so it also checks the code that composed it.
+// drill's stand-in client, the portable checks and the integration checks' three-provider room. It states the launch it expects
+// itself, so it also checks the code that composed it.
 internal static class ContainedStandIn
 {
     internal const string Answer="synthetic seat response";
@@ -34,8 +35,8 @@ internal static class ContainedStandIn
         await output.FlushAsync();
     }
 
-    // prompted runs once the prompt has arrived and before anything answers it.
-    internal static async Task<int> GrokAsync(Stream input,Stream output,string cwd,Func<string,Task> prompted)
+    // prompted runs once the prompt has arrived and before anything answers it. read gets the whole text that arrived.
+    internal static async Task<int> GrokAsync(Stream input,Stream output,string cwd,Func<string,Task> prompted,string answer=Answer,Action<string>? read=null)
     {
         using var reader=new StreamReader(input,new UTF8Encoding(false,true),false,4096,leaveOpen:true);
         Task Reply(JsonNode? id,JsonObject result)=>Say(output,new(){["jsonrpc"]="2.0",["id"]=id!.DeepClone(),["result"]=result});
@@ -64,12 +65,14 @@ internal static class ContainedStandIn
                     await Reply(message["id"],Model((string)given["value"]!["value"]!));
                     break;
                 case "session/prompt":
-                    role=Role((string?)given["prompt"]![0]!["text"]);
+                    string? asked=(string?)given["prompt"]![0]!["text"];
+                    role=Role(asked);
+                    read?.Invoke(asked!);
                     await prompted(role);
                     waiting=message["id"];
                     if(role is Tool or DeafTool)await Update(new(){["sessionUpdate"]="tool_call",["toolCallId"]="1"});
                     if(role is not (Complete or Orphan))break;
-                    await Update(new(){["sessionUpdate"]="agent_message_chunk",["content"]=new JsonObject{["type"]="text",["text"]=Answer}});
+                    await Update(new(){["sessionUpdate"]="agent_message_chunk",["content"]=new JsonObject{["type"]="text",["text"]=answer}});
                     await Reply(waiting,new(){["stopReason"]="end_turn"});
                     break;
                 case "session/cancel":
@@ -81,20 +84,23 @@ internal static class ContainedStandIn
         return 0;
     }
 
-    internal static async Task<int> AntigravityAsync(Stream input,Stream output,string cwd,string model,Func<string,Task> prompted,Func<Task> hold)
+    internal static async Task<int> AntigravityAsync(Stream input,Stream output,string cwd,string model,Func<string,Task> prompted,Func<Task> hold,string answer=Answer,
+        Action<string>? read=null)
     {
         using var reader=new StreamReader(input,new UTF8Encoding(false,true),false,4096,leaveOpen:true);
         var turn=JsonNode.Parse(await reader.ReadLineAsync()??throw new InvalidDataException("No turn"))!;
         // Exactly one turn: the input ends after it.
         if((string?)turn["event"]!="user" || await reader.ReadToEndAsync()!="")return 61;
-        string role=Role((string?)turn["message"]!["content"]);
+        string? asked=(string?)turn["message"]!["content"];
+        string role=Role(asked);
+        read?.Invoke(asked!);
         await prompted(role);
         await Say(output,new(){["event"]="init",["init"]=new JsonObject{["cwd"]=cwd,["tools"]=new JsonArray(),["permission_mode"]="strict",["model"]=model}});
         var step=new JsonObject{["step_type"]="agent_response"};
         if(role==Tool)step["tool_name"]="run_command";
         await Say(output,new(){["event"]="step_update",["step_update"]=step});
         if(role is not (Complete or Orphan)){await hold();return 11;}
-        await Say(output,new(){["event"]="result",["result"]=new JsonObject{["status"]="SUCCESS",["response"]=Answer}});
+        await Say(output,new(){["event"]="result",["result"]=new JsonObject{["status"]="SUCCESS",["response"]=answer}});
         return 0;
     }
 }

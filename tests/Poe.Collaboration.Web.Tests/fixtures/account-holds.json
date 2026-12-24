@@ -256,5 +256,68 @@
         }
       ]
     }
+  },
+  "everyProvider": {
+    "status": 200,
+    "data": {
+      "accounts": [
+        {
+          "accountKey": "antigravity-S-1-5-21-100-200-300-1001",
+          "provider": "antigravity",
+          "agentIds": [
+            "5b246f70-cc4f-4137-9365-a4877d0be5d8"
+          ],
+          "seat": {
+            "availability": "ready",
+            "code": null,
+            "usageHold": "clear"
+          },
+          "holds": [],
+          "releases": []
+        },
+        {
+          "accountKey": "claude-S-1-5-21-100-200-300-1001",
+          "provider": "claude",
+          "agentIds": [
+            "4dc7f97b-87c3-4a79-ab56-4309d7a2d720"
+          ],
+          "seat": {
+            "availability": "ready",
+            "code": null,
+            "usageHold": "clear"
+          },
+          "holds": [],
+          "releases": []
+        },
+        {
+          "accountKey": "codex-S-1-5-21-100-200-300-1001",
+          "provider": "codex",
+          "agentIds": [
+            "4e349999-3e38-4a0e-a3d7-985ea5825cb9"
+          ],
+          "seat": {
+            "availability": "ready",
+            "code": null,
+            "usageHold": "clear"
+          },
+          "holds": [],
+          "releases": []
+        },
+        {
+          "accountKey": "grok-S-1-5-21-100-200-300-1001",
+          "provider": "grok",
+          "agentIds": [
+            "c272880f-2f1e-49b5-8a56-6b1c4e22329e"
+          ],
+          "seat": {
+            "availability": "ready",
+            "code": null,
+            "usageHold": "clear"
+          },
+          "holds": [],
+          "releases": []
+        }
+      ]
+    }
   }
 }

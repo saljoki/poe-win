@@ -19,7 +19,7 @@ This package makes the official Antigravity CLI a Rooms participant alongside Cl
 | Client pinning (`AntigravityClientPin`) | **Mechanism done; no pin yet.** A pin holds `agy --version`, the SHA-256 of `agy.exe` and the SHA-512 from Google's CLI auto-updater manifest. The executable is checked against it before every launch, so a background self-update fails closed until re-verified. `Pinned` stays null until an operator verifies an install and the pin is reviewed |
 | Enrollment record (`AntigravityEnrollmentRecord`) | **Done.** The operator's evidence (owner decision, plan, login method, `useG1Credits`, credit overages, client identity, C28/C27 approvals, pilot) in a strict 4 KiB operator file, dated between the owner's decision and now. The decision and each approval must equal the host-owned reference for its own role (`AntigravityApprovals`, changed only by a reviewed commit; no C27 runtime approval yet, so containment stays off). Two separate results: `EvaluatePilot` gives `AntigravityPilotEligibility` (its own type) for the one operator pilot, only while no pilot evidence exists; `EvaluateRoutine` gives `AntigravityRoutineEnrollment`, the only thing `ForWindowsSeat` takes, and needs a pilot that reported the pinned model, ran between the record and now, and spent no credits. Both grants have private constructors and come only from evaluating a record, so the composition root (a friend assembly) cannot build either, and nothing it can read from pilot eligibility is accepted by the routine factory. `AntigravityEnrollment` is only a read-only view of the items; no seat factory accepts one |
 | Per-launch seam for C27 (`AntigravityLaunch.Prepare`) | **Done.** Pin, then profile, then a fresh empty turn directory; returns a disposable plan or a refusal code. The plan holds the checked executable open (write and delete sharing denied, enforced on Windows) until disposed. `Confirm()` repeats every check (executable, profile, empty turn directory) immediately before process creation and never succeeds after disposal; `ApplyEnvironment` sets the child's profile variables to the checked home and refuses after disposal |
-| Seat runtime and host wiring (C27), policy (C28), 3+ participant rooms (C26/C13) | C28 approved at `c676935` (#136). C27 has a contained launcher for the [drill's stand-in only](windows-runtime.md#grok-and-antigravity-seats-114-164); host wiring for a real client not started: the exact interface is below (C27 interface) and on [#126](https://github.com/saljoki/poe-win/issues/126) |
+| Seat runtime and host wiring (C27), policy (C28), 3+ participant rooms (C26/C13) | C28 approved at `c676935` (#136). C27 has a contained launcher for the [drill's stand-in only](windows-runtime.md#grok-and-antigravity-seats-114-164); the Alpha host runs that stand-in in a [three-provider room](alpha-host.md#native-seat-composition), in tests only. Host wiring for a real client is not started: the exact interface is below (C27 interface) and on [#126](https://github.com/saljoki/poe-win/issues/126) |
 | Operator pilot | Not run. Runbook below (Pilot runbook) |
 | Gemini Developer API | Not implemented. A separate route that needs owner approval, a credential and a budget |
 
@@ -225,8 +225,8 @@ Everything C27 calls is in `Poe.Providers.Google`. `Poe.Runtime.Windows.Collabor
 Other packages:
 - **C28 (policy):** the provider terms and entitlement gate; non-sensitive rooms only; no paid fallback.
 - **C26/C13 (contracts and registry):**
-  - v1 rooms have exactly two participants. The three-peer check here drives the adapters directly over one shared context.
-  - The engine path for 3+ participants, mode strategies and a capability/model descriptor wait for v2.
+  - v1 rooms have exactly two participants. Alpha Rooms take two or three. The three-peer check here drives the adapters directly over one shared context; the integration checks (`--alpha-host`) run three providers through the Alpha host.
+  - A capability/model descriptor waits for v2.
   - Antigravity registers as its own provider identity with the pinned model and no fixed role.
 
 ## Operator runbook
@@ -354,7 +354,7 @@ Once that merges, `EvaluateRoutine` admits routine use, and the old pre-pilot re
 - profile refusals for every paid setting, MCP and hooks files, and a non-empty turn directory;
 - adapter refusals, the native enrollment gates and the Gemini API refusal;
 - single-launch stops, the usage-limit hold, cancellation, the deadline and Unknown;
-- three peers over one shared context;
+- three peers over one shared context, without a room host;
 - client pinning (self-update, manifest hash, links), the enrollment record (every item, pilot credits, strict parsing), the C27 handoff (pilot eligibility can never supply a routine seat, checked over every friend-visible member) and the per-launch plan's order and refusals;
 - the executable path (fully qualified, canonical, no linked ancestor; relative, non-canonical and linked paths refused), the build step's namespace guard run through MSBuild on bad input, case-insensitive variable names, the record and manifest size bounds;
 - the reviewed-pin mechanism (no public call takes a pin or approvals, the pin and approvals types' own members included), the operator pin candidate, real Authenticode on Windows, the enrollment check and draft record, the reviewed billing attestation, and the overnight regression guard.

@@ -33,13 +33,16 @@ internal static partial class Program
             account != AlphaAccounts.FromHoldKey("claude-S-1-5-21-100-200-300-1001") &&
             account != AlphaAccounts.FromHoldKey("codex-S-1-5-21-100-200-300-1002"),
             "hold release: the account ID is a stable v8 UUID of the provider and Windows account");
+        string[] seats = [.. new[] { "claude", "codex", "antigravity", "grok" }.Select(provider => provider + "-S-1-5-21-100-200-300-1001")];
+        Check(seats.All(AlphaAccounts.IsHoldKey) && seats.Select(AlphaAccounts.FromHoldKey).Distinct().Count() == 4,
+            "hold release: a seat of each provider on one Windows account has an account ID of its own");
         // Codex review 7816473856, point 2: the desktop roundtable (#192) keys its own store with "desktop-seat:" digests. The
         // namespaces stay distinct, so neither store's hold or release can name the other's account.
         var desktop = new Guid(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("desktop-seat:" + HoldKey))
             .AsSpan(0, 16));
         Check(account != desktop, "hold release: the Alpha account ID is not the desktop roundtable's account ID for the same seat key");
         foreach (var bad in new[] { "", "codex", "codex-s-1-5-21-100-200-300-1001", "Codex-S-1-5-21-100-200-300-1001", "codex-S-1-5-18",
-            "grok-S-1-5-21-100-200-300-1001", "codex-S-1-5-21-100-200-1001", " codex-S-1-5-21-100-200-300-1001",
+            "gemini-S-1-5-21-100-200-300-1001", "codex-S-1-5-21-100-200-1001", " codex-S-1-5-21-100-200-300-1001",
             "codex-S-1-5-21-100-200-300-1001\n", "codex-S-1-5-21-0100-200-300-1001" })
         {
             Check(!AlphaAccounts.IsHoldKey(bad), $"hold release: refuses the account key shape '{bad.ReplaceLineEndings("\\n")}'");
