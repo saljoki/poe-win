@@ -242,12 +242,17 @@ internal static partial class MemoryWitnessChecks
         // SQLite cannot rewrite the content file here, because of an index that it cannot sort.
         async Task ReportOwedWipe(string contentDb)
         {
-            using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = contentDb, Pooling = false }.ToString());
-            db.Open();
-            db.CreateCollation("ELSEWHERE", string.CompareOrdinal);
-            using var block = db.CreateCommand();
-            block.CommandText = "UPDATE wipe SET owed=1; CREATE TABLE blocker(text TEXT); CREATE INDEX blocker_text ON blocker(text COLLATE ELSEWHERE)";
-            block.ExecuteNonQuery();
+            // A start opens the file for itself alone, so no connection of this check stays open.
+            object? Raw(string sql)
+            {
+                using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = contentDb, Pooling = false }.ToString());
+                db.Open();
+                db.CreateCollation("ELSEWHERE", string.CompareOrdinal);
+                using var command = db.CreateCommand();
+                command.CommandText = sql;
+                return command.ExecuteScalar();
+            }
+            Raw("UPDATE wipe SET owed=1; CREATE TABLE blocker(text TEXT); CREATE INDEX blocker_text ON blocker(text COLLATE ELSEWHERE)");
             var reports = new WipeReports();
             await using (var app = await RoomsPilot.BuildAsync(config, server, Path.Combine(root, "data"), memoryOperations: operations))
             {
@@ -266,13 +271,11 @@ internal static partial class MemoryWitnessChecks
             await hours.Pass();
             _ = await reports.Next();
             Check(!retention.Completion.IsCompleted, "it reports that again each hour");
-            block.CommandText = "DROP TABLE blocker";
-            block.ExecuteNonQuery();
+            Raw("DROP TABLE blocker");
             clock.NextDay();
             await hours.Pass();
             await hours.Waiting();
-            block.CommandText = "SELECT owed FROM wipe";
-            Check(!reports.Seen.Reader.TryRead(out _) && Equals(block.ExecuteScalar(), 0L), "it stops reporting once the timer has erased the text");
+            Check(!reports.Seen.Reader.TryRead(out _) && Equals(Raw("SELECT owed FROM wipe"), 0L), "it stops reporting once the timer has erased the text");
             await retention.StopAsync(default);
             Check(retention.Completion.IsCompletedSuccessfully, "retention still stops cleanly after a refused wipe");
         }
