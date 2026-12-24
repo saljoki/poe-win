@@ -56,7 +56,7 @@ What the client can prove, and what it cannot:
 
 **Reviewed attestation.** `NoPaidRouteVerified` is true only when the exact bytes parsed from the operator file hash to `GrokApprovals.Current.EnrollmentRecordSha256`. That reference is set by a reviewed commit after a reviewer has compared the record with the operator's evidence: screenshots of the dashboard's usage and Additional usage credits sections, and the enrollment check output. A record changed in code after parsing, or built in code, is never the reviewed one. Adding pilot evidence changes the digest, so routine use needs a second review.
 
-**Usage-limit hold.** The seat factories require the host's durable store (`IGrokUsageHold`: `Read()`, `TryBegin(owner, launch)`, `End(launch, usageLimited)`); there is no default for the native route, and only the fixture route keeps it in memory. Every launch is admitted by `TryBegin`, which in one store transaction refuses while a hold or another owner's unended launch is recorded, and otherwise records the launch as begun, before anything starts; after admission, cancellation and the deadline are checked again and the timeout is built from the time remaining then. Every launch is recorded as ended afterwards; a usage-limit stop's end also records the hold. If `TryBegin` refuses or fails nothing is launched; a failure also latches the adapter (the hold check, `TryBegin`, `End`, and every read and write of the local latch run under one lock per adapter — the provider call does not — so admission and a failed `End` are always ordered, so a concurrent turn can never be admitted after another turn's admission became uncertain; admitted turns still run concurrently), because the store may have committed the admission and lost only its acknowledgement (a reconstructed adapter then sees that unended launch as foreign) (`grok.usage-hold-unavailable`). While the store records a hold, or a launch that is not one of this adapter's own in flight (an earlier adapter's launch whose end was never recorded: a failed write or a crash), or cannot be read, every turn in every room returns `UsageLimited` (`grok.usage-hold`) without launching and `HealthAsync` reports `UsageLimited`. A failed `End` also latches the current instance. So a hold that could not be recorded keeps the seat blocked across reconstruction and restart. Only the host clears the hold and unended launches, after the operator has reviewed them and the weekly pool has reset. A sign-in stop does not hold.
+**Usage-limit hold.** The seat factories require the host's durable store (`IGrokUsageHold`: `Read()`, `TryBegin(owner, launch)`, `End(launch, usageLimited)`); there is no default for the native route, and only the fixture route keeps it in memory. Every launch is admitted by `TryBegin`, which in one store transaction refuses while a hold or another owner's unended launch is recorded, and otherwise records the launch as begun, before anything starts; after admission, cancellation and the deadline are checked again and the timeout is built from the time remaining then. A launch is recorded as ended once its ending is certain; a usage-limit stop's end also records the hold, even when the turn was cancelled or its deadline passed first (the caller then still gets `Cancelled` or `TimedOut`). An `Unknown` turn, or a launcher that throws, may have left the client running: that launch stays unended and holds the seat, as it does for Claude and Codex. If `TryBegin` refuses or fails nothing is launched; a failure also latches the adapter (the hold check, `TryBegin`, `End`, and every read and write of the local latch run under one lock per adapter — the provider call does not — so admission and a failed `End` are always ordered, so a concurrent turn can never be admitted after another turn's admission became uncertain; admitted turns still run concurrently), because the store may have committed the admission and lost only its acknowledgement (a reconstructed adapter then sees that unended launch as foreign) (`grok.usage-hold-unavailable`). While the store records a hold, or a launch that is not one of this adapter's own in flight (an earlier adapter's launch whose end was never recorded: a failed write or a crash), or cannot be read, every turn in every room returns `UsageLimited` (`grok.usage-hold`) without launching and `HealthAsync` reports `UsageLimited`. A failed `End` also latches the current instance. So a hold that could not be recorded keeps the seat blocked across reconstruction and restart. Only the host clears the hold and unended launches, after the operator has reviewed them and the weekly pool has reset. A sign-in stop does not hold.
 
 ## Permission: decided by the owner
 
@@ -70,7 +70,7 @@ The host-owned references (`GrokApprovals.Current`, changed only by a reviewed c
 | --- | --- |
 | Owner decision | `https://github.com/saljoki/poe-win/issues/114#issuecomment-7508029456`, 2026-12-08T06:17:32Z |
 | C28 policy | `https://github.com/saljoki/poe-win/pull/136#pullrequestreview-6222226234` (approved at `c676935`) |
-| C27 seat runtime | none yet. `NativeSeats.Grok` composes the adapter and the durable usage hold, and refuses every turn (below) |
+| C27 seat runtime | none reviewed. `NativeSeats.Grok` composes the adapter and the durable usage hold, and refuses every turn (below). The contained launcher exists for the drill's stand-in only: [windows-runtime.md](windows-runtime.md#grok-and-antigravity-seats-114-164) |
 
 Each review must match its own role exactly; one review never satisfies both roles. With no C27 review, containment stays off. With no reviewed client pin, `VerifiedClientVersion` stays null. **So the native route stays off** until both exist. The decision still allows no bypass: no credential extraction, browser automation or unofficial auth.
 
@@ -91,7 +91,7 @@ Before launch, `GrokLaunch.Prepare` checks three things in order:
 1. `initialize` with `protocolVersion` 1 and client capabilities that offer no file system and no terminal. Another protocol version is refused.
 2. `session/new` with the turn directory and **no MCP servers**. One fresh session per turn; its ID never leaves the transcript.
 3. **Model:** `session/new` must offer exactly one `model` config option. The client then selects the pinned model with `session/set_config_option` (`configId: "model"`), and the complete option list returned must report it as current. Otherwise the turn fails before any prompt is sent: `grok.setup.model-unverifiable` or `grok.setup.model-mismatch`. An earlier interactive `/model` observation is never relied on. [Session config options](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/15-agent-mode.md#session-config-options)
-4. `session/prompt` with the rendered room prompt as one text block. The answer is the concatenated `agent_message_chunk` text from `session/update`.
+4. `session/prompt` with the rendered room prompt as one text block. The answer is the concatenated `agent_message_chunk` text from `session/update` between the prompt and its answer. Text before or after that, such as a notice at the start, is dropped. So is whatever the client had read when it sent the prompt, in whole or in part. ACP does not say which prompt a chunk belongs to, so a notice that arrives later than that cannot be told from the answer.
 
 | Event | Outcome |
 | --- | --- |
@@ -100,16 +100,24 @@ Before launch, `GrokLaunch.Prepare` checks three things in order:
 | An answer that is not valid UTF-16 | Failed `grok.answer-invalid` |
 | Streamed text past 16,384 UTF-16 units (which can never pass) | Buffering stops; the client sends `session/cancel` once; the turn fails `grok.answer-too-large` |
 | `max_tokens` / `max_turn_requests` / `refusal` | Failed (`grok.turn-limit`, `grok.refusal`) |
-| `cancelled` that this client did not ask for, or an unknown stop reason | Unknown |
-| Any `session/request_permission` | Answered `reject_once` (or cancelled if none is offered); the turn fails `provider.tool_call` |
+| `cancelled` that this client did not ask for, or an unknown stop reason | Unknown. After a tool or protocol violation too, with that row's code |
+| Any `session/request_permission` | Answered `reject_once` (or cancelled if none is offered), then `session/cancel`; the turn fails `provider.tool_call` |
 | Any `tool_call` update | The turn fails `provider.tool_call` and the client sends `session/cancel` at once |
 | `fs/*`, `terminal/*` or any other agent request | Refused with JSON-RPC `-32601`; the turn fails `provider.tool_call` |
-| An update for another session | Failed `grok.foreign-session` |
-| Auth or usage-limit errors | AuthRequired `grok.auth` / UsageLimited `grok.usage-limit`, classified without echoing the message; one prompt, no retry, no other billing route |
-| Malformed output, an over-long line, a string that is not valid UTF-16, or end of stream | Before the prompt: Failed. After the prompt: Unknown |
+| An update for another session, or one before `session/new` is answered | Failed `grok.foreign-session`. An update right behind that answer already belongs to the session |
+| Auth or usage-limit errors | AuthRequired `grok.auth` / UsageLimited `grok.usage-limit`, classified by words anywhere in the error's message, without echoing it. One that names both a limit and the sign-in is a limit. A limit is also found in the error's `data` and by the ACP code `-32003` (quota exceeded). One prompt, no retry, no other billing route |
+| Malformed output, an over-long line, a repeated key or a string that is not valid UTF-16 in what this client reads, or end of stream | Before the prompt: Failed. After the prompt: Unknown. Either at once, also when it is in an answer to one of this client's own calls |
 | A `result` that is not an object, or a `protocolVersion` that is not exactly the integer 1 | `initialize` / `session/new`: Failed `grok.setup.protocol-version` / `grok.setup.session`. `session/prompt`: Unknown `grok.unknown-stop`. Never an exception |
-| Host cancellation | `session/cancel`; a confirmed `cancelled` stop (an object result, no error) is Cancelled, otherwise Unknown after 5 s |
-| Host cancellation, or end of stream, after a tool or protocol violation | The violation's code is kept: Failed if the stop was confirmed or came before the prompt, Unknown otherwise. Never Cancelled |
+| An agent that has not stopped 5 s after a `session/cancel` for any row above | The turn ends Unknown with that row's code. A host cancellation in that time starts the 5 s anew |
+| A usage limit that answers the prompt after a tool or protocol violation above | Unknown with that row's code, so that the seat is held, whether or not the host cancelled as well |
+| Host cancellation before the prompt | Cancelled, and no prompt is sent, also if the last setup answer is already in. Once the prompt is being written, the next row applies. The client first waits up to 2 s for the answer to its open setup call: if that names a usage limit, the turn is UsageLimited `grok.usage-limit` |
+| Host cancellation after the prompt | `session/cancel`. An agent that confirms it with `cancelled` (an object result, no error) is Cancelled. So is one whose turn had meanwhile ended by itself (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`); a late answer is dropped. An error that names a usage limit is UsageLimited `grok.usage-limit`, so that the adapter records the hold. Any other reply, or none within 5 s, is Unknown `grok.cancel-unconfirmed` |
+| Host cancellation of an agent that has already gone | It cannot be asked, but what it had said is read. The row above applies, except that `cancelled` confirms nothing then: Unknown `grok.cancelled-unrequested`. If it said nothing more, the turn is Unknown `grok.no-result` |
+| Host cancellation when the answer to the prompt had already been read | The answer decides, as without a cancellation |
+| Host cancellation, or end of stream, after a tool or protocol violation | The violation's code is kept: Failed if the stop was confirmed or came before the prompt, Unknown otherwise. Never Cancelled. A usage limit that answers a setup call is still UsageLimited |
+| A tool or protocol violation before the prompt is sent | No prompt is sent. The client waits at most 2 s for the answer to its open setup call. The turn is Failed with the violation's code, also when that answer would have been refused by itself. Only an answer that is an error decides instead, as above, so a usage limit still holds the seat |
+| A tool or protocol violation by an agent that has already gone, or that reads nothing more | The client reads on without waiting for the agent to take its refusals, of which at most 16 wait at a time. The rest of what the agent said decides as above. An answer that says that the turn is over, or an error, leaves the turn Failed. A usage limit, or anything else, leaves it Unknown |
+| `cancelled` while the client's request to stop is still on its way to the agent | It counts as asked for once the request has been written. The client waits up to 2 s for that. A request that came only after the client had read the start of the `cancelled` does not count |
 
 ## Adapter (`GrokAdapter`)
 
@@ -143,7 +151,7 @@ Evaluation is split, and C27 calls only `EvaluatePilot(now)` and `EvaluateRoutin
 ## C27 interface
 
 Everything C27 calls is in `Poe.Providers.Grok`. `Poe.Runtime.Windows.Collaboration` is a friend assembly, so it reaches the `internal` members named here. It must not call any other internal member. In particular:
-- the overloads that take a pin or approvals exist only for the offline checks;
+- the overloads that take a pin or approvals exist only for the offline checks, which include the disposable seat drill;
 - C27 cannot construct a `GrokEnrollment` or `GrokPilotEligibility`: both constructors are private and each comes only from evaluating an enrollment record; pilot eligibility exposes no `GrokEnrollment`, so it can never supply the routine seat factory.
 
 Every public type is `Grok`-named, and the reused operator-file reader lives in `Poe.Providers.Grok.Reused`. So a file that imports both this package and `Poe.Providers.Google` is never ambiguous.
@@ -168,14 +176,14 @@ Every public type is `Grok`-named, and the reused operator-file reader lives in 
    - `roomPolicy` is `Func<Guid, GrokRoomPolicy?>` from C28. Return null for any room that is not non-sensitive and approved for export to xAI;
    - `usageHold` is the seat's `IGrokUsageHold`, backed by durable host storage that survives restarts (required; null is refused).
 
-   `NativeSeats.Grok(registration, routine, roomPolicy, usageHold, clock)` does this for a routine seat, over the seat's `SeatUsageHoldFile` record (key `grok-<SID>`, see [alpha-providers.md](alpha-providers.md#2-usage-hold)). Until step 5 exists as a contained seat launcher it launches nothing: every turn is `Denied`, with the first missing item of the enrollment or `runtime.containment_unverified`.
+   `NativeSeats.Grok(registration, routine, roomPolicy, usageHold, clock)` does this for a routine seat, over the seat's `SeatUsageHoldFile` record (key `grok-<SID>`, see [alpha-providers.md](alpha-providers.md#2-usage-hold)). Until step 5, built for the [drill's stand-in only](windows-runtime.md#grok-and-antigravity-seats-114-164), is reviewed and enrolled for a real client, it launches nothing: every turn is `Denied`, with the first missing item of the enrollment or `runtime.containment_unverified`.
 5. **Launcher** (`ITurnLauncher`), for each turn:
    1. Create a fresh, empty turn directory under the seat account's protected ACLs, outside any repository.
    2. Call `using var plan = GrokLaunch.Prepare(executable, seatHome, turnDirectory, out var refusal);`. On null, return `Denied` with `refusal` and launch nothing.
    3. Build `ProcessStartInfo(plan.Executable)` with `plan.Arguments`, `plan.WorkingDirectory` and redirected stdin and stdout. Call `plan.ApplyEnvironment(start.Environment)`.
    4. Call `plan.Confirm()` immediately before `Process.Start`. A non-null result refuses.
    5. Start the process, then dispose the plan.
-   6. Return `await GrokAcp.RunAsync(child.StandardInput.BaseStream, child.StandardOutput.BaseStream, plan.WorkingDirectory, RoomPrompt.Render(request), plan.Model, cancellation)`.
+   6. Return `await GrokAcp.RunAsync(child.StandardInput.BaseStream, child.StandardOutput.BaseStream, plan.WorkingDirectory, RoomPrompt.Render(request), plan.Model, cancellation, gone)`. `gone` completes when the process has ended: an agent that has gone cannot confirm a stop. When the turn is stopped, leave the process running until this returns, for up to 6 s, because it asks the agent to stop.
    7. Clean up the process tree. Return `Unknown` when you cannot establish that the process ended.
 6. **Usage hold store (required).** Implement `IGrokUsageHold` over durable storage outside any restorable volume: `TryBegin` must decide and record atomically (one transaction) and `End` must be durable, each before returning, throwing otherwise; `Read` returns the hold and every launch begun but not ended, and throws if it cannot read them. At start-up, unended launches from an earlier process stay in the store and keep the seat held: show them to the operator, and clear them (with the hold) only on the operator's explicit recovery after the weekly pool has reset.
    **Executable path.** Pass the fully qualified, canonical path with no junction or symlink above it (the installer's `%USERPROFILE%\.grok\bin\grok.exe`); anything else is refused with `grok.client-path`, and the route is re-checked after the file is opened. Launch exactly `plan.Executable`.
@@ -284,7 +292,7 @@ Open a PR that sets `GrokClientPin.Pinned` to the candidate's `pinSource`, with 
 
 ## Tests
 
-`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 368 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
+`dotnet run --project tests/Poe.Providers.Grok.Tests -c Release`: 505 checks on Linux (156 before the acceptance tooling; Windows skips the symlink checks and adds the real Authenticode checks). They cover:
 - the launch vector and environment, the handshake and setup refusals;
 - usage and stop reasons, permission and tool refusals, foreign sessions, Unknown after the prompt and cancellation;
 - the adapter gates and the usage-limit hold;

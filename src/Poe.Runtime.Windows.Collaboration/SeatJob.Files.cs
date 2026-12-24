@@ -147,7 +147,7 @@ internal static partial class SeatJob
             catch{handle.Dispose();throw;}
         }
 
-        internal void Remove()=>RemoveScratch(Path,CheckOriginal);
+        internal Task RemoveAsync()=>SeatEnding.RemoveAsync(()=>RemoveScratch(Path,CheckOriginal));
         public void Dispose()=>original.Dispose();
     }
 

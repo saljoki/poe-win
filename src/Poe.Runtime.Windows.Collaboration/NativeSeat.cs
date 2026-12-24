@@ -60,8 +60,8 @@ public static class NativeSeats
         return new GatedSeat(seat.AgentId, Provider(seat.Family), SeatHoldKey.For(activation), adapter, usageHold, clock);
     }
 
-    // Antigravity through the #164 adapter with a routine grant. There is no contained Antigravity seat launcher yet (the
-    // #63/#64 seat worker runs claude/codex only) and no reviewed client pin, so this seat is always Denied: its own
+    // Antigravity through the #164 adapter with a routine grant. The contained launcher (ContainedTurnLauncher) serves
+    // the drill's stand-in only: no enrolment, seat task or reviewed client pin exists, so this seat is always Denied: its own
     // refusal code while the grant is incomplete, otherwise runtime.containment_unverified. Nothing is launched.
     public static INativeSeat Antigravity(AgentRegistration registration, AntigravityRoutineEnrollment enrollment,
         Func<Guid, AntigravityRoomPolicy?> roomPolicy, ISeatUsageHold usageHold, TimeProvider? clock = null)
@@ -78,7 +78,7 @@ public static class NativeSeats
         return new UnlaunchedSeat(registration.AgentId, file.Key, adapter, adapter.Refusal);
     }
 
-    // Grok Build through the #114 adapter with a routine grant. As for Antigravity, there is no contained seat launcher and no
+    // Grok Build through the #114 adapter with a routine grant. As for Antigravity, there is no enrolment, seat task or
     // reviewed client pin yet, so this seat is always Denied and nothing is launched.
     public static INativeSeat Grok(AgentRegistration registration, GrokEnrollment enrollment,
         Func<Guid, GrokRoomPolicy?> roomPolicy, ISeatUsageHold usageHold, TimeProvider? clock = null)
@@ -117,7 +117,7 @@ public static class NativeSeats
     }
 
     // The #164 adapter's own hold protocol over the provider-neutral store, so the host keeps one store type.
-    sealed class AntigravityHoldView(ISeatUsageHold store) : IAntigravityUsageHold
+    internal sealed class AntigravityHoldView(ISeatUsageHold store) : IAntigravityUsageHold
     {
         public AntigravityUsageHoldState Read()
         {
@@ -246,6 +246,9 @@ sealed class GatedSeat : INativeSeat
             ended = true;
             limited = result.Status == TurnStatus.UsageLimited;
             if (result.Status == TurnStatus.AuthRequired) authRequired = true;
+            // The limit is noted for the hold. A caller that stopped the turn, or whose deadline passed, is still told that.
+            if (limited && cancellation.IsCancellationRequested) return NativeSeats.Stop(TurnStatus.Cancelled, "runtime.cancelled");
+            if (limited && request.DeadlineUtc <= clock.GetUtcNow()) return NativeSeats.Stop(TurnStatus.TimedOut, "runtime.deadline");
             return result;
         }
         // A thrown fault (including a cancellation the adapter did not confirm) has unknown effect: hold the seat.
@@ -262,8 +265,8 @@ sealed class GatedSeat : INativeSeat
     }
 }
 
-// Antigravity and Grok: the adapter keeps its own hold gate; this seat refuses every launch until a contained seat launcher
-// and a reviewed pin exist (#175 blocker).
+// Antigravity and Grok: the adapter keeps its own hold gate; this seat refuses every launch until a real client is pinned,
+// enrolled and reviewed for the contained launcher (#175 blocker).
 sealed class UnlaunchedSeat(Guid agentId, SeatHoldKey key, IProviderAdapter adapter, Func<string?> refusal) : INativeSeat
 {
     internal const bool SeatLauncherVerified = false;

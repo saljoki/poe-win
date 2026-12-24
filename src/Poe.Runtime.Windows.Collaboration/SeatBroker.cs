@@ -16,7 +16,7 @@ namespace Poe.Runtime.Windows.Collaboration;
 // The fixed seat task is activated out of band; no password crosses this interface.
 internal static class SeatBroker
 {
-    static readonly TimeSpan StopVerification=TimeSpan.FromSeconds(10);
+    internal static readonly TimeSpan StopVerification=TimeSpan.FromSeconds(10);
     static TurnResult Unverified()=>WindowsTurnLauncher.Stop(TurnStatus.Unknown,"runtime.cleanup_unverified");
 
     static readonly TimeSpan ConnectBound=TimeSpan.FromSeconds(60);
@@ -82,13 +82,17 @@ internal static class SeatBroker
     }
 
     [SupportedOSPlatform("windows")]
-    internal static async Task<TurnResult> RequestAsync(WindowsSeat seat,TurnRequest request,SeatTools? tools,
+    internal static Task<TurnResult> RequestAsync(WindowsSeat seat,TurnRequest request,SeatTools? tools,
+        string brokerImage,Func<string,CancellationToken,Task> activate,CancellationToken ct)=>RequestAsync(seat.AccountSid,request,tools,brokerImage,activate,ct);
+
+    [SupportedOSPlatform("windows")]
+    internal static async Task<TurnResult> RequestAsync(string accountSid,TurnRequest request,SeatTools? tools,
         string brokerImage,Func<string,CancellationToken,Task> activate,CancellationToken ct)
     {
         if((tools!=null)!=request.AllowedCapabilities.Contains(Capability.ReadOnlyTools))throw new ArgumentException("The room tools go with a request that allows them",nameof(tools));
         using var host=WindowsIdentity.GetCurrent();
         var hostSid=host.User??throw new UnauthorizedAccessException();
-        var seatSid=new SecurityIdentifier(seat.AccountSid);
+        var seatSid=new SecurityIdentifier(accountSid);
         if (seatSid==hostSid) return WindowsTurnLauncher.Stop(TurnStatus.Denied,"runtime.attestation_failed");
         var acl=new PipeSecurity();
         acl.SetAccessRuleProtection(true,false);
@@ -115,21 +119,7 @@ internal static class SeatBroker
             sent=true;
             await WriteAsync(pipe,request,ct);
             if(tools!=null)await WriteAsync(pipe,tools,ct);
-            using var read=new CancellationTokenSource();
-            var reply=RoomPipeFrame.ReadAsync<TurnResult>(pipe,read.Token);
-            try
-            {
-                return await reply.WaitAsync(ct);
-            }
-            catch(OperationCanceledException) when(ct.IsCancellationRequested)
-            {
-                read.CancelAfter(StopVerification);
-                // Keep the connection alive until the seat returns proof of job cleanup.
-                await pipe.WriteAsync(new byte[]{1},read.Token);
-                await pipe.FlushAsync(read.Token);
-                return await reply;
-            }
-            finally { await read.CancelAsync(); }
+            return await ReplyAsync(pipe,StopVerification,ct);
         }
         catch(Exception ex) when(ex is IOException or OperationCanceledException or UnauthorizedAccessException or
             InvalidOperationException or ArgumentException or Win32Exception or ContractException)
@@ -140,20 +130,60 @@ internal static class SeatBroker
         }
     }
 
+    // Reads the worker's answer. A stop is passed on to the worker, which then has the time in verification to answer.
+    internal static async Task<TurnResult> ReplyAsync(Stream pipe,TimeSpan verification,CancellationToken ct)
+    {
+        using var read=new CancellationTokenSource();
+        var reply=RoomPipeFrame.ReadAsync<TurnResult>(pipe,read.Token);
+        try
+        {
+            return await reply.WaitAsync(ct);
+        }
+        catch(OperationCanceledException) when(ct.IsCancellationRequested)
+        {
+            read.CancelAfter(verification);
+            // Keep the connection alive until the seat returns proof of job cleanup.
+            // A worker that has answered may be gone by now. Its answer is still in the pipe.
+            try
+            {
+                await pipe.WriteAsync(new byte[]{1},read.Token);
+                await pipe.FlushAsync(read.Token);
+            }
+            catch(IOException) { }
+            return await reply;
+        }
+        finally { await read.CancelAsync(); }
+    }
+
     [SupportedOSPlatform("windows")]
     internal static Task ServeFixtureAsync(string pipeName,string hostSid,WindowsSeat seat,RoomPrompt renderer,
         Func<string,SeatTools?,CancellationToken,Task<TurnResult>> run,CancellationToken workerShutdown) =>
         ServeAsync(pipeName,hostSid,seat,renderer,run,workerShutdown,fixture:true);
 
     [SupportedOSPlatform("windows")]
-    internal static async Task ServeAsync(string pipeName,string hostSid,WindowsSeat seat,RoomPrompt renderer,
+    internal static Task ServeAsync(string pipeName,string hostSid,WindowsSeat seat,RoomPrompt renderer,
         Func<string,SeatTools?,CancellationToken,Task<TurnResult>> run,CancellationToken workerShutdown,bool fixture)
     {
         seat.Validate(DateTimeOffset.UtcNow,fixture);
+        return ServeAsync(pipeName,hostSid,seat.AccountSid,request=>seat.Accepts(request,fixture),renderer,run,workerShutdown);
+    }
+
+    [SupportedOSPlatform("windows")]
+    internal static Task ServeContainedAsync(string pipeName,string hostSid,ContainedSeat seat,RoomPrompt renderer,
+        Func<string,CancellationToken,Task<TurnResult>> run,CancellationToken workerShutdown)
+    {
+        seat.Validate(DateTimeOffset.UtcNow);
+        return ServeAsync(pipeName,hostSid,seat.AccountSid,seat.Accepts,renderer,(prompt,_,ct)=>run(prompt,ct),workerShutdown);
+    }
+
+    [SupportedOSPlatform("windows")]
+    static async Task ServeAsync(string pipeName,string hostSid,string accountSid,Func<TurnRequest,bool> accepts,RoomPrompt renderer,
+        Func<string,SeatTools?,CancellationToken,Task<TurnResult>> run,CancellationToken workerShutdown)
+    {
         if(!pipeName.StartsWith("PoeRooms.",StringComparison.Ordinal) || !Guid.TryParseExact(pipeName[9..],"N",out _))
             throw new ArgumentException("Invalid Rooms ticket");
         using var identity=WindowsIdentity.GetCurrent();
-        if(identity.User?.Value!=seat.AccountSid || new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+        if(identity.User?.Value!=accountSid || new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
             throw new UnauthorizedAccessException("Unprivileged enrolled seat required");
         GrantImageQuery(new SecurityIdentifier(hostSid));
         using var bound=CancellationTokenSource.CreateLinkedTokenSource(workerShutdown);
@@ -165,7 +195,7 @@ internal static class SeatBroker
             throw new UnauthorizedAccessException("Unexpected Rooms coordinator");
         await pipe.WriteAsync(new byte[]{1},bound.Token);
         var request=await RoomPipeFrame.ReadAsync<TurnRequest>(pipe,bound.Token);
-        if(!seat.Accepts(request,fixture))throw new UnauthorizedAccessException("Request outside enrollment");
+        if(!accepts(request))throw new UnauthorizedAccessException("Request outside enrollment");
         var tools=request.AllowedCapabilities.Contains(Capability.ReadOnlyTools) ? await RoomPipeFrame.ReadAsync<SeatTools>(pipe,bound.Token) : null;
         using var controlRead=CancellationTokenSource.CreateLinkedTokenSource(bound.Token);
         var stop=pipe.ReadAsync(new byte[1],controlRead.Token).AsTask();
@@ -182,11 +212,12 @@ internal static class SeatBroker
     }
 
     internal static async Task<TurnResult> ExecuteTurnAsync(TurnRequest request,RoomPrompt renderer,
-        Func<string,CancellationToken,Task<TurnResult>> run,Task stop,CancellationToken shutdown)
+        Func<string,CancellationToken,Task<TurnResult>> run,Task stop,CancellationToken shutdown,TimeProvider? clock=null)
     {
-        var budget=request.DeadlineUtc-DateTimeOffset.UtcNow;
+        clock??=TimeProvider.System;
+        var budget=request.DeadlineUtc-clock.GetUtcNow();
         if(budget<=TimeSpan.Zero) return WindowsTurnLauncher.Stop(TurnStatus.TimedOut,"runtime.deadline");
-        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(Math.Min(720,budget.TotalSeconds)));
+        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(Math.Min(720,budget.TotalSeconds)),clock);
         using var turn=CancellationTokenSource.CreateLinkedTokenSource(shutdown,deadline.Token);
         string prompt;
         try { prompt=renderer.Render(request); }
@@ -194,14 +225,14 @@ internal static class SeatBroker
         {
             return WindowsTurnLauncher.Stop(TurnStatus.Denied,e.Code==ErrorCode.Denied?"runtime.prompt_rejected":"runtime.prompt_too_large");
         }
-        if(deadline.IsCancellationRequested || request.DeadlineUtc<=DateTimeOffset.UtcNow)
+        if(deadline.IsCancellationRequested || request.DeadlineUtc<=clock.GetUtcNow())
             return WindowsTurnLauncher.Stop(TurnStatus.TimedOut,"runtime.deadline");
         if(stop.IsCompleted || shutdown.IsCancellationRequested)
             return WindowsTurnLauncher.Stop(TurnStatus.Cancelled,"runtime.cancelled");
         var execution=run(prompt,turn.Token);
         if(await Task.WhenAny(execution,stop)==stop) await turn.CancelAsync();
         var result=await execution;
-        return deadline.IsCancellationRequested && result.Status!=TurnStatus.Unknown
+        return deadline.IsCancellationRequested && !WindowsTurnLauncher.Kept(result.Status)
             ? WindowsTurnLauncher.Stop(TurnStatus.TimedOut,"runtime.deadline") : result;
     }
 

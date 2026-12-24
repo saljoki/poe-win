@@ -116,8 +116,9 @@ public sealed class NativeAdapter : IProviderAdapter
             // IDs, model and capabilities before returning the version-specific policy refusal.
             var result = await launcher.LaunchAsync(pendingClientPolicy ? registration : Effective, request, stop.Token);
             result.Validate();
-            // Unverified process-tree cleanup takes precedence even if the deadline or caller fired.
-            if (result.Status==TurnStatus.Unknown && result.DiagnosticCode=="runtime.cleanup_unverified") return result;
+            // Both hold the seat, so they take precedence even if the deadline or caller fired: a client that may still be
+            // running, and an account at its limit. The seat that records the hold then answers for the stop.
+            if (result.Status is TurnStatus.Unknown or TurnStatus.UsageLimited) return result;
             stop.Token.ThrowIfCancellationRequested();
             return result;
         }

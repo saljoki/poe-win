@@ -30,7 +30,7 @@ The native fixture starts a new copy of its own test executable in an empty work
 | Progress or arbitrary bytes on stderr | Drain in bounded buffers and discard, including on success. No diagnostic bytes, reasoning or native session IDs enter a `TurnResult`. |
 | Auth or quota stop | Only an exact structured fixture error on stdout accompanying a failing exit yields `authRequired` or `usageLimited`. Other nonzero exits yield `failed`. A model answer or stderr line can contain those same words without changing classification. The overnight free-text `ProviderStop.Classify` is unsuitable here. |
 | Measured usage | Codex `input_tokens` includes the cached subset. For Claude add `input_tokens`, `cache_creation_input_tokens` and `cache_read_input_tokens`. If any required input counter is absent, total input remains unknown. Output is independent. Preserve measured zero and reject negative or unsafe integer counts. [Anthropic cache accounting](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) |
-| Deadline or cancellation | Stop and reap the child. Caller cancellation yields `cancelled`; elapsed deadline yields `timedOut`. |
+| Deadline or cancellation | Stop and reap the child. Caller cancellation yields `cancelled`; elapsed deadline yields `timedOut`. An `unknown` result, or a usage limit the client had reported, is returned as it is, so that the seat can be held. |
 
 Run `dotnet run --project tests/Poe.Providers.Tests -c Release`. The fixtures require .NET 10 and use no external service, subscription or billable API.
 
