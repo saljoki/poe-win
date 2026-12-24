@@ -11,6 +11,7 @@ public sealed record PolicyDecisionRow(long Sequence, DateTimeOffset AtUtc, Poli
 
 // Every policy decision, kept on disk. Only RecordedPolicyEngine writes here, and nothing changes or removes a decision
 // among the newest Kept: the store has no such method and the triggers refuse it. Each new row past that drops the oldest.
+// A check that repeats during a turn adds a row only when its answer changes.
 // The insert triggers keep the numbers in order: a REPLACE would rewrite a decision without firing the first two triggers,
 // and a number far ahead would make the others old enough to delete.
 // A row says who asked (actor), for which room, turn and agent, and what policy answered. Those four IDs find the rest in

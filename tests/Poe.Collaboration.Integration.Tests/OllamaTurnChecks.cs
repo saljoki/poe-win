@@ -34,6 +34,7 @@ internal static class OllamaTurnChecks
         Reservation();
         Replaced();
         await Revocations();
+        await Recorded();
         await Stops();
         await Transport();
         await LastBudget();
@@ -126,13 +127,15 @@ internal static class OllamaTurnChecks
                 FixturePolicyService.CreateSyntheticPin(agentId: Agent.AgentId, providerId: Agent.ProviderId, modelId: Agent.ModelId,
                     executionProfile: Agent.ExecutionProfile, advertised: [PolicyCapabilities.NetworkEgress]));
             Enroll(enrollment);
-            grant = grants.Issue(new(room.RoomId, Turn.TurnId, Agent.AgentId), [PolicyCapabilities.NetworkEgress],
-                [new(ResourceKind.Destination, OllamaTurnAdmission.Destination, ResourceEffect.Export)], room.PolicyVersion, now.AddMinutes(15));
+            grant = IssueGrant();
             revision = grants.CurrentRevision(room.RoomId, Agent.AgentId);
             room = rooms.ClaimAsync(Turn, room.Version, default).Result.Room;
             Approve(17);
             Fund(Ceiling);
         }
+
+        internal PolicyGrant IssueGrant() => grants.Issue(new(room.RoomId, Turn.TurnId, Agent.AgentId), [PolicyCapabilities.NetworkEgress],
+            [new(ResourceKind.Destination, OllamaTurnAdmission.Destination, ResourceEffect.Export)], room.PolicyVersion, Clock.GetUtcNow().AddMinutes(15));
 
         void OpenStores()
         {
@@ -179,6 +182,12 @@ internal static class OllamaTurnChecks
         internal void Reopen() { CloseStores(); OpenStores(); }
         internal void Advance(TimeSpan by) { Skip(by); Clock.Run(); }
         internal void Skip(TimeSpan by) => policy.Clock.UtcNow += by;
+
+        internal long LastDecision => decisions.Last;
+        internal IReadOnlyList<PolicyDecisionRow> DecisionsAfter(long last) => decisions.Log.Read(last);
+        internal void RefuseDecisions() => OnLog("CREATE TRIGGER refuse_fixture BEFORE INSERT ON decisions BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+        internal void AcceptDecisions() => OnLog("DROP TRIGGER refuse_fixture");
+        void OnLog(string sql) => PolicyDecisionChecks.Execute(Path.Combine(decisions.Folder, HostPolicy.DecisionFile), sql);
 
         internal void RevokeGrant() => grants.RevokeGrant(grant.GrantId);
         internal void PauseRoom() => Append("pause", new StateWrite(RoomState.Paused, RoomReasons.OperatorPause));
@@ -366,7 +375,7 @@ internal static class OllamaTurnChecks
             ("a revoked grant", w => w.RevokeGrant()), ("a paused room", w => w.PauseRoom()),
             ("a disabled registration", w => w.Agent = w.Agent with { Enabled = false }),
             ("another agent's registration", w => w.Agent = w.Agent with { AgentId = Guid.NewGuid() }),
-            ("a provider budget one token short", w => w.Fund(Ceiling - 1))
+            ("a provider budget one token short", w => w.Fund(Ceiling - 1)), ("a decision log that cannot be written", w => w.RefuseDecisions())
         })
         {
             using var w = new World();
@@ -465,6 +474,62 @@ internal static class OllamaTurnChecks
                 Check(await w.InvokeAsync() is { Status: TurnStatus.Unknown, Answer: null } && w.Line!.Closed && w.Clock.Live == 0 && w.Spent(Kept),
                     $"{source} while the model runs closes the connection as Unknown and keeps the charge");
             }
+        }
+    }
+
+    // One admission asks policy about egress, the approval and egress again.
+    static async Task Recorded()
+    {
+        static bool Admissions(IReadOnlyList<PolicyDecisionRow> rows, int count) => rows.Count == 3 * count && rows.All(r => r.Outcome == PolicyOutcome.Permitted) &&
+            rows.Select((r, i) => r.Kind == (i % 3 == 1 ? PolicyDecisionKind.Approval : PolicyDecisionKind.Egress)).All(expected => expected);
+        static void Minute(World w) { for (int i = 0; i < 60; i++) w.Advance(TimeSpan.FromSeconds(1)); }
+
+        foreach (bool refused in new[] { false, true })
+        {
+            using var w = new World();
+            long sent = 0, running = -1;
+            w.OnChat = () =>
+            {
+                sent = w.LastDecision;
+                if (refused) w.RefuseDecisions();
+                Minute(w);
+                if (refused) w.AcceptDecisions();
+                running = w.LastDecision;
+            };
+            var result = await w.InvokeAsync();
+            Check(result.Status == TurnStatus.Success && running == sent && w.Spent(Measured), refused
+                ? "a decision log that cannot be written does not stop a turn while nothing changed" : "sixty checks of an unchanged turn add no decision");
+            // Before the prompt: resolve, inspect, before and after the charge, before and after connecting, before sending.
+            Check(Admissions([.. w.DecisionsAfter(0).Where(r => r.Sequence <= sent)], 7) && Admissions(w.DecisionsAfter(sent), 1),
+                "every check that starts something is recorded" + (refused ? " once the log works again" : ""));
+        }
+        foreach (var (name, change, expected) in new (string, Action<World>, (PolicyDecisionKind, PolicyOutcome, string)[])[]
+        {
+            ("a grant revoked", w => w.RevokeGrant(), [(PolicyDecisionKind.Egress, PolicyOutcome.Denied, "policy.egress_grant_missing")]),
+            ("a new grant", w => w.IssueGrant(), [(PolicyDecisionKind.Egress, PolicyOutcome.Permitted, "policy.permitted"),
+                (PolicyDecisionKind.Approval, PolicyOutcome.StaleRevision, "policy.approval_stale_revision")])
+        })
+        foreach (bool refused in new[] { false, true })
+        {
+            using var w = new World { Chat = null };
+            long sent = 0;
+            w.OnChat = () =>
+            {
+                w.Advance(TimeSpan.FromSeconds(1));
+                sent = w.LastDecision;
+                change(w);
+                if (refused) w.RefuseDecisions();
+                w.Advance(TimeSpan.FromSeconds(1));
+                w.Advance(TimeSpan.FromSeconds(1));
+            };
+            bool stopped = await w.InvokeAsync() is { Status: TurnStatus.Unknown, Answer: null } && w.Line!.Closed && w.Clock.Live == 0 && w.Spent(Kept);
+            Check(stopped && w.DecisionsAfter(sent).Select(r => (r.Kind, r.Outcome, r.Reason)).SequenceEqual(refused ? [] : expected),
+                name + " during the turn stops it " + (refused ? "although the answer cannot be recorded" : "and only the changed answer is recorded"));
+        }
+        using (var w = new World())
+        {
+            w.OnChat = w.RefuseDecisions;
+            Check(await w.InvokeAsync() is { Status: TurnStatus.Unknown, Answer: null } && w.Spent(Kept), "an answer is withheld if its last check cannot be recorded");
         }
     }
 

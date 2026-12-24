@@ -64,6 +64,7 @@ static class DecisionLogChecks
             Decisions(check, At("decisions.sqlite"));
             Unrecordable(check, At);
             Waiting(check, At);
+            Repeated(check, At);
             Growth(check, At("growth.sqlite"));
             Files(check, At);
         }
@@ -228,6 +229,72 @@ static class DecisionLogChecks
             check(answer is { IsPermitted: false, ReasonCode: "policy.capability_not_negotiated" } && log.Read()[^1] is { Outcome: not PolicyOutcome.Permitted } row &&
                 row.TurnId == turn && row.AtUtc == fx.Clock.UtcNow, $"decision log: a grant {name} while the log was busy allows nothing");
         }
+    }
+
+    // A check that repeats passes the answer it already has. It must learn of every change and can leave out only a copy of the row.
+    static void Repeated(Action<bool, string> check, Func<string, string> at)
+    {
+        var fx = new FixturePolicyService();
+        Guid room = Guid.NewGuid(), turn = Guid.NewGuid();
+        var pin = FixturePolicyService.CreateSyntheticPin(advertised: [PolicyCapabilities.NetworkEgress]);
+        string digest = pin.ComputeIdentityDigest(), version = FixturePolicyService.DefaultPolicyVersion;
+        const string destination = FixturePolicyService.ApprovedNonSensitiveProviderDestination;
+        var egress = new EgressAuthorizationRequest(fx.Operator, fx.ProjectId, room, turn, version, Classification.NonSensitive, pin, digest, 1,
+            [PolicyCapabilities.NetworkEgress], destination, FromProviderProcess: false);
+        PolicyGrant Issue() => fx.Grants.Issue(new(room, turn, pin.AgentId), [PolicyCapabilities.NetworkEgress],
+            [new(ResourceKind.Destination, destination, ResourceEffect.Export)], version, fx.Clock.UtcNow.AddMinutes(5));
+        using (var log = SqlitePolicyDecisionLog.Open(at("repeated.sqlite")))
+        {
+            var policy = new RecordedPolicyEngine(fx.Engine, log, fx.Clock);
+            var grant = Issue();
+            var subject = new ApprovalSubject(room, turn, digest, new string('b', 64), version, grant.Revision, 1, 1);
+            var approval = fx.Approve(subject, TimeSpan.FromMinutes(1));
+            PolicyEvaluation Verify(PolicyEvaluation? recorded) => policy.VerifyApproval(fx.Operator, pin.AgentId, approval, subject, fx.Operator.ActorId, grant.Revision, recorded);
+            var (allowed, approved) = (policy.AuthorizeEgress(egress), Verify(null));
+            check(allowed.IsPermitted && approved.IsPermitted && Enumerable.Range(0, 60).All(_ => policy.AuthorizeEgress(egress, allowed).IsPermitted && Verify(approved).IsPermitted) &&
+                log.Read().Count == 2, "decision log: a repeated check adds no row while its answer stays the same");
+            fx.Clock.UtcNow += TimeSpan.FromMinutes(1);
+            check(!Verify(approved).IsPermitted && log.Read(2) is [{ Kind: PolicyDecisionKind.Approval, Outcome: not PolicyOutcome.Permitted }],
+                "decision log: a repeated check learns that the approval expired, and records it");
+            var newer = Issue();
+            check(policy.AuthorizeEgress(egress, allowed) is { IsPermitted: true } again && again.GrantRevision == newer.Revision &&
+                log.Read(3) is [{ Kind: PolicyDecisionKind.Egress, Outcome: PolicyOutcome.Permitted } row] && row.GrantRevision == newer.Revision && row.TurnId == turn,
+                "decision log: a repeated check records the same permission from another grant revision");
+            fx.Grants.RevokeScope(room);
+            check(policy.AuthorizeEgress(egress, allowed) is { IsPermitted: false, ReasonCode: "policy.egress_grant_missing" } && log.Read(4) is [{ Outcome: PolicyOutcome.Denied, Reason: "policy.egress_grant_missing" }],
+                "decision log: a repeated check records a revoked grant");
+        }
+
+        PolicyEvaluation allow = PolicyEvaluation.Allow("policy.permitted", [], [], 3), other = allow with { GrantRevision = 4 },
+            deny = PolicyEvaluation.Deny(PolicyOutcome.Denied, "policy.egress_grant_missing", grantRevision: 3);
+        static bool Answers(PolicyEvaluation answer, PolicyEvaluation expected) =>
+            (answer.Outcome, answer.ReasonCode, answer.GrantRevision) == (expected.Outcome, expected.ReasonCode, expected.GrantRevision);
+        foreach (var (name, recorded, answers, expected, rows) in new (string, PolicyEvaluation, PolicyEvaluation?[], PolicyEvaluation, int)[]
+        {
+            ("an unchanged refusal", deny, [deny], deny, 0),
+            ("another outcome", deny with { Outcome = PolicyOutcome.StaleRevision }, [deny], deny, 1),
+            ("another reason", deny with { ReasonCode = "policy.isolation_unverified" }, [deny], deny, 1),
+            ("a refusal that would not be repeated", allow, [deny, allow], deny, 1),
+            ("a new permission that ends while the log is busy", allow, [other, deny], deny, 1),
+            ("an answer that was never recorded", PolicyEvaluation.Deny(PolicyOutcome.Denied, RecordedPolicyEngine.Unrecorded), [allow, allow], allow, 1),
+            ("a failed evaluation", allow, [], PolicyEvaluation.Deny(PolicyOutcome.Denied, RecordedPolicyEngine.Failed), 1),
+            ("no answer", allow, [null, null], PolicyEvaluation.Deny(PolicyOutcome.Denied, RecordedPolicyEngine.Unrecorded), 0)
+        })
+        {
+            using var log = SqlitePolicyDecisionLog.Open(at("repeated-" + name.Replace(' ', '-') + ".sqlite"));
+            var next = new Queue<PolicyEvaluation?>(answers);
+            var answer = new RecordedPolicyEngine(new Scripted(() => next.Dequeue()!), log, fx.Clock).AuthorizeEgress(egress, recorded);
+            check(Answers(answer, expected) && log.Read() is var kept && kept.Count == rows &&
+                kept.All(r => (r.Outcome, r.Reason, r.GrantRevision) == (expected.Outcome, expected.ReasonCode, expected.GrantRevision)),
+                $"decision log: a repeated check gets {name}");
+        }
+
+        var closed = SqlitePolicyDecisionLog.Open(at("repeated-closed.sqlite"));
+        closed.Dispose();
+        PolicyEvaluation Ask(PolicyEvaluation answer) => new RecordedPolicyEngine(new Scripted(() => answer), closed, fx.Clock).AuthorizeEgress(egress, allow);
+        check(Answers(Ask(allow), allow), "decision log: an unchanged answer to a repeated check does not need the log");
+        check(new[] { other, deny }.All(a => Ask(a) is { IsPermitted: false, ReasonCode: RecordedPolicyEngine.Unrecorded }),
+            "decision log: a changed answer to a repeated check is a denial if it cannot be recorded");
     }
 
     static byte[] ReadShared(string file)

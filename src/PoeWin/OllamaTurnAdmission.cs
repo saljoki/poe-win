@@ -15,7 +15,7 @@ internal sealed record OllamaEnrollmentRecord(int Version, OllamaInstallation In
 internal sealed record OllamaTurnConsent(int Version, long RoomVersion, int OutputTokens, ApprovalRecord Decision);
 // Consent pins the operator's exact decision and room version. Another valid approval cannot carry the same admission.
 internal sealed record OllamaAdmission(OllamaInstallation Installation, OllamaPermit Permit, UsageScope Scope,
-    long GrantRevision, int Ceiling, OllamaTurnConsent Consent);
+    long GrantRevision, int Ceiling, OllamaTurnConsent Consent, PolicyEvaluation Egress, PolicyEvaluation Approval);
 
 // One instance per dispatch. The canonical engine request is checked against the stored C02 claim.
 internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, RecordedPolicyEngine policy, UsageLedger usage,
@@ -56,7 +56,8 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, RecordedPolicyE
             PolicyDigest.Of("ollama-turn-export", new { Destination, room.ProjectId, turnSha256, outputTokens, enrollment.Installation }),
             room.PolicyVersion, grantRevision, enrollment.Installation.Revision, room.Version);
 
-    internal OllamaAdmission? Inspect(Guid agentId, Guid turnId, string requestSha256)
+    // running is the admission of a turn whose lease is only being checked again. Its policy answers are already recorded.
+    internal OllamaAdmission? Inspect(Guid agentId, Guid turnId, string requestSha256, OllamaAdmission? running = null)
     {
         if (!enableSyntheticExercise || runtime is null) return null;
         try
@@ -84,12 +85,13 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, RecordedPolicyE
                 room.Mode != RoomMode.Roundtable || !room.AllowedProviderIds.Contains(pin.Agent.ProviderId)) return null;
             PolicyEvaluation Egress() => policy.AuthorizeEgress(new(coordinator, project, room.RoomId, turnId, room.PolicyVersion, room.Classification,
                 policyPin, policyPin.ComputeIdentityDigest(), pin.Revision, configuredCapabilities, Destination,
-                FromProviderProcess: false, RuntimeAdvertisement: runtime));
+                FromProviderProcess: false, RuntimeAdvertisement: runtime), running?.Egress);
             var egress = Egress();
             // C02's one_host_slot and one_live_turn indexes bound this scheduler to one running room/turn.
             if (!egress.IsPermitted || egress.GrantIds.IsEmpty) return null;
             var subject = Subject(enrollment, room, requestSha256, turnId, consent.OutputTokens, egress.GrantRevision);
-            if (!policy.VerifyApproval(coordinator, agentId, consent.Decision, subject, approver, egress.GrantRevision).IsPermitted) return null;
+            var approval = policy.VerifyApproval(coordinator, agentId, consent.Decision, subject, approver, egress.GrantRevision, running?.Approval);
+            if (!approval.IsPermitted) return null;
             // Recording the approval can wait for the log, so ask again whether the grant it names still stands.
             if (Egress() is not { IsPermitted: true } current || current.GrantRevision != egress.GrantRevision) return null;
             if (!pin.AcceptsPrompt(engineTurn, consent.OutputTokens, Prompt.Render, Prompt.ContainsCredential)) return null;
@@ -99,15 +101,15 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, RecordedPolicyE
                 requestSha256, room.Classification, consent.OutputTokens, expiry);
             // C30 counts input and output. The adapter enforces the pin's whole-context upper bound before reservation.
             // It also passes on counts that are not final only if they reach that bound, so the reservation must equal it.
-            return new(pin, permit, new(project, room.RoomId, pin.Agent.ProviderId), egress.GrantRevision, pin.ContextTokens, consent);
+            return new(pin, permit, new(project, room.RoomId, pin.Agent.ProviderId), egress.GrantRevision, pin.ContextTokens, consent, egress, approval);
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return null; }
     }
 
-    internal bool IsCurrent(OllamaAdmission expected)
+    internal bool IsCurrent(OllamaAdmission expected, bool running = false)
     {
         var permit = expected.Permit;
-        var current = Inspect(permit.AgentId, permit.TurnId, permit.RequestSha256);
+        var current = Inspect(permit.AgentId, permit.TurnId, permit.RequestSha256, running ? expected : null);
         return current != null && current.Permit == permit && current.Scope == expected.Scope &&
             current.GrantRevision == expected.GrantRevision && current.Ceiling == expected.Ceiling && current.Consent == expected.Consent &&
             PolicyDigest.Of("ollama-installation", current.Installation) == PolicyDigest.Of("ollama-installation", expected.Installation);
