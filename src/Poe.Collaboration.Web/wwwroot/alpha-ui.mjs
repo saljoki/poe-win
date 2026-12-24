@@ -352,7 +352,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     const closed = CLOSED.includes(room.state);
     const cancelOnly = room.state === 'paused' && STUCK_REASONS.has(room.reason);
     const lines = [];
-    if (room.reason && ['paused', 'failed', 'cancelled'].includes(room.state)) lines.push(humanize(room.state) + ': ' + fixed(REASON_TEXT, room.reason) + '.');
+    // A normal finish shows its outcome. A room that ended at its deadline or budget has none, so it shows the reason.
+    if (room.reason && (closed || room.state === 'paused') && room.reason !== 'peer.quiescent') lines.push(humanize(room.state) + ': ' + fixed(REASON_TEXT, room.reason) + '.');
     if (cancelOnly && room.refusal) lines.push('Refused because: ' + fixed(REASON_TEXT, room.refusal) + '.');
     if (cancelOnly) lines.push(REASON_TEXT.stuck);
     if (!closed) {

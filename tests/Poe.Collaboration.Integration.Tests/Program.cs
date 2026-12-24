@@ -239,7 +239,7 @@ internal static class Integration
         protected override Task ExecuteAsync(CancellationToken stoppingToken) => execute(stoppingToken);
     }
 
-    static async Task CheckExit(bool fault, bool requested)
+    static async Task CheckExit(bool fault, bool requested, bool whileStarting = false)
     {
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var pump = new ControlledPump(async ct => {
@@ -250,13 +250,19 @@ internal static class Integration
         var builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
         builder.Services.AddSingleton<IHostLifetime, ConsoleLifetimeFixture>();
         builder.Services.AddSingleton<IHostedService>(pump);
+        // The scheduler's failure stops the host before its last service has started.
+        if (whileStarting) builder.Services.AddSingleton<IHostedService>(sp => new DeadlineChecks.Neighbour(async _ => {
+            var stopping = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            sp.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.Register(() => stopping.TrySetResult());
+            await stopping.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }, _ => Task.CompletedTask));
         using var host = builder.Build();
         var run = RoomsPilot.RunMonitoredAsync(host, pump);
         await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
         if (requested) host.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
         var status = await run.WaitAsync(TimeSpan.FromSeconds(10));
         Check(status == (requested ? 0 : 1), requested ? "operator shutdown exits successfully" :
-            fault ? "faulted scheduler exits nonzero" : "unexpected successful scheduler completion exits nonzero");
+            fault ? "faulted scheduler exits nonzero" + (whileStarting ? " while the host is still starting" : "") : "unexpected successful scheduler completion exits nonzero");
     }
 
     sealed class ConsoleLifetimeFixture : IHostLifetime
@@ -424,6 +430,7 @@ internal static class Integration
         await CheckExit(false, true);
         await CheckExit(false, false);
         await CheckExit(true, false);
+        await CheckExit(true, false, whileStarting: true);
         foreach (var version in new[] { "3.36.99", "not-a-version" })
         {
             try { RoomsPilot.CheckSqliteVersion(version); throw new Exception("Unsupported SQLite accepted"); }

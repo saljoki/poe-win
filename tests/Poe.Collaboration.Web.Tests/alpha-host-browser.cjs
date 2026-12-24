@@ -74,6 +74,15 @@ if (!host || !process.env.ALPHA_CLIENT_PFX || !stateFile) { console.error('Set A
         // With ALPHA_CONTROLS=1 (a host whose turns take a few seconds) steering, pause and resume are required.
         if (process.env.ALPHA_CONTROLS === '1') {
           await page.getByRole('button', { name: 'Pause' }).waitFor();
+          // The fixture signals admission for each new room. Steering earlier can invalidate the claim.
+          if (process.env.ALPHA_DISPATCH_DIR) {
+            const signal = path.join(process.env.ALPHA_DISPATCH_DIR, 'dispatched-' + (rooms.length + 1));
+            const deadline = Date.now() + 30000;
+            while (!fs.existsSync(signal)) {
+              if (Date.now() >= deadline) throw new Error('The first turn never reached its adapter in ' + title);
+              await page.waitForTimeout(50);
+            }
+          }
           await act(async () => { await page.getByRole('textbox', { name: 'Steering message' }).fill('Keep the comparison to three points.');
             await page.getByRole('button', { name: 'Send steer' }).click(); },
             () => page.locator('#messages article[data-kind=steer]').getByText('Keep the comparison to three points.').waitFor({ timeout: 90000 }));

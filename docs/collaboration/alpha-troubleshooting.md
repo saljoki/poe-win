@@ -93,7 +93,7 @@ No firewall rule is needed, because loopback traffic does not leave the machine.
 
 Stop at once and do not accept. Then:
 
-1. Cancel the room in the dashboard, or close the host window.
+1. Cancel the room in the dashboard, or [press Ctrl+C in the host window](release.md#stopping-the-host).
 2. Run preflight. `env.routes WARN` lists any API-key, cloud-route or proxy **variable names** set for your account or the machine, without their values. Remove them in System Properties, Environment Variables, both user and system, then sign the seats out and back in.
 3. For Antigravity, check that **AI Credit Overages** is **Never** and that **Use AI Credits** is off, then run `PoeWin.exe rooms-provider antigravity enrollment-check <seat profile directory>` as the seat account again ([google.md](google.md#3-enrollment-check-and-record)).
 4. Compare your usage and credit pages with the values you noted before. Report any change on the release issue.
@@ -112,8 +112,9 @@ The dashboards write most reasons out. For `hostStopped` the two-seat page says 
 
 | You see | What it means | Fix |
 | --- | --- | --- |
-| A room paused with `hostStopped` | The host stopped (or you signed out or rebooted) during a turn. | Read the transcript, then resume. The same slot is tried again with a fresh turn. |
-| A room paused with `turnUnknown` or `recoveredUnknown` | Poe could not confirm how a turn ended. | Read the transcript and the drill summary before resuming. Do not resume on a guess. |
+| A room paused with `hostStopped` | The host stopped while the room was running. | Read the transcript, then resume. A turn that was cancelled is tried again with a fresh turn. If an Alpha room offers no Resume, check first on the dashboard that both agents show `Ready`. If they do, its deadline has passed, or the agent's answer had not been written yet when the host stopped, because it came after the stop or the database was busy: cancel the room. |
+| `Rooms host stop was not clean` in the host window | The host could not finish a turn or write a pause in time. | Leave the window open until it closes by itself, then start the host again and read the transcript. See [release.md: Stopping the host](release.md#stopping-the-host). |
+| A room paused with `turnUnknown` or `recoveredUnknown` | Poe could not confirm how a turn ended, for example because the host window was closed, you signed out or Windows restarted during the turn. | Read the transcript and the drill summary before resuming. Do not resume on a guess. An Alpha room can then only be cancelled. |
 | A room paused with "Refused because: Policy decision unrecorded" | The host could not write its record of the decision, so it refused the turn. | Cancel the room and stop the host. Check that the disk is not full and that no other program has `rooms\data\policy-decisions.sqlite` open. Then start the host again. |
 | The host exits with a message that starts with `policy-decisions.sqlite` | The record of policy decisions was altered, is damaged or belongs to something else. | The folder admits only `poe-rooms`, so an administrator's window is refused. In a window of that account (the first two commands of onboarding C3), move `rooms\data\policy-decisions.sqlite`, and any `-wal` and `-shm` file beside it, to a folder in its profile and keep them. The next start creates a new file. Your rooms are in other files and stay as they are. |
 | Repeated scheduler warnings in the host window | Another process holds the database, or the store has a problem. | Stop the host, check that no other `PoeWin.exe rooms` runs, then start it again. |

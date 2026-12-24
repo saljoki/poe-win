@@ -148,11 +148,39 @@ The host records the use of the approval in its own store before the provider ge
 
 ## Scheduler operation
 
-While idle, the synthetic pilot examines the paged room inventory once a second. A failed pass leaves the coordinator and its pending settlement available for the next pass. After consecutive failures the retry delay doubles from one second to a maximum of 16 seconds. A successful pass restores the one-second interval. Repeated scheduler warnings warrant checking the private store and other processes holding it. An unexpected scheduler exit stops the host with a nonzero status. An operator-requested shutdown exits successfully. Check startup recovery before resuming an interrupted room.
+While idle, the synthetic pilot examines the paged room inventory once a second. A failed pass leaves the coordinator and its pending settlement available for the next pass. After consecutive failures the retry delay doubles from one second to a maximum of 16 seconds. A successful pass restores the one-second interval. Repeated scheduler warnings warrant checking the private store and other processes holding it. An unexpected scheduler exit stops the host with a nonzero status. A stop that you request exits with code 0 only if it was [clean](#stopping-the-host). Check startup recovery before resuming an interrupted room.
 
 The full inventory poll suits this small pilot. A larger installation needs a measured active-room query or queue.
 
-A host stopping with a turn in flight records the turn as Cancelled and pauses the room with `hostStopped`. A provider returning Unknown pauses it with `turnUnknown`, also when the host is stopping or a deadline has passed. That turn is recorded as Unknown with the provider's diagnostic, such as `runtime.cleanup_unverified`. Resume explicitly to attempt the same slot with a fresh turn ID. An abandoned claim discovered at startup still uses `recoveredUnknown`.
+### Stopping the host
+
+Press Ctrl+C or Ctrl+Break in the host's window. Every profile stops in the same order ([Amendment 4](../specs/rooms-contract-v1-amendments.md#11-amendment-4)):
+
+1. The host starts no new turn and cancels the turn in flight at once. It records that turn as Cancelled and pauses the room with `hostStopped`. An Alpha room whose deadline has passed by then is completed instead, because it could not be resumed. A provider returning Unknown pauses it with `turnUnknown`, also when the host is stopping or a deadline has passed. That turn is recorded as Unknown with the provider's diagnostic, such as `runtime.cleanup_unverified`.
+2. It closes the dashboard's connections. A connection that is still open after five seconds is dropped.
+3. It pauses a room that is still running between turns. If the room is over, because its last turn is recorded or its time has run out, it completes the room instead. An Alpha room is also over if a turn failed and the discussion cannot go on. There is then nothing to resume.
+
+If the database is busy, the host tries to write a turn's outcome or a pause again until the time runs out. A refusal that cannot change ends the stop at once. The host has 30 seconds for all of this, the .NET default.
+
+A stop that arrives while the scheduler and the dashboard are starting works the same way. The window can then show the .NET error `Hosting failed to start`, and a line which says that the host was stopped while it was starting. A start that fails by itself is not such a stop, even if you had pressed Ctrl+C, for example when the database stays busy for more than five seconds. The host then exits with code 1 without event 5102 and pauses nothing.
+
+Nothing resumes a paused room for you. What you can do depends on the profile:
+
+- **Two-seat pilot:** the time that the host is down uses none of the paused room's budget. Resume the room to attempt the same slot with a fresh turn ID.
+- **Alpha:** the room's deadline is a fixed time, and it keeps running while the host is down. Until then you can resume a room that was paused between turns or whose turn was confirmed as stopped. Resume can be missing for two reasons:
+  - An agent in the room is not available. Check first on the dashboard that both agents show `Ready`. If one does not, the room may only be waiting for it.
+  - The room cannot go on. Its deadline has passed, or a turn has ended without a recorded answer, for example with `turnUnknown`. A room that shows `hostStopped` can also be in this state: the agent's answer had not been written yet when the host stopped, because it came after the stop or because the database was busy. Cancel the room.
+
+**Exit code 0** means that the stop was clean: the scheduler finished, and every turn's outcome and every pause was written within that time. **Exit code 1** means that the stop was not clean, or that the host failed for another reason. Ctrl+C during the one-shot synthetic exercise, before the host serves anything, also gives 1.
+
+After an unclean stop the window shows event 5102, `Rooms host stop was not clean`. If the time runs out, the host logs it at that moment, even while the database is locked. After that it only finishes what belongs to a turn. In the two-seat pilot, a pause that is already being written can still land, but the stop stays unclean. If a turn is still settling, or the database still refuses its outcome or the pause that follows, the host keeps the database open until both are written, for at most 13 minutes, and then exits. Leave the window open until then.
+
+Closing the window, `Stop-Process`, signing out and restarting Windows end the process at once, so nothing in this section happens. This follows from the .NET and Windows documentation. The automated checks cover the stop itself, not the keys or the window.
+
+After an unclean stop, or after the process was ended at once, the next start does this:
+
+- A turn without an outcome is recorded as Unknown with `recoveredUnknown`, and its room is paused unless it was cancelled. In the Alpha profile this also [holds the agent's account](alpha-host.md#dashboard-contract).
+- In the two-seat pilot, a room that was still running between turns continues without being asked, and the time the host was down counts against its budget. In the Alpha profile that room is paused with `hostStopped`, or completed if it is over.
 
 ## Rollback
 
@@ -326,7 +354,7 @@ The Codex seat also needs `AcceptedRisks`:
 
 ### 8. Restart the Rooms host
 
-Stop the host if it runs (close its window, or `Stop-Process` its `PoeWin.exe rooms` process), then start the installed image as `poe-rooms` from your elevated window. The image's path is read from the installation:
+[Stop the host](#stopping-the-host) if it runs, then start the installed image as `poe-rooms` from your elevated window. The image's path is read from the installation:
 
 ```powershell
 $installed = [IO.File]::ReadAllText('C:\Program Files\PoeWin\state\version')

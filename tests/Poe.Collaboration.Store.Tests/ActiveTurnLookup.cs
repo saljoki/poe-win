@@ -16,7 +16,9 @@ internal static partial class Program
             Room? Find(long version, Guid? turn = null, Guid? agent = null, string? sha = null, Guid? id = null) =>
                 db.FindActiveTurnAsync(id ?? room.RoomId, version, turn ?? request.TurnId, agent ?? request.AgentId,
                     sha ?? digest, None).GetAwaiter().GetResult();
+            bool Open() => db.HasOpenTurnAsync(None).GetAwaiter().GetResult();
             Check(Find(room.Version) == null, "read-only lookup cannot acquire an absent claim");
+            Check(!Open(), "a store without a claim has no open turn");
             var claim = db.ClaimAsync(request, room.Version, None).Result;
             var version = claim.Room.Version;
             Check(claim.Disposition == ClaimDisposition.Acquired && Find(version)?.RoomId == room.RoomId,
@@ -27,6 +29,7 @@ internal static partial class Program
                 "every stored turn identity and digest must match independently");
             var paused = Append(db, claim.Room, "pause", new StateWrite(RoomState.Paused, RoomReasons.OperatorPause));
             Check(Find(paused.Version) == null, "lookup withholds a paused room even at its current version");
+            Check(Open(), "a claim without an outcome is an open turn, also in a paused room");
             var resumed = Start(db, paused);
             Check(Find(resumed.Version) == null, "restarting a room cannot revive the interrupted original turn");
             // Separate the disposition predicate from room state and interruption through a fresh turn.
@@ -38,6 +41,7 @@ internal static partial class Program
             var secondDigest = Convert.ToHexStringLower(SHA256.HashData(Wire.Encode(second)));
             Check(Find(completed.Version, turn: second.TurnId, sha: secondDigest) == null,
                 "a completed turn stays unavailable in a still-running room");
+            Check(!Open(), "a completed turn is not an open one");
         }
         finally { dir.Delete(true); }
     }

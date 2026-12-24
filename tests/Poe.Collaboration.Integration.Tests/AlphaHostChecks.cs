@@ -25,7 +25,7 @@ using Poe.Providers;
 using Poe.Usage;
 using PoeWin;
 
-internal static class AlphaHostChecks
+internal static partial class AlphaHostChecks
 {
     const string Prefix = AlphaRoomsEndpoints.Prefix;
     const string Rooms = Prefix + "/rooms";
@@ -81,6 +81,7 @@ internal static class AlphaHostChecks
         await CheckHeldSeatAsync(server, peer, "UsageLimited", TurnStatus.UsageLimited);
         await CheckHeldSeatAsync(server, peer, "AuthRequired", TurnStatus.AuthRequired);
         await CheckStorageLinksAsync(server, peer);
+        await CheckHostStopAsync(server, peer, listener);
         if (listener) await CheckHttpAsync(server, peer, stranger);
     }
 
@@ -819,7 +820,12 @@ internal static class AlphaHostChecks
             var begun = new HashSet<Guid>();
             var hooks = new AlphaHostHooks(a => new Observer(a, async (request, ct) =>
             {
-                await Task.Delay(TimeSpan.FromSeconds(begun.Add(request.RoomId) ? 30 : 2), ct);
+                bool first = begun.Add(request.RoomId);
+                // The page offers Pause while admission is still checking the claimed revision.
+                // Signal the browser only after the first turn has actually reached its adapter.
+                if (first && suite is not null)
+                    File.WriteAllText(Path.Combine(root, $"dispatched-{begun.Count}"), "");
+                await Task.Delay(TimeSpan.FromSeconds(first ? 30 : 2), ct);
                 return await a.InvokeAsync(request, ct);
             }));
             foreach (string? phase in suite is null ? new string?[] { null } : ["journey", "reopen"])
@@ -838,6 +844,7 @@ internal static class AlphaHostChecks
                 foreach (var (name, value) in new[] { ("ALPHA_HOST", $"https://127.0.0.1:{port}"), ("ALPHA_CLIENT_PFX", pfx),
                     ("ALPHA_STATE", Path.Combine(root, "rooms.json")), ("ALPHA_PHASE", phase), ("ALPHA_CONTROLS", "1") })
                     start.Environment[name] = value;
+                start.Environment["ALPHA_DISPATCH_DIR"] = root;
                 using var browser = Process.Start(start)!;
                 await browser.WaitForExitAsync();
                 Check(browser.ExitCode == 0, "alpha dashboard " + phase + " in a browser against the real host");
