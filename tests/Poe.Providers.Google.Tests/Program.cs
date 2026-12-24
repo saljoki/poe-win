@@ -83,6 +83,17 @@ try
         }
         Check(Past("quota-after-init") == "Limit limit" && Past("quota-before-init") == "Limit limit" && Past("success") == "Turn data_after_result" && Past("init-only") == "Turn stream_too_large",
             $"output past the size limit after a result leaves a quota stop in it standing ({Past("quota-after-init")}, {Past("quota-before-init")}, {Past("success")}, {Past("init-only")})");
+        // The same when one read brings the end of the result together with what crosses the limit, wherever the limit then falls.
+        string Together(string scenario, int spare)
+        {
+            byte[] first = Scenarios.For(scenario, cwd).Stdout;
+            if (first.Length + spare + 100 > 8192) return "more than one read";
+            try { AntigravityStream.ReadAsync(new MemoryStream([.. first, .. new byte[spare + 100]]), cwd, AntigravityInvocation.InitModels, first.Length + spare, default).GetAwaiter().GetResult(); return "read"; }
+            catch (AntigravityStreamException e) { return e.Stop + " " + e.Code; }
+        }
+        foreach (int spare in new[] { 0, 1, 50 })
+            Check(Together("quota-after-init", spare) == "Limit limit" && Together("quota-before-init", spare) == "Limit limit" && Together("success", spare) == "Turn data_after_result",
+                $"one read that holds the result and crosses the limit {spare} bytes behind it leaves a quota stop standing ({Together("quota-after-init", spare)}, {Together("quota-before-init", spare)}, {Together("success", spare)})");
     }
     // The public reader: neither its result nor its stops expose the CLI's error text.
     var secretRun = Scenarios.For("credential-in-error", cwd);

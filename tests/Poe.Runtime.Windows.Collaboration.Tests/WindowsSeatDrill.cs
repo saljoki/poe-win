@@ -505,6 +505,18 @@ internal static class WindowsSeatDrill
             execution=launcher.LaunchAsync(new AgentRegistration(native.AgentId,native.ProviderId,native.ModelId,capabilities,
                 "fixture."+native.FamilyName,true,Entitlement.Permitted),request,stop.Token);
         }
+        // For a turn that ended as it should not: the step that left its cleanup unproven, from the worker's report at the end of the turn.
+        async Task<string> CleanupReport(byte[] sample)
+        {
+            try
+            {
+                using var soon=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await measured.WaitAsync(soon.Token);
+                await measure.ReadExactlyAsync(sample,soon.Token);
+                return "; cleanup: "+Cleanup(sample);
+            }
+            catch(Exception e) when(e is IOException or OperationCanceledException){return "; no report from the worker";}
+        }
         string phase="broker activation";
         try
         {
@@ -524,7 +536,7 @@ internal static class WindowsSeatDrill
             {
                 var denied=await execution.WaitAsync(timeout.Token);
                 if(denied.Status!=TurnStatus.Denied || denied.DiagnosticCode!=expectedCode)
-                    throw new InvalidDataException($"{seat.Name}/{mode}: unexpected pre-start outcome {denied.Status}/{denied.DiagnosticCode}; connected={measured.IsCompletedSuccessfully}");
+                    throw new InvalidDataException($"{seat.Name}/{mode}: unexpected pre-start outcome {denied.Status}/{denied.DiagnosticCode}{await CleanupReport(new byte[MetricsFrame])}");
                 phase="pre-start measurement";
                 await measured.WaitAsync(timeout.Token);
                 var bytes=new byte[MetricsFrame];
@@ -571,19 +583,7 @@ internal static class WindowsSeatDrill
                 (mode switch{"complete" or "tools"=>TurnStatus.Success,"cancel"=>TurnStatus.Cancelled,"limit"=>TurnStatus.UsageLimited,_=>TurnStatus.TimedOut},null);
             bool returned=result.Status==expected && (code==null || result.DiagnosticCode==code) && (expected!=TurnStatus.Success || (mounted?result.Answer!.Contains(DrillTools.Text):result.Answer=="synthetic seat response"));
             byte[] sample=new byte[MetricsFrame];
-            string cleanup="";
-            if(!returned)
-            {
-                // The worker reports at the end of its turn, so what went wrong is known by now, or soon.
-                try
-                {
-                    using var soon=new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                    await measured.WaitAsync(soon.Token);
-                    await measure.ReadExactlyAsync(sample,soon.Token);
-                    cleanup="; cleanup: "+Cleanup(sample);
-                }
-                catch(Exception e) when(e is IOException or OperationCanceledException){cleanup="; no report from the worker";}
-            }
+            string cleanup=returned?"":await CleanupReport(sample);
             Program.Require(returned,$"{seat.Name}/{mode}: launcher returned {result.Status} ({result.DiagnosticCode??"ok"}), expected {expected}{cleanup}");
             if(tools!=null)Program.Require(tools.Reads==1 && await tools.LastTokenStatus()==401,
                 $"{seat.Name}/{mode}: the seat's own account read one room message through the broker, and its token is dead once the turn has ended");

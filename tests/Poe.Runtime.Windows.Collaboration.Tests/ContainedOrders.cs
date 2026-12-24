@@ -307,5 +307,16 @@ internal static class ContainedOrders
                 $"{label}: {launched?.Status} ({launched?.DiagnosticCode??"ok"}), {told.Status} for the caller, and the next room {(launches>1?"starts the client":"is held")}");
         }
         foreach(var report in await Task.WhenAll(from ending in Antigravity().Concat(Grok()) from order in Orders.Keys from stop in Stops select Row(ending,order,stop)))report();
+        // A stop that is there before Antigravity has its prompt: the prompt is not sent, and its input ends all the same.
+        foreach(bool stopped in new[]{false,true})
+        {
+            var (home,folder,file,pinned)=ContainedChecks.Place(root,NativeSeatProvider.Antigravity);
+            using var plan=pinned.Prepare(file,home,folder,"the room prompt",out var refusal)??throw new InvalidDataException(refusal);
+            Wire input=new(),output=new(),error=new();output.End();error.End();
+            ContainedTurn.Drop(plan.ConverseAsync(input,output,error,Task.FromResult<int?>(1),new CancellationToken(stopped)));
+            using var sent=new StreamReader(input);
+            string text=await ContainedChecks.Soon(sent.ReadToEndAsync(),"Antigravity: the end of its input");
+            check(text.Contains("the room prompt")!=stopped,$"Antigravity: a turn {(stopped?"that is stopped before its prompt is sent sends nothing":"sends its prompt")}");
+        }
     }
 }
