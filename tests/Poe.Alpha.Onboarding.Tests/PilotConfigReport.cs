@@ -8,7 +8,7 @@ namespace Poe.Alpha.Onboarding;
 /// this class. It mirrors the host's strict reading (case-sensitive members, no unknown or
 /// duplicate members, 8 KiB). The host remains the authority; this only explains likely refusals.
 /// HostFeatureChecks in the Rooms integration tests runs one table of files through this class and
-/// through the host, and fails when the two disagree about <c>Features</c>.
+/// through the host, and fails when the two disagree about <c>Features</c> or <c>Seats</c>.
 /// </summary>
 public static class PilotConfigReport
 {
@@ -79,12 +79,7 @@ public static class PilotConfigReport
                 }
             }
 
-            bool listed = root.TryGetProperty("Seats", out var list) && list.ValueKind == JsonValueKind.Array;
-            var refusal = Refusal(features, listed ? [.. list.EnumerateArray()] : []);
-            if (!on)
-                return refusal is { } off ? Bad(off.Code, off.Detail)
-                    : new(true, "config.disabled", "Rooms is switched off (\"Enabled\": false). The host prints 'Rooms pilot disabled.' and exits.", false, null, 0, [], [], null);
-
+            // Seats are checked whether or not Rooms is on, so that a mistake shows before it is switched on.
             var families = new List<string>();
             var ids = new HashSet<Guid>();
             if (root.TryGetProperty("Seats", out var seats) && seats.ValueKind != JsonValueKind.Null)
@@ -111,7 +106,9 @@ public static class PilotConfigReport
                             : $"The {family} seat needs exactly \"AcceptedRisks\": [\"{string.Join("\", \"", risks)}\"] after you have read the risk.", port);
                 }
             }
-            if (refusal is { } refused) return Bad(refused.Code, refused.Detail, port);
+            if (Refusal(features, seats.ValueKind == JsonValueKind.Array ? [.. seats.EnumerateArray()] : []) is { } refused) return Bad(refused.Code, refused.Detail, port);
+            if (!on)
+                return new(true, "config.disabled", "Rooms is switched off (\"Enabled\": false). The host prints 'Rooms pilot disabled.' and exits.", false, null, 0, [], [], null);
             features.Sort(StringComparer.Ordinal);
             string mode = features.SequenceEqual(["AlphaRoom"]) ? "Alpha Rooms profile: operator-created rooms with synthetic agents; needs a build that includes A01 #184" +
                     (families.Count > 0 ? ". The claude and codex seats are shown but cannot be used" : "")

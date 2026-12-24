@@ -75,8 +75,10 @@ internal static class ActivationChecks
             var entry=new Dictionary<string,object?>{["Family"]=seat.FamilyName,["AgentId"]=seat.AgentId,["ProviderId"]=seat.ProviderId,["ModelId"]=seat.ModelId,
                 ["AccountSid"]=seat.AccountSid,["Executable"]=seat.Executable,["ExecutableSha256"]=seat.ExecutableSha256,["ScriptSha256"]=seat.ScriptSha256,["OperatorConsentUtc"]="2026-12-04T10:00:00Z",["AcceptedRisks"]=risks};
             if(without!=null)entry.Remove(without);
-            return PilotConfigReport.Read(JsonSerializer.SerializeToUtf8Bytes(new {Enabled=true,Port=8741,ServerCertificate=new string('1',64),
+            bool Valid(bool enabled)=>PilotConfigReport.Read(JsonSerializer.SerializeToUtf8Bytes(new {Enabled=enabled,Port=8741,ServerCertificate=new string('1',64),
                 OperatorCertificate=new string('2',64),Seats=new[]{entry}}),DateTimeOffset.UtcNow).Valid;
+            // A seat that is wrong is reported before Rooms is switched on.
+            return Valid(true)==Valid(false)?Valid(true):throw new InvalidDataException("The onboarding preflight judges a seat differently while Rooms is switched off.");
         }
         var families=Enum.GetValues<NativeFamily>();
         string[] known=[..families.SelectMany(f=>SeatRisks.Required(f)).Distinct()];

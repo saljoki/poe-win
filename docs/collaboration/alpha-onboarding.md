@@ -373,7 +373,7 @@ This part uses your subscriptions. Follow [release.md: Live pilot](release.md#li
 | 4. Create the two seat accounts | **Owner action** | `poe-claude` and `poe-codex`: ordinary users, not administrators, used for nothing else. |
 | 5. Enrol the seats | Automatic, after you type the passwords | `Enable-RoomSeats.ps1` checks each password, records the pinned executables, creates the seat tasks, capture folders and usage hold records, and prints the `Seats` fragment. |
 | 6. Sign each seat in, then sign it out | **Owner action** | Sign in to Windows as the seat, start the client by its full path and complete the vendor's own subscription sign-in. Then **sign out of Windows fully**. Do not copy login files between accounts. |
-| 7. Add the Seats entry | **Owner action** | Paste the fragment, add your consent time in UTC ending in `Z`, and add `AcceptedRisks` to the Codex seat. Run preflight: `rooms.config` must be `PASS`. |
+| 7. Add the Seats entry | **Owner action** | Paste the fragment, add your consent time in UTC ending in `Z`, and add `AcceptedRisks` to the Codex seat. Run preflight: `rooms.config` must be `PASS`. It checks `Seats` with `"Enabled": false` too, so you can correct a mistake before you switch Rooms on. |
 | 8. Restart the host | **Owner action** | Part C5. |
 | 9. The check run | Automatic | `LivePilotDrill.ps1` changes nothing and calls no model. Fix every `FAIL` and run it again. |
 | 10. The consent run | Automatic, with your consent | `LivePilotDrill.ps1 -Consent` runs one room, and a second one if the first pauses before Codex has had its turn: at most two Claude turns and one Codex turn. |

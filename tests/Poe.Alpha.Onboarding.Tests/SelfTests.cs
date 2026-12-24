@@ -365,6 +365,18 @@ internal static class SelfTests
         Check(R(basic + $",\"Seats\":[{Seat("claude").Replace("claude", "grok")}]}}").Code == "config.seats", "an unknown seat family refuses");
         Check(R(basic + $",\"Seats\":[{Seat("claude").Replace("\"Family\"", "\"Password\":\"x\",\"Family\"")}]}}").Code == "config.seats", "an unknown seat member refuses");
         Check(R(basic + $",\"ConfigVersion\":2,\"Features\":{{\"SyntheticRoom\":true}},\"Seats\":[{Seat("claude")}]}}").Code == "config.mixed", "seats with feature switches refuse");
+
+        // A mistake in Seats is reported while Rooms is still switched off, as it would be afterwards.
+        foreach (var (what, list) in new[] {
+            ("a codex seat without its accepted risk", Seat("codex", risk: false)), ("a consent in the future", Seat("claude", "2026-12-13T10:00:00Z")), ("no consent", Seat("claude", "")),
+            ("a repeated family", Seat("claude") + "," + Seat("claude")), ("an unknown family", Seat("claude").Replace("claude", "grok")), ("a damaged hash", codex.Replace(hash, hash[1..])),
+            ("an unknown member", Seat("claude").Replace("\"Family\"", "\"Password\":\"x\",\"Family\"")), ("something that is not a seat", "1") })
+        {
+            var (now, later) = (R(off + $",\"Seats\":[{list}]}}"), R(basic + $",\"Seats\":[{list}]}}"));
+            Check(!now.Valid && !later.Valid && now.Code == later.Code && now.Detail == later.Detail, $"seats with {what} refuse while Rooms is switched off");
+        }
+        Check(R(off + ",\"Seats\":{}}").Code == "config.seats", "Seats that are not a list refuse while Rooms is switched off");
+        Check(R(off + $",\"Seats\":[{Seat("claude")},{Seat("codex")}]}}") is { Valid: true, Code: "config.disabled", Enabled: false, Seats: 0, OperatorPin: null }, "good seats leave Rooms reported as switched off");
     }
 
     // ---- machine checks (offline parts) ----------------------------------------------------------
