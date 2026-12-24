@@ -126,16 +126,34 @@ foreach(var (body,code,name) in new[]{
 {
     Check(await Decode(body.Insert(1,input+output)) is {Answer:null} complete && complete.DiagnosticCode==code && complete.Usage==new TokenUsage(7,5),
         name+" keeps a complete token report");
-    foreach(var partial in new[]{input,output,input+"\"eval_count\":-1,",input+"\"eval_count\":null,",output+"\"prompt_eval_count\":\"7\","})
-        Check(await Decode(body.Insert(1,partial)) is {Usage:null} refused && refused.DiagnosticCode==code,name+" reports no usage from "+partial);
+    foreach(var (counts,known) in new (string,TokenUsage?)[]{(input,new(7,null)),(output,new(null,5)),(input+"\"eval_count\":-1,",new(7,null)),
+        (input+"\"eval_count\":null,",new(7,null)),(output+"\"prompt_eval_count\":\"7\",",new(null,5)),
+        ("\"prompt_eval_count\":9007199254740992,\"eval_count\":200000,",new(null,200000)),("\"prompt_eval_count\":-1,\"eval_count\":1.5,",null)})
+        Check(await Decode(body.Insert(1,counts)) is {Answer:null} refused && refused.DiagnosticCode==code && refused.Usage==known,
+            name+" keeps every usable count of "+counts);
 }
+Check(await Decode(terminal.Insert(1,input+"\"eval_count\":-1,")) is {DiagnosticCode:"reply.invalid-terminal"} half && half.Usage==new TokenUsage(7,null),
+    "an unusable count refuses the reply and the other count is still reported");
 Check(await Decode(terminal.Insert(1,input+"\"eval_count\":378,")) is {DiagnosticCode:"reply.invalid-terminal"} over && over.Usage==new TokenUsage(7,378),
     "output over the room grant is refused and still reported");
+// The host reserves the context window. A lower complete report would release the rest, so counts that are not final must fill it.
+string Counts(TokenUsage usage)=>(usage.InputTokens is {} i?$"\"prompt_eval_count\":{i},":"")+(usage.OutputTokens is {} o?$"\"eval_count\":{o},":"");
+int reserved=approved.ContextTokens;
+TokenUsage[] within=[new(7,5),new(reserved-5,4),new(reserved-1,null)];
+TokenUsage[] beyond=[new(reserved-5,5),new(null,200000),new(Wire.MaxExactInteger,Wire.MaxExactInteger)];
 foreach(var (body,name) in new[]{
     (terminal.Replace("true","false"),"unfinished response"),
+    (terminal.Replace("\"done\":true,",""),"response without a final mark"),
     (terminal.Replace(LocalProvider.Model,"other"),"model mismatch"),
+    (terminal.Replace("\""+LocalProvider.Model+"\"","7"),"unreadable model"),
     (terminal.Replace("\"done\":","\"error\":\"private\",\"done\":"),"error in final frame")})
-    Check(await Decode(body.Insert(1,input+output)) is {DiagnosticCode:"reply.invalid-terminal",Usage:null},name+" is no complete token report");
+{
+    foreach(var counts in within)
+        Check(await Decode(body.Insert(1,Counts(counts))) is {DiagnosticCode:"reply.invalid-terminal",Usage:null},name+" is no complete token report "+counts);
+    foreach(var counts in beyond)
+        Check(await Decode(body.Insert(1,Counts(counts))) is {Status:TurnStatus.Failed,DiagnosticCode:"reply.invalid-terminal"} kept && kept.Usage==counts,
+            name+" cannot hide a use of the whole window "+counts);
+}
 Check((await Decode(terminal.Insert(1,$"\"prompt_eval_count\":{approved.ContextTokens-1},"))).Usage==new TokenUsage(approved.ContextTokens-1,null),"measured input below enrollment boundary accepted");
 Check((await Decode(terminal.Insert(1,"\"eval_count\":0,"))).Usage==new TokenUsage(null,0) &&
     (await Decode(terminal.Insert(1,"\"prompt_eval_count\":-1,"))).Status==TurnStatus.Failed &&
@@ -216,12 +234,35 @@ using(var handler=new FakeTransport((_,_)=>{
     Check((await Adapter(handler).InvokeAsync(turn,default)).DiagnosticCode=="reply.invalid-terminal","invalid UTF-8 answer withheld");
 using(var handler=new FakeTransport((_,_)=>throw new HttpRequestException("fixture-private")))
     Check((await Adapter(handler).InvokeAsync(turn,default)).Status==TurnStatus.Unknown && handler.Sends==2,"lost transport reply never switches or retries");
+// Each stop follows the last byte of the reply, so its answer is withheld and its token counts are known.
+foreach(var (source,status,code) in new[]{("caller",TurnStatus.Cancelled,"turn.cancelled"),("deadline timer",TurnStatus.TimedOut,"turn.timed-out"),
+    ("deadline clock",TurnStatus.TimedOut,"turn.timed-out"),("closing fault",TurnStatus.Unknown,"turn.unknown-no-retry")})
+foreach(var counts in within.Concat(beyond))
+{
+    using var caller=new CancellationTokenSource();
+    var before=clock.GetUtcNow();
+    int closes=0;
+    using var handler=new FakeTransport((_,_)=>Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){
+        Content=new StreamContent(new EndingStream(Encoding.UTF8.GetBytes(terminal.Insert(1,Counts(counts))),()=>{
+            if(source=="caller") caller.Cancel();
+            else if(source=="deadline timer") clock.Expire!();
+            else if(source=="deadline clock") clock.Now=turn.DeadlineUtc;
+            else if(++closes>1) throw new IOException("fixture"); // the body closes first, then the response
+        }))}));
+    var late=await Adapter(handler).InvokeAsync(turn,caller.Token);
+    clock.Now=before;
+    late.Validate();
+    Check(late.Status==status && late.DiagnosticCode==code && late.Answer==null && late.Usage==(beyond.Contains(counts)?counts:null),
+        source+" after the reply withholds the answer and keeps only a use of the whole window "+counts);
+}
 await InventoryChecks.Run(handler=>Adapter(handler),turn,clock,Check);
 await EnrolledOllamaChecks.Run(agent,turn,clock,Check);
 await BudgetChecks.Run(Check);
 Console.WriteLine($"{passes} additional-provider assertions passed.");
 
 internal sealed class UncountedStream(byte[] bytes):MemoryStream(bytes) {public override bool CanSeek=>false;}
+internal sealed class EndingStream(byte[] bytes,Action closed):MemoryStream(bytes)
+{protected override void Dispose(bool disposing) {base.Dispose(disposing);closed();}}
 internal sealed class FixtureClock:TimeProvider
 {
     public Action? Expire;

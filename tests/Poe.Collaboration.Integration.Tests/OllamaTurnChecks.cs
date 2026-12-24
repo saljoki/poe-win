@@ -176,7 +176,8 @@ internal static class OllamaTurnChecks
         }
 
         internal void Reopen() { CloseStores(); OpenStores(); }
-        internal void Advance(TimeSpan by) { policy.Clock.UtcNow += by; Clock.Run(); }
+        internal void Advance(TimeSpan by) { Skip(by); Clock.Run(); }
+        internal void Skip(TimeSpan by) => policy.Clock.UtcNow += by;
 
         internal void RevokeGrant() => grants.RevokeGrant(grant.GrantId);
         internal void PauseRoom() => Append("pause", new StateWrite(RoomState.Paused, RoomReasons.OperatorPause));
@@ -192,13 +193,13 @@ internal static class OllamaTurnChecks
             command.ExecuteNonQuery();
         }
 
-        internal static string Reply(int? input, string answer = "synthetic answer", int output = 4, bool tools = false)
+        internal static string Reply(long? input, string answer = "synthetic answer", long output = 4, bool tools = false, bool done = true)
         {
             var message = new Dictionary<string, object?> { ["role"] = "assistant", ["content"] = answer };
             if (tools) message["tool_calls"] = Array.Empty<object>();
             var reply = new Dictionary<string, object?>
             {
-                ["model"] = LocalProvider.Model, ["done"] = true, ["done_reason"] = "stop", ["eval_count"] = output, ["message"] = message
+                ["model"] = LocalProvider.Model, ["done"] = done, ["done_reason"] = "stop", ["eval_count"] = output, ["message"] = message
             };
             if (input.HasValue) reply["prompt_eval_count"] = input;
             return Http(JsonSerializer.Serialize(reply));
@@ -237,6 +238,13 @@ internal static class OllamaTurnChecks
         internal bool Spent(UsageTotals expected) => ProviderSpent(expected) &&
             usage.Totals(project, BudgetDimension.Room, room.RoomId) == expected;
         internal bool ProviderSpent(UsageTotals expected) => usage.Totals(project, BudgetDimension.Provider, Agent.ProviderId) == expected;
+        // The room store accepts the outcome and shows its usage.
+        internal bool Records(TurnResult result)
+        {
+            rooms.CompleteAsync(room.RoomId, Turn.TurnId, result, null, default).GetAwaiter().GetResult();
+            var events = rooms.ReadAsync(room.RoomId, 0, 100, default).GetAwaiter().GetResult();
+            return events.Items.Single(e => e.Kind == EventKind.TurnCompleted).Turn is { } turn && turn.Status == result.Status && turn.Usage == result.Usage;
+        }
         internal bool Asked => Line?.Requests.Any(r => r.StartsWith("POST ", StringComparison.Ordinal) || r.Contains("fixture report")) == true;
 
         public void Dispose()
@@ -284,16 +292,40 @@ internal static class OllamaTurnChecks
                 name + " is refused and its complete token report is charged");
         }
         using (var w = new World { Chat = World.Reply(null, tools: true) })
-            Check((await w.InvokeAsync()).DiagnosticCode == "reply.tools-refused" && w.Spent(Kept),
+            Check((await w.InvokeAsync()).DiagnosticCode == "reply.tools-refused" && w.Spent(new(4, 0, 1, 0, Ceiling)),
                 "a refused reply with an incomplete token report keeps the whole ceiling charged");
-        using (var w = new World { Chat = World.Reply(9, output: 200_000) })
-        using (var later = new World(w))
+        const long most = Wire.MaxExactInteger;
+        foreach (var (name, chat, code, spent) in new (string, string, string, UsageTotals)[]
         {
+            ("output", World.Reply(9, output: 200_000), "reply.invalid-terminal", new(200_009, 0, 0, 0, 200_009)),
+            ("output beside no input count", World.Reply(null, output: 200_000, tools: true), "reply.tools-refused", new(200_000, 0, 1, 0, 200_000)),
+            ("input beside an unusable output count", World.Reply(200_000, output: -1), "reply.invalid-terminal", new(200_000, 0, 1, 0, 200_000)),
+            ("the sum of an unfinished reply", World.Reply(80_000, output: 80_000, done: false), "reply.invalid-terminal", new(160_000, 0, 0, 0, 160_000)),
+            ("the largest counts", World.Reply(most, output: most, tools: true), "reply.tools-refused", new(2 * most, 0, 0, 0, 2 * most))
+        })
+        {
+            using var w = new World { Chat = chat };
+            using var later = new World(w);
             // Without the overrun this budget has room for a second turn.
-            later.Fund(3 * Ceiling);
-            Check((await w.InvokeAsync()).DiagnosticCode == "reply.invalid-terminal" && w.Spent(new(200_009, 0, 0, 0, 200_009)),
-                "output reported above the reservation is charged in full although the reply is refused");
-            Check((await later.InvokeAsync()).Status == TurnStatus.Denied && later.Opens == 0, "a reported overrun stops the next turn at the provider budget");
+            later.Fund(2 * Ceiling);
+            var result = await w.InvokeAsync();
+            Check(result.DiagnosticCode == code && w.Spent(spent) && w.Records(result),
+                name + " reported above the reservation is charged in full although the reply is refused");
+            Check((await later.InvokeAsync()).Status == TurnStatus.Denied && later.Opens == 0, name + " above the reservation stops the next turn at the provider budget");
+        }
+        using (var w = new World { Chat = World.Reply(9, done: false) })
+            Check((await w.InvokeAsync()).DiagnosticCode == "reply.invalid-terminal" && w.Spent(Kept), "an unfinished reply's lower counts release nothing");
+        foreach (var (name, status, stop) in new (string, TurnStatus, Action<World>)[]
+        {
+            ("a revoked grant", TurnStatus.Unknown, w => w.RevokeGrant()), ("an approval that expired", TurnStatus.TimedOut, w => w.Skip(TimeSpan.FromMinutes(5)))
+        })
+        foreach (var (output, spent) in new (long, UsageTotals)[] { (4, Kept), (200_000, new(200_009, 0, 0, 0, 200_009)) })
+        {
+            using var w = new World { Chat = World.Reply(9, output: output) };
+            w.OnChat = () => stop(w);
+            var result = await w.InvokeAsync();
+            Check(result.Status == status && result.Answer is null && w.Spent(spent) && w.Records(result),
+                $"{name} withholds the reply and charges at least the ceiling for {output} output tokens");
         }
         using (var w = new World())
         {

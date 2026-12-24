@@ -96,6 +96,7 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolic
             var permit = new OllamaPermit(pin.EnrollmentId, pin.Revision, room.RoomId, turnId, agentId, pin.Agent.ProviderId,
                 requestSha256, room.Classification, consent.OutputTokens, expiry);
             // C30 counts input and output. The adapter enforces the pin's whole-context upper bound before reservation.
+            // It also passes on counts that are not final only if they reach that bound, so the reservation must equal it.
             return new(pin, permit, new(project, room.RoomId, pin.Agent.ProviderId), egress.GrantRevision, pin.ContextTokens, consent);
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return null; }
@@ -121,7 +122,7 @@ internal sealed class OllamaTurnAdmission(SqliteRoomStore rooms, CapabilityPolic
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
     }
 
-    // A complete report releases what the turn did not use. Without one the whole ceiling stays charged.
+    // A complete report releases what the turn did not use. Without one at least the whole ceiling stays charged.
     internal void SettleFixtureDispatch(OllamaAdmission admitted, TokenUsage? reported)
     {
         try { usage.SettleVendorUsage(admitted.Permit.TurnId, admitted.Scope, reported); }
