@@ -97,7 +97,7 @@ jobs:
           ./tests/LivePilotDrillChecks.ps1
           ./tests/PackageDrillChecks.ps1
       - name: Run the packaged Alpha room journey against the built Linux host
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.suites == 'collaboration'
         shell: pwsh
         run: ./tests/PackageDrillAlphaChecks.ps1
   windows-package:
