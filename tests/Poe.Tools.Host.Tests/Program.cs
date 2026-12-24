@@ -168,6 +168,33 @@ try
           audit.Any(a => a.Code == "read.unknown") && audit.Any(a => a.Code == "session.closed") && audit.Select(a => a.Sequence).SequenceEqual(audit.Select(a => a.Sequence).Order()),
         "the audit survives the restart, in order, with sessions, denials, claims and outcomes");
     Check(!audit.Any(a => a.Tool.Contains("secrets") || a.Code.Contains("plan")), "the audit records tool names and codes only, never arguments or output");
+    // REPLACE deletes the old row before it inserts the new one. The store's own connection must refuse that as well.
+    using (var sql = Inside(store2).CreateCommand())
+    {
+        const string columns = "turn_id, idem_key, digest, fingerprint, room_id, agent_id, tool, state, ending, content, claimed_utc, completed_utc";
+        string Rows()
+        {
+            sql.CommandText = """
+                SELECT (SELECT group_concat(turn_id || idem_key || digest || state || coalesce(content, ''), '|') FROM receipts) ||
+                       (SELECT group_concat(seq || at_utc || tool || code, '|') FROM audit)
+                """;
+            return (string)sql.ExecuteScalar()!;
+        }
+        string rows = Rows();
+        foreach (var (name, attempt) in new[] {
+            ("replacing completed receipts", $"INSERT OR REPLACE INTO receipts({columns}) SELECT {columns.Replace("content", "'forged'")} FROM receipts WHERE state = 2"),
+            ("replacing claimed receipts", $"REPLACE INTO receipts({columns}) SELECT {columns.Replace("digest", "'forged'")} FROM receipts WHERE state = 1"),
+            ("moving a claim over a completed receipt", "UPDATE OR REPLACE receipts SET (turn_id, idem_key) = (SELECT turn_id, idem_key FROM receipts WHERE state = 2 LIMIT 1) WHERE state = 1"),
+            ("deleting receipts", "DELETE FROM receipts"),
+            ("replacing audit rows", "INSERT OR REPLACE INTO audit(seq, at_utc, tool, code) SELECT seq, at_utc, tool, 'forged' FROM audit"),
+            ("deleting audit rows", "DELETE FROM audit") })
+        {
+            sql.CommandText = attempt;
+            bool stopped;
+            try { sql.ExecuteNonQuery(); stopped = false; } catch (SqliteException e) when (e.SqliteErrorCode == 19) { stopped = true; }
+            Check(stopped && Rows() == rows, name + " is refused and changes nothing");
+        }
+    }
     // ---- Review of 313e550: closing is revocation for the gateway's whole life ----
     var gateOpen = new TaskCompletionSource();
     var gateRelease = new TaskCompletionSource();
@@ -368,6 +395,8 @@ try
     SqliteReceiptStore.Open(fresh).Dispose();
     Check(stamped.AppId == SqliteReceiptStore.ApplicationId && stamped.Version == 1 && stamped.Journal == "wal" && Header(fresh) == stamped,
         "a new store stamps its application id and schema version, and reopens unchanged");
+    Check(RawFile(fresh).Objects == "table:audit|trigger:audit_append_only_d|trigger:audit_append_only_u|table:meta|trigger:receipt_completed_final|table:receipts|table:sqlite_sequence|table:turns",
+        "the protection against REPLACE is not stored, so an earlier build still opens the file");
     string interrupted = Path.Combine(root, "interrupted.db");
     using (var f = new SqliteConnection("Data Source=" + interrupted + ";Pooling=False"))
     {
@@ -418,6 +447,9 @@ finally
     SqliteConnection.ClearAllPools();
     try { Directory.Delete(root, true); } catch (IOException) { }
 }
+
+static SqliteConnection Inside(SqliteReceiptStore store) => (SqliteConnection)typeof(SqliteReceiptStore)
+    .GetField("connection", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(store)!;
 
 static int CountReceipts(string db, Guid turn)
 {
