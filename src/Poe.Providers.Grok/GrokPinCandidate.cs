@@ -22,7 +22,7 @@ public sealed partial record GrokPinCandidate(
     string? Version,
     string? Model,
     string Sha256,
-    // "matched", "not-supplied", "invalid" or "hash-mismatch".
+    // "matched", "not-supplied", "invalid", "hash-mismatch", or "not-checked" for one supplied with an executable that was never read.
     string PublishedSha256,
     GrokAuthenticodeResult Signature,
     DateTimeOffset InspectedUtc,
@@ -57,18 +57,20 @@ public sealed partial record GrokPinCandidate(
         if (version is null) refusals.Add("candidate.version-unreadable");
         string? model = reportedModel is { } m && ModelShape().IsMatch(m) ? m : null;
         if (model is null) refusals.Add("candidate.model-unreadable");
-        bool canonical = Path.IsPathFullyQualified(executable) && Path.GetFullPath(executable) == executable;
+        // On Windows also a drive-letter path, so that nothing below looks for a file on the network.
+        bool canonical = Path.IsPathFullyQualified(executable) && Path.GetFullPath(executable) == executable && (!OperatingSystem.IsWindows() || executable[1] == ':');
+        string uncompared = publishedSha256 is null ? "not-supplied" : "not-checked";
         if (!canonical || !GrokClientPin.CanonicalUnlinked(executable))
         {
-            refusals.Add(canonical ? "candidate.path-linked" : "candidate.path-not-absolute");
-            return new(executable, 0, version, model, "", "not-supplied", GrokAuthenticodeResult.NotAvailable, now, refusals.ToImmutable());
+            refusals.Add(!canonical ? "candidate.path-not-absolute" : Linked(executable) ? "candidate.path-linked" : "candidate.unreadable");
+            return new(executable, 0, version, model, "", uncompared, GrokAuthenticodeResult.NotAvailable, now, refusals.ToImmutable());
         }
         FileStream held;
         try { held = Reused.OperatorFile.OpenRead(executable, FileShare.Read); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             refusals.Add("candidate.unreadable");
-            return new(executable, 0, version, model, "", "not-supplied", GrokAuthenticodeResult.NotAvailable, now, refusals.ToImmutable());
+            return new(executable, 0, version, model, "", uncompared, GrokAuthenticodeResult.NotAvailable, now, refusals.ToImmutable());
         }
         using (held)
         {
@@ -98,6 +100,15 @@ public sealed partial record GrokPinCandidate(
                 candidate = candidate with { Refusals = ["candidate.pin-malformed"] };
             return candidate;
         }
+    }
+
+    // A link somewhere above the file, as opposed to a folder that is missing or closed to this account.
+    static bool Linked(string path)
+    {
+        for (string? dir = Path.GetDirectoryName(path); dir is not null; dir = Path.GetDirectoryName(dir))
+            try { if (File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint)) return true; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        return false;
     }
 
     // `grok version` output, reduced to exactly one x.y.z (the pin's version shape). Anything longer than a few lines, or

@@ -38,7 +38,7 @@ internal static class Parity
     internal static TurnResult RoomsOutcome(string name, string cwd)
     {
         var data = Scenarios.For(name, cwd);
-        var exit = Task.FromResult(data.Exit);
+        var exit = Task.FromResult<int?>(data.Exit);
         return AntigravityTranscript.CaptureAsync(new MemoryStream(data.Stdout), new MemoryStream(Encoding.UTF8.GetBytes(data.Stderr)), exit, cwd,
             CancellationToken.None).GetAwaiter().GetResult();
     }

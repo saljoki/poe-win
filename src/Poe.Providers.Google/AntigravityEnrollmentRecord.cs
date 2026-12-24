@@ -22,7 +22,8 @@ public sealed record AntigravityEnrollmentRecord(
     bool UseG1Credits,
     // The account's AI Credit Overages setting, read on the account page: must be "never".
     string CreditOverages,
-    // The installed client, as `agy --version` reports it, and its executable hashes (see AntigravityClientPin).
+    // The reviewed client: the version and hashes of the pin compiled in when the record was drafted. The installed file is
+    // not examined then. Every launch checks it against the pin (see AntigravityClientPin).
     string ClientVersion,
     string ClientSha256,
     string ClientManifestSha512,

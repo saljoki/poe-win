@@ -45,6 +45,7 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
     readonly ImmutableArray<AlphaNativeSeat> nativeSeats;
     readonly ConcurrentDictionary<Guid, RoomTurnAuthority> admissions = [];
     readonly InMemoryGrantAuthority grants = new();
+    readonly SqlitePolicyDecisionLog decisions;
     SqliteConnection? registryDb, usageDb;
     AgentInventory registry = null!;
     UsageLedger usage = null!;
@@ -54,12 +55,13 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
     internal IAlphaRoomService Rooms => service;
     internal AlphaHoldRecovery Holds => holds;
 
-    internal AlphaRooms(Caller owner, Uri origin, string data, SqliteRoomStore store, AlphaHostHooks? hooks,
-        ImmutableArray<AlphaNativeSeat> nativeSeats)
+    internal AlphaRooms(Caller owner, Uri origin, string data, SqliteRoomStore store, SqlitePolicyDecisionLog decisions,
+        AlphaHostHooks? hooks, ImmutableArray<AlphaNativeSeat> nativeSeats)
     {
         this.owner = owner;
         this.origin = origin;
         this.data = data;
+        this.decisions = decisions;
         this.hooks = hooks;
         this.nativeSeats = nativeSeats;
         clock = hooks?.Clock ?? TimeProvider.System;
@@ -332,6 +334,7 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
     internal void ForgetAdmission(Guid roomId) => admissions.TryRemove(roomId, out _);
 
     internal Task PauseForHostStopAsync(CancellationToken ct) => service.PauseForHostStopAsync(ct);
+    internal Task SettlePendingAsync(CancellationToken ct) => service.SettlePendingAsync(ct);
 
     static bool HasUnsuccessfulSettlement(PeerState state) =>
         state.Items.Any(i => i.State == PeerItemState.Settled && i.Status != TurnStatus.Success);
@@ -375,7 +378,7 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
                     .Where(entry => room.Participants.Any(p => p.AgentId == entry.AgentId))
                     .Select(entry => (entry, seats[entry.AgentId].Enrollment.Approved));
                 int reservation = seat.Native is null ? SyntheticTurnAuthority.TokenReservation : NativeTurnTokenReservation;
-                active = new(owner, spec, registry, usage, enrolled, grants, work.DeadlineUtc, clock,
+                active = new(owner, spec, registry, usage, enrolled, grants, decisions, work.DeadlineUtc, clock,
                     PolicyPin, reservation, maxAttempts: room.Budget.MaxWorkItems, maxProviderAttempts: 6);
                 admissions.TryAdd(room.RoomId, active);
             }
@@ -389,7 +392,7 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
                 async token => (await service.GetAsync(owner, work.RoomId, token)).State.Version, ct,
                 seat.Native is null ? null : token => RequireNativeDispatchAsync(room, token));
         }
-        catch (ContractException) { return Stop(TurnStatus.Denied, "host.admission_refused"); }
+        catch (ContractException error) { return Stop(TurnStatus.Denied, RoomTurnAuthority.Refusal(error)); }
 
         TokenUsage? evidence = null;
         try

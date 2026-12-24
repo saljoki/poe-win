@@ -9,6 +9,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Poe.Collaboration.Web;
 using Poe.Contracts;
+using Poe.Policy;
 using Poe.Tools.Host;
 using PoeWin;
 
@@ -35,7 +36,7 @@ internal static class SyntheticExtensionChecks
                 })))
             {
                 string prefix = SyntheticLiveEndpoints.Path;
-                Check(!Routes(host).Any(r => r.RoutePattern.RawText == "/mcp"), "synthetic MCP has no HTTP mount");
+                Check(!Routes(host).Any(r => r.RoutePattern.RawText == "/mcp"), "the Rooms API never serves the tool endpoint");
                 var provider = host.Services.GetRequiredService<IWorkspaceProvider>();
                 var workspace = await provider.GetOverviewAsync(owner, default);
                 var room = workspace.Rooms.Single();
@@ -111,6 +112,7 @@ internal static class SyntheticExtensionChecks
                     "exactly one completed receipt stores the synthetic brief across broker disposal");
             }
             await RefuseStaleToolTurn(synthesis!, data);
+            await KeepUncertainLaunch(synthesis!, data);
 
             // A later host keeps the existing tool evidence but never opens a new tool turn or interactive route when disabled.
             var old = File.ReadAllBytes(receiptFile);
@@ -135,19 +137,47 @@ internal static class SyntheticExtensionChecks
             MessageKind.Question, null, null, now, SyntheticWorkspace.Brief, [], "host.synthetic", Visibility.Room);
         var turn = new TurnRequest(room.RoomId, Guid.NewGuid(), planner.AgentId, 1, TurnPurpose.Synthesis,
             RoomMode.Roundtable, planner.Role, new([brief], false, null), now.AddSeconds(10), [Capability.StructuredResponse]);
-        using (var tools = new SyntheticToolTurn(directory, dispatch.Owner, room, registration, planner.ExpectedEnrollmentRevision, TimeProvider.System))
+        using var decisions = new PolicyDecisionChecks.Fixture();
+        var tools = new SyntheticToolTurn(directory, dispatch.Owner, room, registration, planner.ExpectedEnrollmentRevision, decisions.Log, TimeProvider.System);
+        try
         {
-            try
-            {
-                await tools.ReadBriefAsync(turn, brief, dispatch.ClaimVersion, () => dispatch.ClaimVersion + 1, default);
-                throw new InvalidOperationException("A stale room version authorized the synthetic read.");
-            }
-            catch (ContractException error) when (error.Code == ErrorCode.Denied) { }
+            await tools.ReadBriefAsync(turn, brief, dispatch.ClaimVersion, () => dispatch.ClaimVersion + 1, default);
+            throw new InvalidOperationException("A stale room version authorized the synthetic read.");
         }
+        catch (ContractException error) when (error.Code == ErrorCode.Denied) { }
         using var receipts = SqliteReceiptStore.Open(Path.Combine(directory, SyntheticToolTurn.ReceiptFile));
         var events = receipts.ReadAudit().Where(row => row.TurnId == turn.TurnId).Select(row => row.Code).ToArray();
         Check(events.Contains("read.denied") && events.Contains("session.closed") && !events.Contains("read.claimed"),
             "a stale synthetic turn is audited, receives no read receipt and closes its token");
+        Check(decisions.Log.Read() is { Count: > 0 } rows && rows.All(r => r is { Kind: PolicyDecisionKind.Tool, Outcome: PolicyOutcome.StaleRevision,
+            Reason: "policy.room_version_stale" } && r.TurnId == turn.TurnId && r.RoomId == room.RoomId && r.AgentId == planner.AgentId),
+            "the decision log says why the stale turn read nothing");
+    }
+
+    // A launch that got as far as a session may have started something, so it keeps the host's one launch.
+    static async Task KeepUncertainLaunch(SyntheticDispatchContext dispatch, string directory)
+    {
+        var planner = dispatch.Spec.Seats[0];
+        using var decisions = new PolicyDecisionChecks.Fixture();
+        using var stop = new CancellationTokenSource();
+        // The first clock reading after the decision is on disk is the one that reserves the session.
+        var clock = new StopClock(() => { if (decisions.Last > 0) stop.Cancel(); });
+        await using var live = new SyntheticLiveSessions(directory, dispatch.Owner, dispatch.Spec, dispatch.Enrollments[planner.AgentId].Approved,
+            planner.ExpectedEnrollmentRevision, decisions.Log, clock);
+        string Digest() => JsonSerializer.SerializeToElement(live.Overview(dispatch.Owner)).GetProperty("proposal").GetProperty("bindingDigest").GetString()!;
+        string digest = Digest();
+        bool stopped = false, conflict = false;
+        try { await live.LaunchAsync(dispatch.Owner, live.Confirm(dispatch.Owner, digest).ApprovalId, stop.Token); }
+        catch (OperationCanceledException) { stopped = true; }
+        try { live.Confirm(dispatch.Owner, digest); }
+        catch (ContractException error) { conflict = error.Code == ErrorCode.Conflict; }
+        Check(stopped && conflict && live.Inventory(dispatch.Owner) is { UnknownSessions: 1, Sessions.Length: 1 },
+            "a launch stopped once its session was reserved keeps the host's one launch");
+    }
+
+    sealed class StopClock(Action read) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() { read(); return base.GetUtcNow(); }
     }
 
     static IEnumerable<RouteEndpoint> Routes(WebApplication host) => ((IEndpointRouteBuilder)host).DataSources

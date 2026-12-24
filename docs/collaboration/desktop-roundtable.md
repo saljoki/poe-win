@@ -24,7 +24,7 @@ The combined drill creates a disposable repository and stages an inclusive upper
 
 ## Closing, reopening and held reviewers
 
-- Closing the window during a turn keeps it open with "Finishing the current turn before closing". Nothing new is sent. Once the turn settles, the window ends the host's input. The host pauses a running review and exits, and then the window closes. Closing again detaches straight away.
+- Closing the window during a turn keeps it open with "Finishing the current turn before closing". Nothing new is sent. Once the turn settles, the window ends the host's input. The host pauses a running review, or completes it if no other turn would follow, and exits. Then the window closes. Closing again detaches straight away.
 - Only one host can use a private history at a time. A second host exits with code 5 before reading any request. The window sends the same request again once a second for up to two minutes, then asks you to close the other window.
 - If the host is stopped by force during a turn (Task Manager, a crash or a restart), the result of that turn is unknown. On reopening, the review is paused and only cancel is available. That reviewer is shown as held, with a plain explanation. Poe never sends the uncertain turn again, and this version has no way to release the hold.
 - The window shows plain sentences instead of internal reason codes. The follow-up panel says that every reviewer in the session receives a follow-up word for word.

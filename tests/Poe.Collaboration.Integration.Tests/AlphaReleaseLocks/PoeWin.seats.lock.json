@@ -97,8 +97,23 @@
           "Poe.Contracts": "[1.0.0, )"
         }
       },
+      "poe.connectors": {
+        "type": "Project",
+        "dependencies": {
+          "Poe.Collaboration.Channels": "[1.0.0, )",
+          "Poe.Contracts": "[1.0.0, )",
+          "Poe.Policy": "[1.0.0, )"
+        }
+      },
       "poe.contracts": {
         "type": "Project"
+      },
+      "poe.engineering.collaboration": {
+        "type": "Project",
+        "dependencies": {
+          "Poe.Contracts": "[1.0.0, )",
+          "Poe.Policy": "[1.0.0, )"
+        }
       },
       "poe.live": {
         "type": "Project",
@@ -118,6 +133,15 @@
         "type": "Project",
         "dependencies": {
           "Poe.Memory": "[1.0.0, )"
+        }
+      },
+      "poe.memory.personal": {
+        "type": "Project",
+        "dependencies": {
+          "Microsoft.Data.Sqlite": "[10.0.15, )",
+          "Poe.Contracts": "[1.0.0, )",
+          "Poe.Memory": "[1.0.0, )",
+          "Poe.Policy": "[1.0.0, )"
         }
       },
       "poe.policy": {
@@ -146,12 +170,28 @@
           "Poe.Providers": "[1.0.0, )"
         }
       },
+      "poe.providers.grok": {
+        "type": "Project",
+        "dependencies": {
+          "Poe.Contracts": "[1.0.0, )",
+          "Poe.Providers": "[1.0.0, )"
+        }
+      },
       "poe.runtime.windows.collaboration": {
         "type": "Project",
         "dependencies": {
           "Poe.Contracts": "[1.0.0, )",
           "Poe.Providers": "[1.0.0, )",
-          "Poe.Providers.Google": "[1.0.0, )"
+          "Poe.Providers.Google": "[1.0.0, )",
+          "Poe.Providers.Grok": "[1.0.0, )",
+          "Poe.Tools.Host": "[1.0.0, )"
+        }
+      },
+      "poe.sessions": {
+        "type": "Project",
+        "dependencies": {
+          "Microsoft.Data.Sqlite": "[10.0.15, )",
+          "Poe.Contracts": "[1.0.0, )"
         }
       },
       "poe.tools.host": {

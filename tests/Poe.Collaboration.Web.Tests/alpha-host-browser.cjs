@@ -1,9 +1,11 @@
-// Opt-in A04 check against a real A01 host over mTLS (not run in CI: it needs a host started with AlphaRoom on).
+// A04 check against a real A01 host over mTLS. CI and a local run start the host, set these values and run both phases with
+//   dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --alpha-serve <this file>
+// To check another host started with AlphaRoom on, set them by hand:
 //   ALPHA_HOST=https://127.0.0.1:<port>  ALPHA_CLIENT_PFX=<operator certificate .pfx>  ALPHA_CLIENT_PASS=<pfx password>
 //   ALPHA_PHASE=journey | reopen       ALPHA_STATE=<file the journey writes and reopen reads>   ALPHA_SHOTS=<dir, optional>
 // journey: the dashboard must discover the alpha routes (a v1 fallback fails), then create, edit, start, steer, pause,
 // resume and complete a two-seat and a three-seat room, and cancel a third. reopen (after a host restart): every room is
-// listed with its retained brief, transcript and outcome. Self-signed host certificates are accepted for this fixture only.
+// listed with its retained brief, transcript and outcome, at a narrow width. Self-signed host certificates are accepted for this fixture only.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -14,7 +16,7 @@ if (!host || !process.env.ALPHA_CLIENT_PFX || !stateFile) { console.error('Set A
 
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE || undefined, headless: true });
-  const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1280, height: 900 },
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: phase === 'reopen' ? 390 : 1280, height: 900 },
     clientCertificates: [{ origin: new URL(host).origin, pfxPath: process.env.ALPHA_CLIENT_PFX, passphrase: process.env.ALPHA_CLIENT_PASS ?? '' }] });
   const page = await context.newPage();
   const errors = [];
@@ -72,6 +74,15 @@ if (!host || !process.env.ALPHA_CLIENT_PFX || !stateFile) { console.error('Set A
         // With ALPHA_CONTROLS=1 (a host whose turns take a few seconds) steering, pause and resume are required.
         if (process.env.ALPHA_CONTROLS === '1') {
           await page.getByRole('button', { name: 'Pause' }).waitFor();
+          // The fixture signals admission for each new room. Steering earlier can invalidate the claim.
+          if (process.env.ALPHA_DISPATCH_DIR) {
+            const signal = path.join(process.env.ALPHA_DISPATCH_DIR, 'dispatched-' + (rooms.length + 1));
+            const deadline = Date.now() + 30000;
+            while (!fs.existsSync(signal)) {
+              if (Date.now() >= deadline) throw new Error('The first turn never reached its adapter in ' + title);
+              await page.waitForTimeout(50);
+            }
+          }
           await act(async () => { await page.getByRole('textbox', { name: 'Steering message' }).fill('Keep the comparison to three points.');
             await page.getByRole('button', { name: 'Send steer' }).click(); },
             () => page.locator('#messages article[data-kind=steer]').getByText('Keep the comparison to three points.').waitFor({ timeout: 90000 }));

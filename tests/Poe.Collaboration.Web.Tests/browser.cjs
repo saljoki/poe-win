@@ -25,10 +25,14 @@ const {chromium}=require('playwright');
         await page.getByRole('textbox',{name:'Message',exact:true}).fill(injected);
         await page.getByLabel('Message type').selectOption('evidence');
         await page.getByLabel('Send to').selectOption({label:'Reviewer'});
+        const posted=page.waitForResponse(r=>r.request().method()==='POST' && r.url().endsWith('/messages'));
         await page.getByRole('button',{name:'Send message'}).click();
         await page.getByText(injected,{exact:true}).waitFor();
         assert.equal(await page.locator('#messages img').count(),0);
         assert.match(await page.locator('article').filter({hasText:injected}).innerText(),/Operator[\s\S]*Evidence/);
+        // The number that rooms-channel approve and /room show use.
+        const number=(await (await posted).json()).data.version;
+        assert.equal(await page.locator('article').filter({hasText:injected}).getByText(new RegExp('^Message '+number+' · ')).count(),1);
         assert.equal(await page.getByText('to Reviewer',{exact:true}).count(),1);
         assert.match(await page.locator('#budget').innerText(),/72/);
         await page.route('**/api/v1/collaboration/rooms/*/pause', async route=>{
@@ -93,8 +97,12 @@ const {chromium}=require('playwright');
         await submit('Different request');await page.getByText('Different request',{exact:true}).waitFor();
         await submit(repeated);await page.getByText(repeated,{exact:true}).nth(1).waitFor();
         assert.notEqual(repeatedBodies[0].idempotencyKey,repeatedBodies[1].idempotencyKey);
+        // The polls fail too until the message has been read: the next one that succeeds clears it.
+        const drop=route=>route.abort();
+        await page.route('**/agents?*',drop);
         await submit('Retry unchanged');
         await page.getByRole('alert').filter({hasText:'Connection interrupted'}).waitFor();
+        await page.unroute('**/agents?*',drop);
         await submit('Retry unchanged');await page.getByText('Retry unchanged',{exact:true}).waitFor();
         assert.deepEqual(unchangedBodies[0],unchangedBodies[1]);
         await page.getByRole('button',{name:/Release checklist/}).click();

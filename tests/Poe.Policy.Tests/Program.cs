@@ -1535,4 +1535,6 @@ static string HexDigest(char fill) => new(fill, 64);
         "participants: 3-seat room with negotiated rooms.participants.n permitted");
 }
 
+DecisionLogChecks.Run(Check);
+
 Console.WriteLine($"{passed} policy checks passed");

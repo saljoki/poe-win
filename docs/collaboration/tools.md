@@ -1,8 +1,8 @@
 # Shared room tools
 
-## C16 shared broker (`Poe.Tools.Host`) — offline, not routed
+## C16 shared broker (`Poe.Tools.Host`) — offline, no live seat
 
-[Issue #118](https://github.com/saljoki/poe-win/issues/118). `ToolHost` is the per-turn authenticated broker over the C07 `ReadGateway` and `McpPeer` below; nothing mounts it until C27 enables a tools feature gate.
+[Issue #118](https://github.com/saljoki/poe-win/issues/118). `ToolHost` is the per-turn authenticated broker over the C07 `ReadGateway` and `McpPeer` below. The Rooms host mounts it only for the synthetic Planner (see [the host's listener](#the-hosts-listener)). No provider client is given it.
 
 - **Sessions.** The host opens one session per turn with an immutable `TurnBinding` it has authenticated, and hands the provider only a turn token (256 random bits, base64url). The host keeps the token's SHA-256, never the token. Every identity comes from the session: actor, room, project, agent, provider, turn and policy version in MCP metadata or arguments grant nothing. `CloseTurn` invalidates the token at once and is a revocation for the session's whole life: an outstanding read, an `McpPeer` obtained earlier, or a callback still finishing after the turn is reopened all withhold their result. A turn has exactly one live session, and it resumes (after a close or a restart) only under the identical binding: every field of the `TurnBinding` is fingerprinted when the turn first opens and on every receipt. The token's default display is redacted.
 - **Discovery and allowlist.** `ListTools` and the token's MCP endpoint list only the C07 read tools that the current grant names, and only when the grant matches the session's binding exactly (a grant for another turn, a stale policy version or a room that is not NonSensitive authorises nothing). There is no shell, write, publish or external connector tool, and no credential is passed to a reader.
@@ -48,7 +48,7 @@ The audit records, for each handshake, `mcp.client <name> <version> <negotiated>
 
 ### Streamable HTTP binding (`McpHttpEndpoint`)
 
-This is a pure request handler. It binds no socket. C27 serves it at `http://127.0.0.1:{port}/mcp` on a loopback-only listener. Every refusal below happens before any read, in this order:
+This is a pure request handler. It binds no socket. The host's `ToolListener` serves it at `http://127.0.0.1:{port}/mcp`. Every refusal below happens before any read, in this order:
 
 1. **Origin of the request (`403`).** `Host` must be exactly `127.0.0.1:{port}`, and any `Origin` is refused. This defends against DNS rebinding; no browser is ever a client.
 2. **Method (`405`, `Allow: POST, DELETE`).** `POST` carries messages. `DELETE` ends one of the token's own sessions (`204`), as the transport allows a client to, and frees its slot; it still needs the token, the session id and that session's protocol version, and touches no receipt, budget or other session. `GET` would open a server-initiated stream and is refused, as is every other method.
@@ -125,14 +125,37 @@ The exact contract is posted on [#126](https://github.com/saljoki/poe-win/issues
   - Claude's `system/init` listing exactly `mcp_servers` `[poe]` (connected), with tools limited to `mcp__poe__room_evidence`, `mcp__poe__room_message` and `EndConversation`;
   - Codex `mcp_tool_call` items for server `poe` and a pilot tool only.
 
-  Any other tool event stays `provider.failure`. Grok's `session/request_permission` may be allowed only for `poe` pilot tools.
+  Any other tool event stays `provider.tool_call`. Built: see [room tools in a transcript](providers.md#room-tools-in-a-transcript). Grok's `session/request_permission` may be allowed only for `poe` pilot tools.
 - **C21 (Linux):** tools stay off on the Linux host until it has per-seat account isolation equivalent to the Windows seats.
+
+### The host's listener
+
+`RoomTools` (`src/PoeWin/RoomTools.cs`) holds the receipt store, the broker and one `ToolListener`. Each turn brings its own grant and source, and both are asked again on every read. `TurnAsync` closes the turn before it returns its result, on every path. The listener:
+
+- binds `127.0.0.1` on a port the system chooses, HTTP/1.1 only. Neither configuration nor the environment can move it, and it writes no log;
+- serves the exact target `/mcp`. Anything else is `404`, including a query, an encoded spelling, an absolute URL and `/.well-known/*`;
+- refuses a repeated single-value header (`400`), a body over 8 KiB with or without a `Content-Length` (`413`), and a body not complete after five seconds, however slowly it is sent (`408`). Unfinished headers are dropped after five seconds;
+- allows 32 connections, 600 requests a minute for each live turn, and 30 a minute shared by every caller without a live token. Those callers get `429` after that, so they can neither fill the audit nor use up a turn's allowance. Another local program could still hold all the connections. The turn then has no tools until those connections close.
+
+`RoomTools.ForSeats` gives a seat's launcher the tools of one turn, only for a grant that names that turn, room and agent. The client is told of the tools that grant names and no others, and its reads stop as soon as the turn is cancelled or out of time, even if the seat takes longer to stop. The seat's side is [room tools in a seat](windows-runtime.md#room-tools-in-a-seat-118).
+
+**Used today:** only by the synthetic Planner's one read, with the host itself as the client. The listener exists only during that turn. The host still refuses `Tools` together with seats.
+
+**Still missing for a live seat:**
+
+- **The room source.** No store backs the read tools yet. `room_message` has only the synthetic source, which holds one message. `room_evidence` has no possible source today: an artifact in `ArtifactStore` has no visibility and no recipients, and every room message is written with an empty artifact list.
+- **The grant feed** of the live rooms, for `ForSeats`.
+- **The owner's approval** of the pilot below, and after it `SeatTools.LiveApproved` in a reviewed change.
+
+`PilotTools.Reader` checks visibility only and does not know the turn's purpose, so a source built from the room store alone would show a seat its peer's answer during the blind first round. The source must be built for each turn and use the same cutoff as `Roundtable.Context`. A room that is not in the store must read exactly like a missing message (`read.unavailable`). The store throws for such a room, and passing that on would answer `read.failed`.
+
+Run `dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --tool-listener`.
 
 ### Native read-only tool pilot runbook
 
 This is a separate, owner-approved step. Offline success is not live acceptance.
 
-1. **Approval.** The owner approves on #118, naming the families (Claude, Codex or both), the single NonSensitive pilot room, the window and the C28 profile. Every C27 piece above has merged after review, and the C16 and C27 heads have green CI.
+1. **Approval.** The owner approves on #118, naming the families (Claude, Codex or both), the single NonSensitive pilot room, the window and the C28 profile. Every C27 piece above that is built has merged after review, and the C16 and C27 heads have green CI. The room source and the grant feed are not built. The owner decides on #118 whether they come before or after the approval of this scope.
 2. **Clients.** Use the existing seat enrolment and pins: Claude 2.1.335 and Codex at the reviewed pin. Record each executable's version and SHA-256 again on the day.
 3. **Seed.** Seed the pilot room with synthetic data only:
    - a broadcast message;
@@ -156,7 +179,7 @@ This is a separate, owner-approved step. Offline success is not live acceptance.
 
 ## C07 read gateway
 
-The first live Rooms pilot grants zero external tools. The C07 assembly references `Poe.Contracts` v1 and provides an in-memory read gateway. It exposes no process, filesystem reader, listener, account, credential or effect executor. C11 can connect a synthetic `McpPeer` to a `ReadGateway` backed by `FixtureCatalog`. Run `dotnet run --project tests/Poe.Tools.Mcp.Tests -c Release` to exercise that configuration.
+The first live Rooms pilot grants zero external tools. The C07 assembly references `Poe.Contracts` v1 and provides an in-memory read gateway. It exposes no process, filesystem reader, listener, account, credential or effect executor. C11 can connect a synthetic `McpPeer` to a `ReadGateway` backed by `FixtureCatalog`. Run `dotnet run --project tests/Poe.Tools.Mcp.Tests -c Release` to exercise that configuration. A peer takes its tools through `IMcpTools`. `ToolHost` only ever makes one over a `ReadGateway`; the other implementation is the [GitHub front end](github-agent-identity.md#front-end-for-agents), which has no part in Rooms.
 
 | Tool | Argument | Data available |
 | --- | --- | --- |
@@ -167,9 +190,9 @@ The first live Rooms pilot grants zero external tools. The C07 assembly referenc
 
 ## MCP compatibility
 
-The peer supports initialize, the initialized notification, ping, tools/list, tools/call, optional request metadata, cursor-based discovery, correlated error replies and cancellation notifications. It negotiates 2025-11-25 or 2025-06-18; see [Client compatibility](#client-compatibility-c16-acceptance) for the rules, the official clients and the 2026-07-28 probe. Unknown notifications have no response. Both the cancellation notification and the cancelled request finish silently. Cancellation ends only the matching waiter. Other waiters can still collect the original read.
+The peer supports initialize, the initialized notification, ping, tools/list, tools/call, optional request metadata, cursor-based discovery, correlated error replies and cancellation notifications. It negotiates 2025-11-25 or 2025-06-18; see [Client compatibility](#client-compatibility-c16-acceptance) for the rules, the official clients and the 2026-07-28 probe. Unknown notifications have no response. Both the cancellation notification and the cancelled request finish silently. Cancellation ends only the matching waiter. Other waiters can still collect the original read. What it means for a write is in the [GitHub front end's limits](github-agent-identity.md#front-end-for-agents). An `id` that is not valid text is refused as an invalid request, with a null `id` in the answer.
 
-Frames are limited to 8 KiB. The gateway accepts exactly one named nonempty string, at most **256 UTF-8 bytes** with no control characters. The tool schema documents the byte limit because JSON Schema's maxLength counts characters. Metadata and notification content grant no authority. The output ceiling of 4 KiB includes the truncation notice. Returned text is untrusted data. Audits include actor, room, an allowlisted tool name or a fixed placeholder, and an outcome code.
+The rest of this section is about the read gateway. Frames are limited to 8 KiB. The gateway accepts exactly one named nonempty string, at most **256 UTF-8 bytes** with no control characters. The tool schema documents the byte limit because JSON Schema's maxLength counts characters. Metadata and notification content grant no authority. The output ceiling of 4 KiB includes the truncation notice. Returned text is untrusted data. Audits include actor, room, an allowlisted tool name or a fixed placeholder, and an outcome code.
 
 ## Authorization, budget and replay
 
