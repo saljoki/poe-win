@@ -135,7 +135,7 @@ Message text goes to a phone only after an approval at the console, one message 
 2. Read it, then type `yes`. The prompt gives the number of rows and characters: if you see fewer rows, scroll up first. Do not make the window narrower before you answer, because its rows would then wrap without a mark. Anything else approves nothing. Redirected input or output and a window narrower than 40 columns are refused.
 3. Before the time that the command prints, send `/room select pilot` and then `/room show 12` from the phone. The host sends the text once, to that phone only.
 
-The command refuses a message that does not exist, is longer than 4,096 bytes, is addressed to one participant, looks like a credential, or contains control characters or hidden formatting characters, such as those that reorder text. The command also refuses a paused channel and a room that is not allowed.
+The command refuses a message that does not exist, is longer than 4,096 bytes, is addressed to one participant, looks like a credential, or contains control characters, hidden formatting characters, such as those that reorder text, or characters that show nothing, such as blank letters. An emoji keeps its variation selector. The command also refuses a paused channel and a room that is not allowed.
 
 Two different messages never give the same rows. A character that you could miss or mistake is shown as its number, and the phone gets the character itself:
 

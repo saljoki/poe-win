@@ -49,9 +49,22 @@ public sealed class SqliteReceiptStore : IDisposable
                     """, tx);
                 tx.Commit();
             }
+            KeepRows(connection);
             return new(connection);
         }
         catch { connection.Dispose(); throw; }
+    }
+
+    // A REPLACE deletes the row it replaces, and SQLite runs the DELETE triggers for that only when recursive_triggers is on.
+    // The stored schema has no such trigger for receipts, and adding one would stop an earlier build from opening the file.
+    // So both belong to the connection, and every open sets them.
+    static void KeepRows(SqliteConnection connection)
+    {
+        Execute(connection, """
+            PRAGMA recursive_triggers=ON;
+            CREATE TEMP TRIGGER receipt_kept BEFORE DELETE ON main.receipts BEGIN SELECT RAISE(ABORT,'a receipt is never deleted'); END;
+            """);
+        if (Pragma(connection, "recursive_triggers") != 1) throw new InvalidOperationException("Tool receipts require SQLite recursive_triggers.");
     }
 
     const string Owner = "poe-tools-host";

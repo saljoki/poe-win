@@ -1015,7 +1015,7 @@ internal static class ChannelHostChecks
                     width = columns;
                     string forged = "Payroll export.".PadRight(columns * 24 - 4) + "Message 3 of the room pilot:".PadRight(columns) + "It would go through Telegram to nobody.".PadRight(columns) + "The end.";
                     string content = string.Join('\n', forged, "", new string('\u4e2d', 90), string.Concat(Enumerable.Repeat("\U0001F642", 70)),
-                        string.Concat(Enumerable.Repeat("\U000E0101", 30)), new string('\t', 30) + "after tabs");
+                        string.Concat(Enumerable.Repeat("\U0001D167", 30)), new string('\t', 30) + "after tabs");
                     var screen = await Show(content);
                     string[] rows = Rows(screen.Text);
                     // At most two columns for a character, and none in the last one: some consoles wrap as soon as it is filled.
@@ -1028,13 +1028,22 @@ internal static class ChannelHostChecks
                 foreach (string hidden in new[] { "\u007f", "\u00ad", "\u200b", "\u2066", "\ue000", "\U000e0020" })
                     Check(await Show("Build passed" + hidden + ".") is (1, var silent) && silent.TrimEnd() == "telegram: hidden-characters-refused",
                         $"text with U+{hidden.EnumerateRunes().First().Value:X4} is refused");
-                // What no category of PlanTextSafe covers: marks, separators, and blanks among the letters and symbols.
-                foreach (string unseen in new[] { "\u034f", "\u17b4", "\u180b", "\u180f", "\u20dd", "\u2d7f", "\ufe00", "\ufe0e", "\U00016fe4", "\U000e0100", "\U000e01ef", "\u2028", "\u2029",
-                    "\u115f", "\u1160", "\u3164", "\uffa0", "\u2800", "\U00013441", "\U00013442", "\U0001d159" })
-                    Check((await Show("Build passed" + unseen + ".")).Text.Contains($"  | Build passed<U+{unseen.EnumerateRunes().First().Value:X4}>.{Environment.NewLine}"),
-                        $"U+{unseen.EnumerateRunes().First().Value:X4} is shown as its number");
+                // Marks, separators, and blanks among the letters and symbols. The preview shows each as its number, but text
+                // with one that only hides is refused before that.
+                string[] marks = ["\u20dd", "\u2d7f", "\u17d2", "\u0301"];
+                foreach (string unseen in new[] { "\u034f", "\u17b4", "\u180b", "\u180f", "\ufe00", "\ufe0e", "\ufe0f", "\U00016fe4", "\U000e0100", "\U000e01ef", "\u2028", "\u2029",
+                    "\u115f", "\u1160", "\u3164", "\uffa0", "\u2800", "\U00013441", "\U00013442", "\U0001d159" }.Concat(marks))
+                {
+                    string number = $"U+{unseen.EnumerateRunes().First().Value:X4}", row = $"  | Build passed<{number}>.";
+                    Check(ChannelCommands.Rows("Build passed" + unseen + ".", 80).SequenceEqual([row]), number + " is shown as its number");
+                    var screen = await Show("Build passed" + unseen + ".");
+                    Check(marks.Contains(unseen) ? screen.Text.Contains(row + Environment.NewLine) : screen is (1, var silent) && silent.TrimEnd() == "telegram: hidden-characters-refused",
+                        number + (marks.Contains(unseen) ? " is a mark that writing uses, so the operator sees the message" : " only hides, so the message is refused"));
+                }
                 Check((await Show("\u26a0\ufe0f Caf\u00e9 cafe\u0301 \u4e2d\u6587 \U0001f642 a\u00a0b")).Text.Contains("  | \u26a0<U+FE0F> Caf\u00e9 cafe<U+0301> \u4e2d\u6587 \U0001f642 a<U+00A0>b" + Environment.NewLine),
                     "emoji, letters and other scripts stay readable");
+                foreach (string ordinary in new[] { "1\ufe0f\u20e3 Test", "\u2139\ufe0f Note", "\u0645\u064f\u062d\u064e\u0645\u0651\u064e\u062f", "\u05e9\u05c1\u05b8\u05dc\u05d5\u05b9\u05dd", "\u0915\u094d\u0937\u092e\u093e", "\u0e17\u0e35\u0e48" })
+                    Check((await Show(ordinary)).Text.Contains("Type yes"), "ordinary text is not refused: " + string.Join(' ', ordinary.EnumerateRunes().Select(r => r.Value.ToString("X4"))));
                 foreach (var (what, one, two) in new[] {
                     ("a tab and eight spaces", "\tx", new string(' ', 8) + "x"), ("two kinds of line end", "a\r\nb", "a\nb"),
                     ("a character and its number written out", "a\u0301", "a<U+0301>"), ("spaces at the end of a line", "a  \nb", "a\nb"), ("a no-break space and a space", "a\u00a0b", "a b"),

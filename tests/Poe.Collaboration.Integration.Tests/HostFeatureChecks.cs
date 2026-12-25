@@ -67,6 +67,41 @@ internal static class HostFeatureChecks
         check(answers.Count(a => a.Host) > 128 && answers.Count(a => !a.Host) > 128 && answers.Any(a => a.Host && a.Name.EndsWith("with both seats")), "the compared files include many that are accepted and many that are refused");
     }
 
+    // What the host refuses in Seats once it is on, the preflight must report while it is still off. The preflight misses a few refusals,
+    // whether Rooms is on or off, and they are left out here: the host's own account, which the file does not show, the IDs of the
+    // synthetic participants, a consent time of year one, and a client path that Windows would read as a different one.
+    static void Seats(string basic, Func<string, RoomsPilot.Options> read, Action<bool, string> check)
+    {
+        static string Text(RoomsPilot.SeatOptions? seat) => JsonSerializer.Serialize(seat).Replace("+00:00", "Z", StringComparison.Ordinal);
+        var claude = SeatHostChecks.Entry("claude");
+        var codex = SeatHostChecks.Entry("codex");
+        string risk = codex.AcceptedRisks!.Single();
+        (string Name, bool Good, string Seats)[] files =
+        [
+            ("no seats", true, "[]"), ("null", true, "null"), ("a claude seat", true, $"[{Text(claude)}]"), ("a codex seat", true, $"[{Text(codex)}]"), ("both seats", true, $"[{Text(codex)},{Text(claude)}]"),
+            ("something that is not a list", false, "{}"), ("a null seat", false, "[null]"), ("an unknown member", false, $"[{Text(claude).Replace("\"Family\"", "\"Password\":\"x\",\"Family\"")}]"),
+            ("a consent without Z", false, $"[{JsonSerializer.Serialize(claude)}]"),
+            .. new (string, RoomsPilot.SeatOptions[])[]
+            {
+                ("two claude seats", [claude, SeatHostChecks.Entry("claude")]), ("three seats", [claude, codex, SeatHostChecks.Entry("claude")]), ("an unknown family", [claude with { Family = "gemini" }]),
+                ("a family in other case", [claude with { Family = "Claude" }]), ("no consent", [claude with { OperatorConsentUtc = null }]), ("a consent in the future", [claude with { OperatorConsentUtc = DateTimeOffset.UtcNow.AddHours(1) }]),
+                ("one ID twice", [claude with { ProviderId = claude.AgentId }]), ("an ID of the other seat", [claude, codex with { AgentId = claude.ProviderId }]), ("an empty ID", [claude with { AgentId = Guid.Empty }]),
+                ("no accepted risk", [codex with { AcceptedRisks = null }]), ("an unknown risk", [codex with { AcceptedRisks = [risk, "codex.unknown"] }]), ("another family's risk", [claude with { AcceptedRisks = [risk] }]),
+                ("a script for a client", [claude with { Executable = @"C:\tools\claude.cmd" }]), ("a system account", [claude with { AccountSid = "S-1-5-18" }]), ("a damaged hash", [claude with { ExecutableSha256 = "a" }])
+            }.Select(f => (f.Item1, false, "[" + string.Join(',', f.Item2.Select(Text)) + "]"))
+        ];
+        foreach (var (name, good, seats) in files)
+        {
+            bool host;
+            try { SeatHostChecks.Plan(read(",\"Seats\":" + seats)); host = true; }
+            catch (Exception e) when (e is InvalidDataException or JsonException) { host = false; }
+            string on = "{" + basic + ",\"Seats\":" + seats + "}";
+            bool Preflight(string file) => PilotConfigReport.Read(Encoding.UTF8.GetBytes(file), DateTimeOffset.UtcNow).Valid;
+            check(host == good && Preflight(on) == good && Preflight(on.Replace("\"Enabled\":true", "\"Enabled\":false", StringComparison.Ordinal)) == good,
+                $"Seats with {name}: the host {(good ? "accepts" : "refuses")} them once it is on, and the preflight says so while it is off");
+        }
+    }
+
     internal static async Task Run(X509Certificate2 server, X509Certificate2 peer, bool loopback)
     {
         string data = Integration.PrivateDirectory();
@@ -130,6 +165,7 @@ internal static class HostFeatureChecks
                 try { RoomsPilot.ReadOptions(new FileInfo(config)); return true; }
                 catch (Exception e) when (e is InvalidDataException or JsonException) { return false; }
             }, Check);
+            Seats(basic, Read, Check);
             Refuse<InvalidDataException>(",\"ConfigVersion\":2,\"Features\":{\"PersonalMemory\":true}", e => e.Message == unavailable, "a switch that needs the synthetic room is refused alone");
 
             // The preceding refusal left an enabled pilot with a true extension switch on disk.

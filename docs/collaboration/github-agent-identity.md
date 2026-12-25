@@ -54,11 +54,17 @@ No tool takes an agent, an assignment, a repository, a branch, a number or an ad
 
 **What this does not give.** A stream does not separate two programs in the same Windows account. An agent in the broker's account can read whatever the broker can, including its store, and can use its keys. Two agents that share an account are one caller. So the constant `LiveApproved` is `false`, and until that changes the front end gives a broker no tools at all, unless its connection is marked as one that cannot reach GitHub. Only the tests can make such a mark; any other connection counts as real. This prevents a mistake. It does not stop someone who can change the program.
 
+**One account for the builders, for now.** On 24 December 2026 the owner parked separate Windows accounts for the builder agents. They share one account, and an alias tells them apart. The alias is a label that the host gives a connection. It does not prove who is calling: Windows cannot tell apart two programs in one account, so one agent could use another's connection. This means:
+
+- Attribution and independent review hold only as long as the agents do not act for each other. That goes for the author GitHub shows, the [attribution report](#attribution-report) and the refusal to review one's own pull request. The broker cannot notice when one agent acts for another.
+- The broker still needs an account of its own that no agent uses. Whoever shares it can read or use the keys, and can read and change the store.
+- `LiveApproved` stays `false`. Separate accounts come back up for a decision before going live.
+
 Real use needs all of this first:
 
 1. An account for the broker that no agent uses. It alone can use the keys and read or write the store.
-2. A separate account for each agent, without administrator rights and without any GitHub credentials of the owner's.
-3. A host that opens such a pipe for one agent's account, pairs that account with its agent and an approved assignment, and closes the pipe when the assignment ends. A client may connect more than once, for example to try the server first: the host checks each connection and gives it a session of its own.
+2. Your decision on a separate account for each agent. Until then the builders share one. In both cases an agent's account has no administrator rights and none of the owner's GitHub credentials.
+3. A host that opens such a pipe for one agent, admits only the account that agent runs in, gives the connection the agent's alias and an approved assignment, and closes the pipe when the assignment ends. A client may connect more than once, for example to try the server first: the host checks each connection and gives it a session of its own.
 4. A small relay that the agent's MCP client starts in the agent's account. It copies its standard input and output to the pipe and holds nothing.
 5. The live pilot below, and then your approval to change `LiveApproved`.
 
@@ -134,10 +140,10 @@ Only the owner does this. Use a disposable repository first.
 
 Not built, and needed before any use:
 
-- Proof of who is calling. The broker and the front end trust the `Caller` they are given.
+- Who is calling. The broker and the front end trust the `Caller` they are given. While the builders [share an account](#front-end-for-agents), the host can check only that the caller runs in that account, and the alias says which agent it should be. Proof needs separate accounts.
 - An `IAppKeyStore` over protected storage. The only signer here wraps an RSA key the host has already opened. It has not been tried with a non-exportable Windows key.
 - A folder for the store that no agent account can write to. Whoever can change that file can approve work.
-- The accounts, the pipe and the relay that connect the [front end](#front-end-for-agents) to an agent.
+- An account for the broker alone, and the builders' account, pipes and relay that connect the [front end](#front-end-for-agents) to each agent.
 
 ## Using it with each agent
 
@@ -145,7 +151,7 @@ The broker only names work that goes through it. Hosted tools keep the identity 
 
 | Agent | Today | To appear as its own app |
 | --- | --- | --- |
-| **Codex** | A local `git` or `gh` acts as whoever signed in. OpenAI's page on [GitHub reviews](https://learn.chatgpt.com/docs/third-party/github) does not say which account posts them. | Run the local CLI in an account of its own, without GitHub credentials, and give it the [front end](#front-end-for-agents). |
+| **Codex** | A local `git` or `gh` acts as whoever signed in. OpenAI's page on [GitHub reviews](https://learn.chatgpt.com/docs/third-party/github) does not say which account posts them. | Run the local CLI in the builders' shared account, without GitHub credentials, and give it the [front end](#front-end-for-agents). |
 | **Claude** | Cloud scheduled tasks act [as your GitHub user](https://code.claude.com/docs/en/routines), and auto-fix replies are [posted from your account](https://code.claude.com/docs/en/claude-code-on-the-web#auto-fix-pull-requests) with a label. The [GitHub Action](https://code.claude.com/docs/en/github-actions) acts as Anthropic's shared app by default, which has Contents, Actions and Workflows write. | As for Codex. The GitHub Action also accepts a custom app, but that app needs Contents write, so do not reuse the broker's. |
 | **Antigravity** | Uses whatever a local `git`, `gh` or [MCP server](https://antigravity.google/docs/ide-mcp) is given, for example a personal access token. | As for Codex, with the front end as a local MCP server. |
 
