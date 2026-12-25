@@ -19,7 +19,7 @@ internal static class DeletedContent
 
     static string Connection(string path) => new SqliteConnectionStringBuilder { DataSource=path,Pooling=false }.ToString();
 
-    static void Raw(string path,Action<Func<string,object?>> work)
+    internal static void Raw(string path,Action<Func<string,object?>> work)
     {
         using var db=new SqliteConnection(Connection(path)); db.Open();
         using var cmd=db.CreateCommand();
@@ -27,7 +27,7 @@ internal static class DeletedContent
     }
 
     // Also reads a file that SQLite holds open.
-    static byte[] Bytes(string path)
+    internal static byte[] Bytes(string path)
     {
         using var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
         var bytes=new byte[file.Length]; file.ReadExactly(bytes);
@@ -294,7 +294,7 @@ internal static class DeletedContent
             }
     }
 
-    static SqliteConnection Inside(MemoryFixture memory) =>
+    internal static SqliteConnection Inside(MemoryFixture memory) =>
         (SqliteConnection)typeof(ProjectMemory).GetField("db",BindingFlags.NonPublic|BindingFlags.Instance)!.GetValue(memory.Service)!;
 
     static string Copy(string path)

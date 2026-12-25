@@ -13,6 +13,8 @@ public sealed partial class ProjectMemory : IDisposable
 {
     // SQLite application ID "PME1". Independently version the database schema below.
     const int ApplicationId=0x504d4531;
+    // The UTF-8 text of all notes together. A wipe writes the whole file again while recalls wait for it (Wipe).
+    public const long MaxStoredTextBytes=64L*1024*1024;
     static readonly int EmptyPacketBytes=Wire.Encode(new Packet([],false)).Length;
     readonly SqliteConnection db;
     readonly Func<DateOnly> utcDay;
@@ -315,6 +317,18 @@ public sealed partial class ProjectMemory : IDisposable
         var audience=m.Visibility==Visibility.Recipients ? m.RecipientIds.AsEnumerable() : null;
         if (audience!=null && m.SenderKind==SenderKind.Agent) audience=audience.Append(m.SenderId);
         using var tx=db.BeginTransaction();
+        // BeginTransaction takes the write lock, so nobody adds text between this sum and the commit. A note past its
+        // retention day counts until a sweep removes it, because its text is still in the file.
+        using var stored=Command("""
+            SELECT coalesce(sum(length(CAST(body AS BLOB))),0),coalesce(sum(length(CAST(body AS BLOB))) FILTER (WHERE id=$id),0) FROM notes
+            """,("$id",p.Note.ToString()));
+        stored.Transaction=tx;
+        long total,growth;
+        using (var row=stored.ExecuteReader())
+        {
+            row.Read();
+            total=row.GetInt64(0); growth=Encoding.UTF8.GetByteCount(p.Excerpt)-row.GetInt64(1);
+        }
         using var cmd=Command("""
             INSERT INTO notes(id,project,version,kind,body,source,origin,revision,clearance,audience,provider,shared,
                 valid,retain,artifactId,artifactHash,sourceAuthor,promotedBy,promotion,sourceProvenance)
@@ -339,6 +353,9 @@ public sealed partial class ProjectMemory : IDisposable
             ("$operatorClearance",(int)actor.Clearance));
         cmd.Transaction=tx;
         if (cmd.ExecuteNonQuery()!=1) throw new InvalidOperationException("Stale memory revision");
+        // After the stale check, because deleting notes would not help a stale request. Nothing has reached the file yet
+        // (OverwriteFreed), so the rollback leaves none of this text behind.
+        if (growth>0 && total+growth>MaxStoredTextBytes) throw new MemoryFullException();
         CommitNotes(tx);
         approvals.Remove(token);
     }

@@ -5,6 +5,8 @@ namespace Poe.Memory;
 public enum SourceChannel { Visible, HiddenReasoning, Credential }
 public enum NoteKind { Note, Evidence, Decision, Artifact }
 
+public sealed class MemoryFullException() : Exception("Project memory is full. Delete notes to make room.");
+
 // These objects are local C08 data, not additional v1 transcript messages.
 public sealed record Candidate(Guid Note,NoteKind Kind,Guid Source,long SourceVersion,long ExpectedVersion,
     string Excerpt,Guid Provider,bool ProjectWide,DateOnly ValidUntil,DateOnly RetainUntil,ArtifactRef? Artifact=null) : IContract
