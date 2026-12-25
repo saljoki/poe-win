@@ -96,7 +96,6 @@ internal sealed class DrillTools : IRoomReadSource, IAsyncDisposable
         Reads++;
         return Task.FromResult<Message?>(new(Message,roomId,1,SenderKind.Operator,Guid.NewGuid(),[],MessageKind.Question,null,null,DateTimeOffset.UtcNow,Text,[],"operator",Visibility.Room));
     }
-    public Task<RoomEvidence?> EvidenceAsync(Guid roomId,Guid agentId,Guid evidenceId,CancellationToken cancellation)=>Task.FromResult<RoomEvidence?>(null);
 
     public async ValueTask DisposeAsync()
     {

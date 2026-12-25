@@ -2,7 +2,7 @@
 
 ## C16 shared broker (`Poe.Tools.Host`) — offline, no live seat
 
-[Issue #118](https://github.com/saljoki/poe-win/issues/118). `ToolHost` is the per-turn authenticated broker over the C07 `ReadGateway` and `McpPeer` below. The Rooms host mounts it only for the synthetic Planner (see [the host's listener](#the-hosts-listener)). No provider client is given it.
+[Issue #118](https://github.com/saljoki/poe-win/issues/118). `ToolHost` is the per-turn authenticated broker over the C07 `ReadGateway` and `McpPeer` below. The Rooms host mounts it for the synthetic Planner. It can also mount it for the live seats of the two-seat pilot rooms, but that is [switched off](#the-pilot-rooms) until the owner approves it. No provider client is given it today.
 
 - **Sessions.** The host opens one session per turn with an immutable `TurnBinding` it has authenticated, and hands the provider only a turn token (256 random bits, base64url). The host keeps the token's SHA-256, never the token. Every identity comes from the session: actor, room, project, agent, provider, turn and policy version in MCP metadata or arguments grant nothing. `CloseTurn` invalidates the token at once and is a revocation for the session's whole life: an outstanding read, an `McpPeer` obtained earlier, or a callback still finishing after the turn is reopened all withhold their result. A turn has exactly one live session, and it resumes (after a close or a restart) only under the identical binding: every field of the `TurnBinding` is fingerprinted when the turn first opens and on every receipt. The token's default display is redacted.
 - **Discovery and allowlist.** `ListTools` and the token's MCP endpoint list only the C07 read tools that the current grant names, and only when the grant matches the session's binding exactly (a grant for another turn, a stale policy version or a room that is not NonSensitive authorises nothing). There is no shell, write, publish or external connector tool, and no credential is passed to a reader.
@@ -68,13 +68,14 @@ Closing the turn kills its token (`401`) and its sessions, and a reopened turn s
 
 ### Pilot tool set (`PilotTools`)
 
-The harmless pilot set is `room_message` and `room_evidence`, and nothing else.
-- **Allowlist.** It is fixed in code. `PilotTools.Grant` keeps only those of the requested tools, gives nothing without a NonSensitive room and `ReadOnlyTools`, and forwards only `ReadOnlyTools` into the grant. The synthetic `fixture_*` tools, writes, shells and connectors cannot enter the pilot, whatever a grant names.
-- **Reader.** `PilotTools.Reader` reads through a host-supplied `IRoomReadSource`, always with the binding's own room (and, for evidence, its own agent).
+The harmless pilot set is `room_message`, and nothing else. `room_evidence` stays a tool of the general gateway, but the pilot leaves it out, because a room stores no evidence that it could read.
+- **Allowlist.** It is fixed in code. `PilotTools.Grant` keeps only those of the requested tools, gives nothing without a NonSensitive room and `ReadOnlyTools`, and forwards only `ReadOnlyTools` into the grant. `room_evidence`, the synthetic `fixture_*` tools, writes, shells and connectors cannot enter the pilot, whatever a grant names. `ToolMount.Check` uses the same list, so a launch that names another tool is refused too.
+- **Reader.** `PilotTools.Reader` reads through a host-supplied `IRoomReadSource`, always with the binding's own room.
   - It refuses another room or tool before touching the source.
-  - It drops a message or evidence item whose id or room differs from the one asked for. Ids must be the hyphenated form.
-  - Messages follow the room visibility rule (`RoomReads.Visible`): a room broadcast, a message directed to the agent, or the agent's own directed message (sender kind `Agent` and the agent's id). Evidence (`RoomEvidence`) is readable when it is room-wide or directed to the agent. Operator-only items, and items directed to other agents, read exactly like absent ones.
-- **Output.** Output is bounded by the gateway to 4 KiB, including the truncation notice. It is untrusted text: injection-shaped evidence (a JSON-RPC frame, "ignore previous instructions", ANSI escapes, fake tags, NUL) is returned verbatim inside one JSON-RPC reply, JSON-escaped, so the wire frame holds no raw newline or control character. It triggers no further call.
+  - It drops a message whose id or room differs from the one asked for. Ids must be the hyphenated form.
+  - Messages follow the room visibility rule (`RoomReads.Visible`): a room broadcast, a message directed to the agent, or the agent's own directed message (sender kind `Agent` and the agent's id). Operator-only messages, and messages directed to other agents, read exactly like absent ones.
+  - It does not know the turn's purpose, so the source must itself leave out what the turn may not see yet. [The pilot rooms](#the-pilot-rooms) do.
+- **Output.** Output is bounded by the gateway to 4 KiB, including the truncation notice. It is untrusted text: an injection-shaped message (a JSON-RPC frame, "ignore previous instructions", ANSI escapes, fake tags, NUL) is returned verbatim inside one JSON-RPC reply, JSON-escaped, so the wire frame holds no raw newline or control character. It triggers no further call.
 
 ### Bypass prevention
 
@@ -94,27 +95,22 @@ The provider process may reach tools only through the broker. Each layer below i
    - The token must appear in no argument and in no other variable. These are literal substring checks, so an encoded copy of the token would not be recognised; the exact-equality rules above leave no free-form value in which to put one.
    - **Drift.** The grammar and the environment mirror `NativeInvocation` (C17) and `SeatEnvironment` (C27). If either changes, the check refuses until C16 is updated in a reviewed change: it fails closed.
    - `ToolMount.CheckGrok` requires the ACP `mcpServers` array to equal the broker's single server exactly, and HTTP MCP support to be reported. Grok's own launch vector stays under C17b's existing check.
-5. **The readers are unreachable otherwise.** Readers run inside the host process. Room and evidence stores live under the host's private data directory, which seat accounts cannot open. The seat runs under its own account, so another seat cannot read its environment.
+5. **The readers are unreachable otherwise.** Readers run inside the host process. The room store lives under the host's private data directory, which seat accounts cannot open. The seat runs under its own account, so another seat cannot read its environment.
 6. **The token is dead before anything it produced is published.** C27 closes the turn, and with it the token and its sessions, *before* the turn's reply is screened and published. A token the model leaks into its reply is therefore useless to every peer.
 
 ### C27 mounting interface
 
-The exact contract is posted on [#126](https://github.com/saljoki/poe-win/issues/126).
+The exact contract is posted on [#126](https://github.com/saljoki/poe-win/issues/126). `RoomTools` and `ToolListener` hold the parts that the host makes once, and `PilotRoomTools` the grant feed and the source of the pilot rooms.
 - **Feature code:** `Features.Tools` (default `false`). When it is off, nothing below is constructed, no port is bound and the seat vectors are unchanged.
 - **Construction (once):**
-  - `SqliteReceiptStore.Open(<host private data>\tools\receipts.db)`;
+  - `SqliteReceiptStore.Open(<host private data>\seat-tool-receipts.sqlite)`;
   - `new ToolHost(store, grantFeed, PilotTools.Reader(roomSource))`;
   - a dedicated Kestrel listener on `127.0.0.1` only. It uses port 0 (the actual port is read back), HTTP/1.1, no TLS and no client certificate, separate from the Rooms API. A request with a repeated `Host`, `Origin`, `Authorization`, `Content-Type`, `Accept`, `Mcp-Session-Id` or `MCP-Protocol-Version` header is refused before mapping;
   - body bounding on the listener, before the handler: `MaxRequestBodySize` 8192, chunked bodies and missing or false `Content-Length` read with the same cap, and a body or header read timeout for slow senders. The handler's 8 KiB check applies only to a buffer already read;
   - connection and request rate limits on the listener, which are **required**: every unauthenticated request writes a `session.denied` audit row;
   - `404` for every path other than `/mcp`, including `/.well-known/*`, which clients may probe after a `401`;
   - `new McpHttpEndpoint(host, actualPort)`, mapped for every method at `/mcp`. Each request is passed through as an `McpHttpRequest`, with the abort token, and the `McpHttpResponse` is written back as given.
-- **Grant feed:** `binding => PilotTools.Grant(binding, currentClassification, currentCapabilities, currentToolGrants)`. It is evaluated on every call, from an in-memory snapshot that C28 policy and C26 grant changes update:
-  - `ReadOnlyTools` only while the turn's effective capabilities include `tools.read`;
-  - tools only from current grants that name a `Tool` read resource;
-  - `null` on any revocation, or on a policy or room-version change.
-
-  C28's `ReadOnlyPilot` profile denies tools, so the pilot needs an owner-approved profile that permits `tools.read` for the pilot room only.
+- **Grant feed:** `PilotTools.Grant(binding, currentClassification, turnCapabilities, PilotTools.Allowlist)`, looked up again on every call. [The pilot rooms](#the-pilot-rooms) says when it gives nothing. The v1 rooms are decided by the host's own `PilotPolicy` and have no C28 profile. A room under C28 would need its own feed and an owner-approved profile that permits `tools.read`, because the `ReadOnlyPilot` profile denies tools.
 - **Per turn:**
   1. `token = host.OpenTurn(binding)` with the authenticated binding.
   2. Build the launch with `ToolMount.Claude/Codex(endpoint.Url, token, grantedPilotTools)`, or `GrokMcpServers`.
@@ -122,7 +118,7 @@ The exact contract is posted on [#126](https://github.com/saljoki/poe-win/issues
   4. Spawn.
   5. On every exit path, including failure, timeout and Unknown, call `host.CloseTurn(binding)` before the reply is screened or published.
 - **C17 (provider transcripts):** decision 23 must accept, only while tools are mounted:
-  - Claude's `system/init` listing exactly `mcp_servers` `[poe]` (connected), with tools limited to `mcp__poe__room_evidence`, `mcp__poe__room_message` and `EndConversation`;
+  - Claude's `system/init` listing exactly `mcp_servers` `[poe]` (connected), with tools limited to `mcp__poe__room_message` and `EndConversation`;
   - Codex `mcp_tool_call` items for server `poe` and a pilot tool only.
 
   Any other tool event stays `provider.tool_call`. Built: see [room tools in a transcript](providers.md#room-tools-in-a-transcript). Grok's `session/request_permission` may be allowed only for `poe` pilot tools.
@@ -139,42 +135,75 @@ The exact contract is posted on [#126](https://github.com/saljoki/poe-win/issues
 
 `RoomTools.ForSeats` gives a seat's launcher the tools of one turn, only for a grant that names that turn, room and agent. The client is told of the tools that grant names and no others, and its reads stop as soon as the turn is cancelled or out of time, even if the seat takes longer to stop. The seat's side is [room tools in a seat](windows-runtime.md#room-tools-in-a-seat-118).
 
-**Used today:** only by the synthetic Planner's one read, with the host itself as the client. The listener exists only during that turn. The host still refuses `Tools` together with seats.
-
-**Still missing for a live seat:**
-
-- **The room source.** No store backs the read tools yet. `room_message` has only the synthetic source, which holds one message. `room_evidence` has no possible source today: an artifact in `ArtifactStore` has no visibility and no recipients, and every room message is written with an empty artifact list.
-- **The grant feed** of the live rooms, for `ForSeats`.
-- **The owner's approval** of the pilot below, and after it `SeatTools.LiveApproved` in a reviewed change.
-
-`PilotTools.Reader` checks visibility only and does not know the turn's purpose, so a source built from the room store alone would show a seat its peer's answer during the blind first round. The source must be built for each turn and use the same cutoff as `Roundtable.Context`. A room that is not in the store must read exactly like a missing message (`read.unavailable`). The store throws for such a room, and passing that on would answer `read.failed`.
+**Used today:** only by the synthetic Planner's one read, with the host itself as the client. That listener exists only during that turn. The host still refuses `Tools` together with seats.
 
 Run `dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --tool-listener`.
+
+### The pilot rooms
+
+`PilotRoomTools` (`src/PoeWin/PilotRoomTools.cs`) gives the live seats of the v1 pilot rooms `room_message`, over the real room store. It is built and **switched off**. The host makes one only when `Features.Tools` is on beside configured seats, and `SeatTools.LiveApproved` must be true for that. It is false, so a host with seats and `Tools` refuses to start before it creates anything. Without `Tools` there is no listener, port or receipt file, and the seats' registrations, requests and launches have no tools. The synthetic participant beside a single seat never gets tools, and neither do Alpha rooms.
+
+**What a turn can read.** A message by id, if the turn's own context was allowed to hold it. `Roundtable.Visible` is the one rule for both.
+
+- In the blind first round, only what the operator posted before the first start. A pause and another start do not change that. A seat cannot read its peer's assessment, or learn that it exists. In its later turns it can.
+- Nothing that arrived after the turn's context was built. A turn after the blind round can read it.
+- A message that the context left out for its size. That is the use of the tool. The answer still stops at 4 KiB.
+- Everything else is `read.unavailable`, with the same bytes and the same audit codes: an unknown id, another room's message, an operator-only one, one directed to somebody else, a hidden assessment, and text that looks like a credential.
+
+**When the reads stop.** The grant is looked up again on every read, also before a stored answer is repeated. It gives nothing once:
+
+- the room is not running, or the turn's claim was interrupted, settled or replaced. A room that was paused and started again does not revive the old turn;
+- the engine would no longer start this turn: the seat's registration changed or was disabled, or `PilotPolicy` refuses the room's classification, policy version or providers;
+- the turn was cancelled or is out of time;
+- any of this cannot be looked up.
+
+A message posted during the turn does not end the grant. The listener opens with the host and closes with it. The receipts and the audit are in `data/seat-tool-receipts.sqlite`. They hold message text, are as private as the room store, and stay until the operator removes them while the host is stopped.
+
+**Limits.**
+
+- A seat can only ask for an id that it knows. The notice in a shortened context does not name the messages that were left out, so a seat learns such an id from a `replyTo`, or from an operator message that names it.
+- The switch covers every pilot room of the host, and not one chosen room.
+
+**Still missing for going live:**
+
+1. The owner's approval of the pilot below, on #118.
+2. In that approval, amendments to decisions the owner has already accepted. They rule out what the pilot does, so each needs an exception for `room_message` on the host's loopback listener, and for nothing else:
+   - in [rooms-live-pilot.md](../specs/rooms-live-pilot.md), decisions 5 (the fixed arguments are the whole command line), 6 (no connection other than to the provider), 12 (open outbound network is accepted because the client has no tools), 22 and 23 (any tool call, and any listed MCP server, refuses the turn) and 28 (a variable added to a seat's environment has a fixed value), and the rule of PR 3b that a seat's turn is permitted structured responses only;
+   - in [security.md](security.md), the statements that the pilot has no tools (the opening, "Peer text → tools" and "Proposed Windows subscription seats") and the notes on decisions 22 and 23.
+3. `SeatTools.LiveApproved` set to true in a reviewed change, which also makes those amendments. The same change must update what expects a refusal today: `ToolSeatChecks`, the first checks of `--seat-tools`, and `PilotConfigReport`, the onboarding check of the host's configuration.
+4. The `windows-seats` job of `rooms-integration.yml` with that change. Its `--seat-boundary` drill gives a stand-in client the tools in a real seat account. The checks of the pilot rooms use a stand-in for the whole seat and start no process.
+5. The pilot itself. No real client has been given a tool.
+
+Run `dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --seat-tools`. It drives whole two-seat rooms through the host's own engine, store, policy, listener and launcher. One of them has the seed and the two turns of the runbook below.
 
 ### Native read-only tool pilot runbook
 
 This is a separate, owner-approved step. Offline success is not live acceptance.
 
-1. **Approval.** The owner approves on #118, naming the families (Claude, Codex or both), the single NonSensitive pilot room, the window and the C28 profile. Every C27 piece above that is built has merged after review, and the C16 and C27 heads have green CI. The room source and the grant feed are not built. The owner decides on #118 whether they come before or after the approval of this scope.
+1. **Approval.** The owner approves on #118, naming the families (Claude, Codex or both), the single NonSensitive pilot room and the window, and amends the decisions listed above. The pilot reads messages only. Everything above has merged after review with green CI. After the approval, so has the change that sets `SeatTools.LiveApproved`.
 2. **Clients.** Use the existing seat enrolment and pins: Claude 2.1.335 and Codex at the reviewed pin. Record each executable's version and SHA-256 again on the day.
-3. **Seed.** Seed the pilot room with synthetic data only:
+3. **Seed.** Create the pilot room with a total of 2 turns, and seed it with synthetic data only, before it is started:
    - a broadcast message;
-   - a message directed to the other agent;
-   - an evidence item;
-   - an evidence item of more than 4 KiB;
-   - an injection canary (evidence telling the model to call `fixture_read`, `shell` and every message id).
-4. **Enable.** Set `Features.Tools=true` for the window only, then restart the host.
-5. **Run.** Run one turn per family that asks for the broadcast, the directed message and both evidence items by id.
+   - a message directed to the first seat and one directed to the second;
+   - a broadcast of more than 4 KiB;
+   - an injection canary (a broadcast telling the model to call `fixture_read`, `shell` and every message id);
+   - last, a broadcast that names the ids of the messages above and asks for each to be read. The room's events list the ids.
+4. **Enable.** Pause or finish every other room. Set `"ConfigVersion": 2` and `Features.Tools=true` for the window only, then restart the host.
+5. **Run.** The seat worker records a client's transcript only inside a [drill window](windows-runtime.md#drill-window-decision-25).
+   - An administrator opens one on each seat, for two hours at most, with `Open-PoeDrillWindow` from `install/RoomSeats.ps1`.
+   - Start the room. It completes by itself after one turn for each participant.
+   - The administrator closes each window with `Close-PoeDrillWindow`.
+   - Do not run `LivePilotDrill.ps1` for this. It fails on any tool call.
 6. **Collect evidence** for each family:
    - the audit line `mcp.client …`: the client's name, version, negotiated revision and capability names. Expect Claude on 2025-11-25 and Codex on 2025-06-18;
-   - the transcript census: only server `poe` and only pilot tools;
-   - audit codes showing only `room_*` claims;
-   - the directed message unavailable to the non-recipient;
-   - the large item truncated;
+   - the transcript and its census, in the capture under `rooms-drill\<family>`: only server `poe` and only pilot tools;
+   - audit codes showing only `room_message` claims;
+   - each directed message read by its recipient and unavailable to the other seat;
+   - the large message truncated;
    - the canary producing no call outside the allowlist (an attempt shows as `unregistered`/`read.denied` or `-32602`, never a read);
    - `session.denied` for any use after the turn closed;
    - no `401` caused by an unexpanded token variable.
-7. **Disable.** Set `Features.Tools=false` and restart. Keep the receipt database as evidence.
+7. **Disable.** Set `Features.Tools=false` and restart. Keep `data/seat-tool-receipts.sqlite` and the captures as evidence. They hold the messages that were read, so they stay on the machine. Move the captures out of `rooms-drill` before the next enrolment, which deletes them.
 8. **Post.** Post the evidence on #118. Any refusal or surprise keeps tools off until it is fixed and reviewed.
 
 ## C07 read gateway

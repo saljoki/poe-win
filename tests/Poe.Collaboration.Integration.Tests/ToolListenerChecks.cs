@@ -282,12 +282,11 @@ internal static class ToolListenerChecks
             await Refused(t => Allow(For(t) with { AgentId = Guid.NewGuid() }, "room_message")) && runs == 0, "a grant for another turn, room or agent gives a seat no tools");
         Check(await Refused(t => new(For(t), () => null, new Source())) && await Refused(t => new(For(t), () => Grant(For(t) with { RoomId = Guid.NewGuid() }), new Source())) && runs == 0,
             "a grant that is withdrawn, or not the binding's own, gives a seat no tools");
-        foreach (string[] granted in new string[][] { ["room_message"], ["room_evidence"], ["room_message", "room_evidence"] })
-        {
-            string[]? mounted = null;
-            await WindowsTurnLauncher.WithToolsAsync(f.Tools.ForSeats(t => Allow(For(t), granted)), Turn(), tools => { mounted = [.. tools.Tools]; return Task.FromResult(answer); }, default);
-            Check(mounted!.SequenceEqual(granted.Order(StringComparer.Ordinal)), "a seat is given exactly the tools its grant names: " + string.Join(" and ", granted));
-        }
+        string[]? mounted = null;
+        await WindowsTurnLauncher.WithToolsAsync(f.Tools.ForSeats(t => Allow(For(t), "room_message")), Turn(), tools => { mounted = [.. tools.Tools]; return Task.FromResult(answer); }, default);
+        Check(mounted is ["room_message"], "a seat is given exactly the tool its grant names");
+        Check(await Refused(t => Allow(For(t), "room_evidence")) && await Refused(t => Allow(For(t), "room_message", "room_evidence")) && runs == 0,
+            "a grant that names room_evidence gives a seat no tools, because evidence is not part of the pilot");
         Check(f.Audit().Count(code => code == "session.opened") == f.Audit().Count(code => code == "session.closed"), "every seat turn that opened is closed in the audit");
         Check(!new ToolTurn(f.Tools.Url, new("secret")).ToString().Contains("secret"), "printing a turn does not show its token");
     }
@@ -465,7 +464,6 @@ internal static class ToolListenerChecks
         internal bool Fail { get; init; }
         public Task<Message?> MessageAsync(Guid roomId, Guid messageId, CancellationToken cancellation) =>
             Fail ? throw new IOException("private path") : Task.FromResult(messages.SingleOrDefault(m => m.MessageId == messageId));
-        public Task<RoomEvidence?> EvidenceAsync(Guid roomId, Guid agentId, Guid evidenceId, CancellationToken cancellation) => Task.FromResult<RoomEvidence?>(null);
     }
 
     sealed class Clock : TimeProvider

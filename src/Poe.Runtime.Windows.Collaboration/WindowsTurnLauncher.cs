@@ -30,17 +30,19 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
     readonly bool fixture;
     readonly Func<TurnRequest,SeatTools?,CancellationToken,Task<TurnResult>>? broker;
     readonly SeatToolTurn? tools;
+    readonly bool toolStandIn;
 
     public WindowsTurnLauncher(TimeProvider? clock=null) => this.clock=clock??TimeProvider.System;
 
     WindowsTurnLauncher(WindowsSeat seat,TimeProvider? clock,bool fixture,
-        Func<TurnRequest,SeatTools?,CancellationToken,Task<TurnResult>>? broker,SeatToolTurn? tools=null) : this(clock)
+        Func<TurnRequest,SeatTools?,CancellationToken,Task<TurnResult>>? broker,SeatToolTurn? tools=null,bool toolStandIn=false) : this(clock)
     {
         seat.Validate(this.clock.GetUtcNow(),fixture);
         this.seat=seat;
         this.fixture=fixture;
         this.broker=broker;
         this.tools=tools;
+        this.toolStandIn=toolStandIn;
     }
 
     public static WindowsTurnLauncher ForEnrolledSeat(WindowsSeat seat,TimeProvider? clock=null) => new(seat,clock,false,null);
@@ -68,8 +70,12 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
     }
 
     // The activated adapter with the room tools. While SeatTools.LiveApproved is false it offers and accepts none.
-    internal static NativeAdapter CreateActivatedAdapter(SeatActivation activation,AgentRegistration registration,SeatToolTurn open,TimeProvider? clock=null) =>
-        NativeAdapter.ForActivatedWindowsSeat(activation.Seat.Family,registration,ForActivatedSeat(activation,clock).WithRoomTools(open),false,clock,SeatTools.Allowed(false));
+    // The host's offline checks give a standIn for the Windows request. It starts no client, so it may have the tools.
+    internal static NativeAdapter CreateActivatedAdapter(SeatActivation activation,AgentRegistration registration,SeatToolTurn open,TimeProvider? clock=null,
+        Func<TurnRequest,SeatTools?,CancellationToken,Task<TurnResult>>? standIn=null) =>
+        NativeAdapter.ForActivatedWindowsSeat(activation.Seat.Family,registration,standIn is null
+            ? ForActivatedSeat(activation,clock).WithRoomTools(open)
+            : new WindowsTurnLauncher(activation.Seat,clock,false,standIn,open,toolStandIn:true),false,clock,SeatTools.Allowed(standIn!=null));
 
     internal static WindowsTurnLauncher ForBoundaryDrill(WindowsSeat seat,Func<TurnRequest,SeatTools?,CancellationToken,Task<TurnResult>> broker) =>
         new(seat,null,true,broker??throw new ArgumentNullException(nameof(broker)));
@@ -96,7 +102,7 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
         if (cancellation.IsCancellationRequested) return Stop(TurnStatus.Cancelled,"runtime.cancelled");
         var remaining=request.DeadlineUtc-clock.GetUtcNow();
         if (remaining<=TimeSpan.Zero) return Stop(TurnStatus.TimedOut,"runtime.deadline");
-        if (seat is null || !seat.Admits(registration,request,fixture,tools!=null && SeatTools.Allowed(fixture)))
+        if (seat is null || !seat.Admits(registration,request,fixture,tools!=null && SeatTools.Allowed(fixture || toolStandIn)))
             return Stop(TurnStatus.Denied,"runtime.containment_unverified");
         if (broker is null) return Stop(TurnStatus.Denied,"runtime.client_policy_unverified");
         if (fixture && !OperatingSystem.IsWindows()) return Stop(TurnStatus.Denied,"runtime.containment_unverified");

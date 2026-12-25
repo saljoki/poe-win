@@ -31,6 +31,18 @@ internal static class Roundtable
         return count!=0;
     }
 
+    // The messages a turn may see. Its context and its room tools both read them here, so neither shows what the other hides.
+    // The first assessments are blind: they stop at the cutoff, before either seat's answer.
+    internal static async IAsyncEnumerable<Message> Visible(IAsyncEnumerable<RoomEvent> events,Guid seat,long cutoff,TurnPurpose purpose)
+    {
+        await foreach (var item in events)
+        {
+            if (purpose==TurnPurpose.InitialAssessment && item.Sequence>=cutoff) yield break;
+            if (item.Message is {} m && (m.Visibility==Visibility.Room || (m.Visibility==Visibility.Recipients &&
+                (m.RecipientIds.Contains(seat) || (m.SenderKind==SenderKind.Agent && m.SenderId==seat))))) yield return m;
+        }
+    }
+
     internal static async Task<ContextSnapshot> Context(IAsyncEnumerable<RoomEvent> events,Guid seat,long cutoff,
         TurnPurpose purpose,int budget)
     {
@@ -38,13 +50,8 @@ internal static class Roundtable
         var tail=new Queue<(Message Message,int Bytes)>();
         bool truncated=false;
         int bytes=0;
-        await foreach (var item in events)
+        await foreach (var m in Visible(events,seat,cutoff,purpose))
         {
-            if (purpose==TurnPurpose.InitialAssessment && item.Sequence>=cutoff) break;
-            if (item.Message is not {} m) continue;
-            bool visible=m.Visibility==Visibility.Room || (m.Visibility==Visibility.Recipients &&
-                (m.RecipientIds.Contains(seat) || (m.SenderKind==SenderKind.Agent && m.SenderId==seat)));
-            if (!visible) continue;
             int size=CanonicalBytes(m);
             bytes+=size;
             if (m.Sequence<cutoff) brief.Add(m);

@@ -126,6 +126,14 @@ internal static class Integration
             await ToolListenerChecks.Run();
             return;
         }
+        if (args is ["--seat-tools"])
+        {
+            RoomsPilot.SelectHostSqlite();
+            using var server = Certificate(true);
+            using var peer = Certificate(false);
+            await SeatToolChecks.Run(server, peer);
+            return;
+        }
         if (args is ["--saved-sessions"])
         {
             using var server = Certificate(true);
@@ -490,6 +498,7 @@ internal static class Integration
         await SyntheticExtensionChecks.Run(server, peer, stranger);
         await ChannelHostChecks.Run(server, peer, !offlineOnly);
         await ToolListenerChecks.Run();
+        await SeatToolChecks.Run(server, peer);
         await SavedSessionChecks.Run(server, peer);
         await PolicyDecisionChecks.Run(server, peer);
         await ConnectorHostChecks.Run(server, peer);

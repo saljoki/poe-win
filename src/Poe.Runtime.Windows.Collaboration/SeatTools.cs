@@ -17,7 +17,8 @@ internal sealed record SeatLaunch(ImmutableArray<string> Arguments,ImmutableDict
 // worker knows the environment its client will get.
 internal sealed record SeatTools(string Url,string Token,ImmutableArray<string> Tools) : IContract
 {
-    // The owner has not approved the pilot in tools.md. Until then only the boundary drill's stand-in is given tools.
+    // The owner has not approved the pilot in tools.md. Until then only a stand-in for a seat, in the boundary drill or the
+    // host's offline checks, is given tools.
     internal const bool LiveApproved=false;
     internal static bool Allowed(bool fixture)=>fixture || LiveApproved;
 

@@ -5,7 +5,8 @@ namespace Poe.Collaboration.Store;
 public sealed partial class SqliteRoomStore
 {
     // Reads the original claim and its current room in one snapshot. This lookup can never claim a turn.
-    public Task<Room?> FindActiveTurnAsync(Guid roomId, long roomVersion, Guid turnId, Guid agentId,
+    // Without a version the room may have moved on: a message posted during a turn does not end it.
+    public Task<Room?> FindActiveTurnAsync(Guid roomId, long? roomVersion, Guid turnId, Guid agentId,
         string requestSha256, CancellationToken cancellation) => Transaction<Room?>(cancellation, false, q =>
     {
         if (roomId == Guid.Empty || turnId == Guid.Empty || agentId == Guid.Empty || roomVersion < 1 ||
@@ -16,7 +17,7 @@ public sealed partial class SqliteRoomStore
             """, roomId, turnId, agentId, requestSha256, (int)ClaimDisposition.Acquired);
         if (row is null) return null;
         var room = Decode<Room>(row[0]);
-        return room.RoomId == roomId && room.Version == roomVersion && room.State == RoomState.Running ? room : null;
+        return room.RoomId == roomId && (roomVersion is null || room.Version == roomVersion) && room.State == RoomState.Running ? room : null;
     });
 
     // Whether any room, whatever its state, has a claimed turn without an outcome. 0 is Acquired, written out so that SQLite
