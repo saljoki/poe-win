@@ -120,16 +120,17 @@ public static class NativeTranscript
             {
                 using var error = JsonDocument.Parse(first, Options);
                 var row = error.RootElement;
-                if (lines.ReadLine() != null || row.GetProperty("type").GetString() != "fixture.error") return Failed();
-                return row.GetProperty("code").GetString() switch {
-                    "login_required" => NativeAdapter.Stop(TurnStatus.AuthRequired), "quota_exhausted" => NativeAdapter.Stop(TurnStatus.UsageLimited), _ => Failed() };
+                if (row.GetProperty("type").GetString() == "fixture.error")
+                    return lines.ReadLine() != null ? Failed() : row.GetProperty("code").GetString() switch {
+                        "login_required" => NativeAdapter.Stop(TurnStatus.AuthRequired), "quota_exhausted" => NativeAdapter.Stop(TurnStatus.UsageLimited), _ => Failed() };
+                // Any other failing exit stays Failed. The transcript is read only for the tokens it reports.
             }
             string? answer = null;
             TokenUsage? usage = null;
             if (family == NativeFamily.Claude)
             {
                 var read = ReadClaude(first, lines, mounted);
-                if (read.Failure != null) return read.Failure;
+                if (read.Failure != null) return exitCode == 0 ? read.Failure : Failed(usage: read.Failure.Usage);
                 (answer, usage) = (read.Answer, read.Usage);
             }
             else if (family == NativeFamily.Codex)
@@ -176,9 +177,11 @@ public static class NativeTranscript
                 }
                 if (!complete) return Failed();
             }
-            if (string.IsNullOrWhiteSpace(answer)) return Failed();
+            // The turn ran and reported its tokens, so they are kept even though its answer is refused.
+            if (exitCode != 0 || string.IsNullOrWhiteSpace(answer)) return Failed(usage: usage);
             var result = new TurnResult(TurnStatus.Success,answer,usage,null,[]);
-            result.Validate();
+            try { result.Validate(); }
+            catch (ContractException) { return Failed(usage: usage); }
             return result;
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException or KeyNotFoundException or
@@ -249,7 +252,9 @@ public static class NativeTranscript
                     // an error stays Failed (decision 27).
                     if (!row.TryGetProperty("is_error", out var isError) || isError.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                         return (Failed(ClientUnverified), null, null);
-                    if (subtype != "success" || isError.GetBoolean()) return (Failed(), null, null);
+                    // Its tokens are kept only when it ends the transcript: a later event could change the total.
+                    if (subtype != "success" || isError.GetBoolean())
+                        return (Failed(usage: string.IsNullOrWhiteSpace(lines.ReadToEnd()) ? Usage(row, NativeFamily.Claude) : null), null, null);
                     if (!row.TryGetProperty("result", out var text) || text.ValueKind != JsonValueKind.String) return (Failed(ClientUnverified), null, null);
                     answer = text.GetString();
                     usage = Usage(row, NativeFamily.Claude);
@@ -284,7 +289,9 @@ public static class NativeTranscript
     static string? Text(JsonElement value, string name) =>
         value.TryGetProperty(name, out var field) && field.ValueKind == JsonValueKind.String ? field.GetString() : null;
 
-    static TurnResult Failed(string code = Failure) => new(TurnStatus.Failed,null,null,code,[]);
+    // usage is given only for a transcript that was read to its end: without it the turn is charged its whole reservation,
+    // so output the reader could not follow or verify never lowers its own charge.
+    static TurnResult Failed(string code = Failure, TokenUsage? usage = null) => new(TurnStatus.Failed,null,usage,code,[]);
     static string? Type(JsonElement row) => row.GetProperty("type").GetString();
     static long? Counter(JsonElement usage, string key)
     {
@@ -300,6 +307,9 @@ public static class NativeTranscript
         long? output = Counter(usage,"output_tokens");
         if (family == NativeFamily.Claude)
             input = checked(input + Counter(usage,"cache_creation_input_tokens") + Counter(usage,"cache_read_input_tokens"));
-        return input == null && output == null ? null : new(input,output);
+        if (input == null && output == null) return null;
+        var counts = new TokenUsage(input,output);
+        counts.Validate();
+        return counts;
     }
 }
