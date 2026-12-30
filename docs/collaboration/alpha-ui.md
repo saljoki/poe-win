@@ -55,8 +55,9 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
    After `peer.usageLimited` or `peer.authRequired`, that room's seats stay unselectable for the rest of the page
    session, even if `/agents` still reports them available. Any agent `reason` code also blocks selection.
 6. **Outcome.** The synthesis and any disagreements appear above the conversation, once: the synthesis turn in the
-   conversation points to them. Each disagreement names the participant who raised it. A finished room opens with its
-   conversation folded, and hides the steering box.
+   conversation points to them. Each disagreement names the participant who raised it. A room with a synthesis opens with
+   its conversation folded. One that ended without a synthesis opens with its conversation showing. A closed room hides
+   the steering box.
 7. **History.** The rail lists retained rooms, most recently updated first. After a host restart, a running room comes
    back paused, or completed if it was over. Selecting it reopens its brief, transcript and outcome.
 
@@ -66,14 +67,16 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
 **Practice or real.** The page calls the host's `synthetic` agents *practice agents* and its `native` agents *real agents*.
 The overview states which the host has and, when real agents are off, the host's reason. An open room says it once, beside
 its title: `Practice agents`, `Real agents` or `Practice and real agents`. A `mixed` host also names the kind on every
-agent and in the room list, and a room that seats both kinds names it on every message.
+agent and in the room list, and a room that seats both kinds names it on every agent's message. The list names it as well
+when the host has kept rooms from before it changed from one kind to the other.
 
 **Tabs.** Engineering, Live, Memory and Connect have a tab only when the host has switched them on. With Collaborate
 alone there is no tab bar. A `#surface=` link to one that is off still opens it and says why it is off.
 
 **On a phone** (up to 46rem wide) an open room starts with its title. The room list is one step back, under **Room
 overview**. The brief, agents and time limit are folded once the discussion has started. Controls are at least 44 pixels
-high.
+high. A room opened from the list by keyboard takes the focus to its title. The older v1 page folds its participants,
+budget and activity the same way.
 
 ## Account holds
 

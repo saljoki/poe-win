@@ -212,6 +212,7 @@ const shots = process.env.ALPHA_SHOTS;
 
       await page.getByRole('button', { name: 'New room' }).click();
       for (const blocked of ['Spare fixture', 'Signed-out fixture', 'Held fixture']) assert.ok(await page.getByRole('checkbox', { name: blocked }).isDisabled());
+      if (width === 390) await fingerSized(page);
       assert.deepEqual(await page.locator('#mode option').allInnerTexts(), ['Roundtable']);
       assert.ok(await page.locator('#budget-fields').isHidden());
       await shot(page, tag + '-02-create-dialog');
@@ -223,6 +224,8 @@ const shots = process.env.ALPHA_SHOTS;
       assert.deepEqual(Object.keys(created.data).sort(), ['brief', 'deadlineMinutes', 'idempotencyKey', 'mode', 'participants', 'title']);
       assert.equal(created.data.deadlineMinutes, 15);
       assert.equal(await page.locator('#room-state').innerText(), 'Draft');
+      const colours = new Set(), colour = async () => colours.add(await page.locator('#room-state').evaluate(n => getComputedStyle(n).backgroundColor));
+      await colour();
       assert.equal(await page.locator('#room-mode').textContent(), '', 'the only mode is not named');
       await saysPracticeOnce(page);
       assert.deepEqual(await page.locator('#actions button').allInnerTexts(), ['Start', 'Cancel']);
@@ -254,6 +257,16 @@ const shots = process.env.ALPHA_SHOTS;
       assert.deepEqual(posts.find(p => p.url.endsWith('/start')).body.data.text, undefined);
       assert.ok(!(await page.locator('#edit-brief').isVisible()), 'brief locked once running');
       assert.equal(await page.locator('#brief-text').isVisible(), width !== 390, 'a phone folds the facts once the discussion is on');
+      await colour();
+      if (width === 390) {
+        await page.setViewportSize({ width: 1280, height: 900 }); // A wide window has no control to open the facts.
+        await page.locator('#brief-text').waitFor({ timeout: 5000 });
+        await page.setViewportSize({ width, height: 900 });
+        await page.locator('#room-facts > summary').click();
+      } else {
+        assert.ok(await page.locator('#room-facts > summary').isHidden());
+        assert.ok(await page.locator('.top').isHidden(), 'no empty bar');
+      }
       await tick(page); // Start, this poll, the steer and Resume take a turn each. The room needs five, so it still runs then.
       const assessment = page.locator('#messages article').filter({ hasText: 'Planner independent assessment' });
       await assessment.waitFor();
@@ -275,11 +288,14 @@ const shots = process.env.ALPHA_SHOTS;
       await page.locator('#room-state').getByText('Paused').waitFor();
       assert.deepEqual(await page.locator('#actions button').allInnerTexts(), ['Resume', 'Cancel']);
       assert.match(await page.locator('#room-hold').innerText(), /^Paused: by the operator\.$/);
+      await colour();
       await page.getByRole('button', { name: 'Resume' }).click();
       await page.locator('#room-state').getByText('Running').waitFor();
       await tick(page, 5);
       await page.locator('#room-state').getByText('Completed').waitFor();
       assert.equal(await page.locator('#room-state').getAttribute('data-state'), 'completed');
+      await colour();
+      assert.equal(colours.size, 4, 'draft, running, paused and completed each have a colour');
       const words = await page.locator('#synthesis').innerText();
       assert.equal((await page.locator('main').innerText()).split(words).length - 1, 1, 'the answer is on the page once');
       assert.match(await page.locator('#messages article[data-kind=synthesis]').innerText(), /Shown above as the final synthesis\.$/);
@@ -296,6 +312,7 @@ const shots = process.env.ALPHA_SHOTS;
       const [outcomeBox, factsBox, messagesBox] = await Promise.all(['#outcome', '#brief-text', '#messages'].map(s => page.locator(s).boundingBox()));
       assert.ok(outcomeBox.y < messagesBox.y);
       if (width === 390) assert.ok(outcomeBox.y < factsBox.y && factsBox.y < messagesBox.y, 'a phone reads the answer, the facts, then the conversation');
+      else assert.ok(factsBox.x >= outcomeBox.x + outcomeBox.width, 'a wide window puts the facts beside the answer');
       const current = page.locator('#room-list .room-link[aria-current=page]');
       assert.match(await current.textContent(), /Completed · 2 agents$/);
       assert.ok(await page.locator('#messages').isVisible(), 'the conversation the operator was reading stays open');
@@ -407,6 +424,26 @@ const shots = process.env.ALPHA_SHOTS;
       pass('host prompts are folded away, counted apart and shown on request');
     }
 
+    // 2d. The room is read before its messages: a synthesis that settles in between is not above yet, so its text stays in the
+    // conversation. Two prompts are counted in their label. A host with more than one mode names the room's.
+    {
+      const { page, close } = await open(1280, { hostPrompts: true });
+      const change = (url, edit) => page.route(url, async route => { const r = await route.fetch(), b = await r.json(); edit(b.data); await route.fulfill({ response: r, json: b }); });
+      await change('**/api/v2/collaboration/availability', d => { d.modes = ['roundtable', 'debate']; });
+      await tick(page);
+      await createRoom(page, { title: 'Between reads', brief: 'Read in two steps.', seats: two });
+      assert.equal(await page.locator('#room-mode').textContent(), 'Roundtable');
+      await start(page).click();
+      await change(/\/api\/v2\/collaboration\/rooms\/[0-9a-f-]{36}$/, d => { if (d.synthesis) Object.assign(d, { synthesis: null, disagreements: [] }); });
+      await change('**/rooms/*/messages?*', d => { for (const m of d.items) if (m.kind === 'peerReply') Object.assign(m, { kind: 'peerRequest', agentId: null }); });
+      await tick(page, 7);
+      assert.match(await page.locator('#messages article[data-kind=synthesis]').innerText(), /agree to record decisions with evidence\.$/);
+      assert.equal(await page.locator('#prompts-label').innerText(), 'Show the 2 prompts Poe sent to the agents');
+      assert.equal(await page.locator('#count').innerText(), '3 messages');
+      await close();
+      pass('a synthesis not shown above keeps its text; prompts and modes are named');
+    }
+
     // 3. Disabled or newly ineligible agents cannot start a room; the server is never asked.
     {
       const { page, posts, close } = await open(1280);
@@ -424,7 +461,7 @@ const shots = process.env.ALPHA_SHOTS;
       let reason = 'authRequired';
       await page.route('**/api/v2/collaboration/agents', async route => {
         const r = await route.fetch(), b = await r.json();
-        Object.assign(b.data.find(a => a.id === AGENTS.b), { authorization: 'unverified', eligibility: 'blocked', reason, selectable: false });
+        Object.assign(b.data.find(a => a.id === AGENTS.b), { authorization: 'unverified', eligibility: 'blocked', reason, selectable: false, ...(reason ? {} : { enrollment: 'disabled', quota: 'unverified' }) });
         await route.fulfill({ response: r, json: b });
       });
       await tick(page);
@@ -436,7 +473,7 @@ const shots = process.env.ALPHA_SHOTS;
       reason = null;
       await tick(page);
       assert.match(await page.locator('#alpha-agents').innerText(),
-        /\sReviewer fixture\s+fixture-reviewer\s+Not available to take a seat now\. Not eligible now\. Authorization unverified\.\s+Unavailable\s/);
+        /\sReviewer fixture\s+fixture-reviewer\s+Not available to take a seat now\. Disabled\. Not eligible now\. Authorization unverified\. Quota unverified\.\s+Unavailable\s/);
       await close();
       pass('disabled and newly unready agents cannot start a room and no create request is sent');
     }
@@ -460,6 +497,7 @@ const shots = process.env.ALPHA_SHOTS;
       await page.getByRole('button', { name: 'Cancel', exact: true }).click();
       await page.locator('#room-state').getByText('Cancelled').waitFor();
       assert.equal(await page.locator('#room-hold').innerText(), 'Cancelled: by the operator.');
+      assert.doesNotMatch(await page.locator('#participants').innerText(), /Not ready/);
       await close();
       pass('usage hold pauses the room, names the seat, offers no Resume and withholds the seat');
     }
@@ -558,6 +596,7 @@ const shots = process.env.ALPHA_SHOTS;
       for (const secret of ['Protected title', 'Protected brief text', 'Planner independent assessment', 'Planner fixture'])
         assert.ok(!body.includes(secret), failure + ' leaked ' + secret);
       assert.equal(await page.locator('#messages article').count(), 0);
+      assert.equal(await page.locator('#room-agents').textContent(), '');
       if (failure === '401') await shot(page, 'desktop-08-withheld-unauthorized');
       if (!['featureRemoved', 'staleReceipt'].includes(failure)) {
         await page.unroute('**/api/v2/collaboration/**');
@@ -621,8 +660,16 @@ const shots = process.env.ALPHA_SHOTS;
       s = await open(390, { store });
       await s.page.locator('#room-list').getByText('Survives restart').waitFor();
       assert.match(await s.page.locator('#room-list').textContent(), /Paused · 2 agents/);
-      await s.page.locator('#room-list').getByText('Survives restart').click();
+      // By keyboard: a phone hides the list once a room is open, so the focus goes on from the room's title.
+      await s.page.locator('#room-list .room-link').focus();
+      await s.page.keyboard.press('Enter');
       await s.page.locator('#messages').getByText('A independent assessment', { exact: false }).waitFor();
+      assert.equal(await s.page.locator('#room-list').isVisible(), false);
+      assert.equal(await s.page.evaluate(() => document.activeElement.id), 'room-title');
+      await tick(s.page);
+      await s.page.locator('#room-facts > summary').focus();
+      await tick(s.page);
+      assert.equal(await s.page.evaluate(() => document.activeElement.parentElement.id), 'room-facts', 'a refresh takes the focus nowhere');
       await s.page.locator('#room-facts > summary').click();
       assert.equal(await s.page.locator('#brief-text').innerText(), 'Keep this.');
       assert.match(await s.page.locator('#room-hold').innerText(), /^Paused: the host stopped; check the transcript before resuming\./);
@@ -638,10 +685,46 @@ const shots = process.env.ALPHA_SHOTS;
         await s.page.locator('#room-state').getByText('Completed').waitFor();
         assert.equal(await s.page.locator('#room-hold').textContent(), text);
         assert.equal(await s.page.locator('#room-hold').isVisible(), text !== '');
+        assert.ok(await s.page.locator('#messages').isVisible(), 'without an answer the conversation is open');
         await s.close();
       }
       pass('history list and reopen after host restart');
     }
+    // A host that changed from practice agents to real ones, or back, still lists the rooms of the other kind. They say so.
+    for (const [before, after, kept] of [['synthetic', 'native', 'Practice'], ['native', 'synthetic', 'Real']]) {
+      const store = fake.newStore();
+      const seated = (mode, digit) => fake.syntheticCatalog().map(a => ({ ...a, id: a.id.replace(/^52/, digit), mode }));
+      let s = await open(1280, { store, execution: before, agents: seated(before, '52') });
+      await createRoom(s.page, { title: 'Kept room', brief: 'From before the change.', seats: two });
+      assert.match(await s.page.locator('#room-list').innerText(), /Draft · 2 agents/);
+      await s.close();
+      s = await open(1280, { store, execution: after, agents: seated(after, '54') });
+      const list = s.page.locator('#room-list');
+      assert.match(await list.innerText(), new RegExp('Draft · ' + kept + ' · 2 agents'));
+      await createRoom(s.page, { title: 'New room', brief: 'From after the change.', seats: two });
+      assert.match(await list.getByRole('button', { name: 'New room' }).innerText(), new RegExp('Draft · ' + (kept === 'Real' ? 'Practice' : 'Real') + ' · 2 agents'));
+      assert.match(await list.getByRole('button', { name: 'Kept room' }).innerText(), new RegExp('Draft · ' + kept + ' · 2 agents'));
+      await list.getByRole('button', { name: 'Kept room' }).click();
+      await s.page.locator('#room-agents').getByText(kept + ' agents', { exact: true }).waitFor();
+      await idle(s.page);
+      await s.close();
+    }
+    pass('a room kept from before the host changed its kind of agents names its own kind in the list');
+
+    // 7b. A surface that is off has a tab only while its link is open. Leaving it takes the whole bar away, and the focus
+    // goes on from the title of what is shown.
+    for (const leave of ['ArrowLeft', 'click']) {
+      const { page, close } = await open(390);
+      await page.evaluate(() => { location.hash = '#surface=live'; });
+      const live = page.locator('#tab-live');
+      await live.focus();
+      if (leave === 'click') await page.locator('#tab-collaborate').click(); else await page.keyboard.press(leave);
+      await page.locator('#panel-collaborate').waitFor();
+      assert.equal(await page.locator('#workspace-tabs').isVisible(), false);
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'room-title');
+      await close();
+    }
+    pass('leaving a surface that is off keeps the keyboard focus on the page');
 
     // 8. Keyboard: create a room and operate controls without a pointer.
     {
@@ -778,6 +861,7 @@ const shots = process.env.ALPHA_SHOTS;
       assert.match(await hold.innerText(), /^Usage limit\s+In "<img src=x onerror="document\.body\.dataset\.injected=1"> quota" · event \d+ · seat Reviewer fixture · held /);
       await noInjection(page);
       assert.equal(await page.locator('#holds-count').innerText(), '1 current hold');
+      assert.equal(await hold.locator('form').getAttribute('aria-label'), 'Release the usage hold on the Codex seat account (Reviewer fixture)');
       // Nothing is sent until the attestation is complete and plausible.
       const error = hold.locator('.release-error');
       await releaseUsage(hold).click();
@@ -796,7 +880,7 @@ const shots = process.env.ALPHA_SHOTS;
       await error.getByText('Confirm that you checked', { exact: false }).waitFor();
       assert.deepEqual(releases(posts), []);
       const expected = await attest(page, hold, service);
-      if (width === 390) await noOverflow(page);
+      if (width === 390) { await noOverflow(page); await fingerSized(page); }
       await shot(page, tag + '-10-hold-release-form');
       // One release at a time: two submits in the same task send one request.
       await hold.locator('form').evaluate(f => { f.requestSubmit(); f.requestSubmit(); });
@@ -1040,6 +1124,29 @@ const shots = process.env.ALPHA_SHOTS;
         await close();
       }
       pass('hold recovery: when a refresh removes the form in use, focus moves to its account or the list, and otherwise stays put');
+    }
+
+    // Two accounts of one provider: each release names its own, by its agent or, when the agents share a name, by its ID.
+    {
+      const { page, service, close } = await open(1280, holdOptions({ accounts: ['one', 'two'].map((sid, i) => fake.seatAccount('codex', fake.SIDS[sid], [[AGENTS.b, AGENTS.c][i]])) }));
+      await stopOnHold(page, 'Two of a kind');
+      const other = 'codex-' + fake.SIDS.two;
+      service.store.holds.push({ ...service.store.holds[0], accountKey: other, agentId: AGENTS.c, sequence: service.store.holds[0].sequence + 1 });
+      Object.assign(service.store.accounts[1].seat, { availability: 'usageHeld', code: 'seat.usage_hold', usageHold: 'held' });
+      const hold = await review(page);
+      await tick(page);
+      const labels = () => page.locator('.release-form').evaluateAll(all => all.map(form => form.getAttribute('aria-label')));
+      const label = name => 'Release the usage hold on the Codex seat account (' + name + ')';
+      assert.deepEqual(await labels(), [label('Reviewer fixture'), label('Observer fixture')]);
+      for (const a of service.agents) if (a.id === AGENTS.b || a.id === AGENTS.c) a.displayName = 'Codex';
+      await tick(page);
+      assert.deepEqual(await labels(), [label('Codex') + ', ' + CODEX, label('Codex') + ', ' + other]);
+      await attest(page, hold, service);
+      await releaseUsage(account(page)).click();
+      await page.locator('#notice').getByText('Released the usage hold on the Codex seat account (Codex), ' + CODEX, { exact: false }).waitFor();
+      assert.equal(await page.locator('.release-form').count(), 1);
+      await close();
+      pass('hold recovery: a release names its account when two of one provider seat agents of the same name');
     }
 
     // Codex review of #205, finding 1: a read begun before a release receipt, a refusal or a withholding never restores or

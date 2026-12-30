@@ -20,6 +20,18 @@ const {chromium}=require('playwright');
         });
         await page.goto(instance.url);
         await page.getByRole('heading',{name:'A durable handoff'}).waitFor();
+        const facts=page.getByRole('heading',{name:'Participants',exact:true});
+        if(width===390) {
+          // A phone reads the conversation first. Its facts are one press away, and a wider window always shows them.
+          assert.equal(await facts.isVisible(),false);
+          assert.equal(await page.locator('#room-facts > summary').innerText(),'Participants, budget and activity');
+          await page.setViewportSize({width:850,height:390});await facts.waitFor();
+          await page.setViewportSize({width,height:850});
+          await page.locator('#room-facts > summary').click();await facts.waitFor({state:'hidden'});
+          await page.setViewportSize({width:850,height:390});await facts.waitFor();
+          await page.setViewportSize({width,height:850});
+        }
+        assert.equal(await facts.isVisible(),true);
         await page.locator('#events').getByText(width===390?/Host stopped during the turn/:/Provider reported an unknown turn outcome/).waitFor();
         const injected='<img src=x onerror="document.body.dataset.injected=1">';
         await page.getByRole('textbox',{name:'Message',exact:true}).fill(injected);
@@ -145,6 +157,7 @@ const {chromium}=require('playwright');
         await page.getByRole('button',{name:'Pause',exact:true}).waitFor();
         await page.getByRole('button',{name:'Cancel',exact:true}).click();
         await page.locator('#room-state').getByText('Cancelled',{exact:true}).waitFor();
+        assert.equal(await page.locator('#room-state').getAttribute('data-state'),'cancelled');
         assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
         assert.equal(await page.getByLabel('Room navigation').isVisible(),true);
         const missing='ffffffff-ffff-4fff-8fff-ffffffffffff';

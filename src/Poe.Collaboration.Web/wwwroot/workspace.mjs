@@ -281,6 +281,7 @@ export function initWorkspace(options = {}) {
   }
 
   function render() {
+    const inTabs = navEl.contains(document.activeElement);
     renderSurfaceTabs(navEl, overview, activeSurface, selectSurface);
     for (const [id, panel] of panels) {
       if (!panel) continue;
@@ -294,6 +295,8 @@ export function initWorkspace(options = {}) {
     if (panels.get('live')) renderLivePanel(panels.get('live'), overview);
     syncMemory();
     if (panels.get('connect')) renderConnectPanel(panels.get('connect'), overview);
+    // The bar goes with its last choice. The keyboard goes on from the title of what is shown.
+    if (inTabs && navEl.hidden) document.getElementById('room-title')?.focus();
   }
 
   function selectSurface(surfaceId, updateHash = true) {

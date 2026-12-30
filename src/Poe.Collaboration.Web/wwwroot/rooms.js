@@ -21,6 +21,9 @@ let autoSelect = true;
 let roomPages=1, agentPages=1;
 const attempts=new Map();
 let alpha = null, v1Active = false;
+// Only a phone folds the room's facts. A wider window shows no control to open them again.
+const phone = window.matchMedia('(max-width:46rem)');
+phone.addEventListener('change',()=>{if (!phone.matches) el('room-facts').open=true;});
 const workspace = initWorkspace({ getSelectedRoomId: () => alpha?.active ? alpha.selectedId : selected?.id ?? null });
 const closed = state => ['completed','cancelled','failed'].includes(state);
 const agent = id => agents.find(a => a.agentId === id);
@@ -254,6 +257,7 @@ window.addEventListener('hashchange',()=>{if (!v1Active) return;const id=locatio
 // The v1 controller runs only when the host does not mount the alpha routes (GET /alpha/status is 404).
 function startV1() {
   if (v1Active) return;
+  el('room-facts').open=!phone.matches;
   v1Active=true; void refresh();
   setInterval(()=>{if(!document.hidden) void refresh();},3000);
 }

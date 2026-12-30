@@ -191,8 +191,11 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     else if (focused) (accountHeading(focused.closest('article').dataset.account) ?? el('holds-title')).focus();
     toggle();
   }
-  // An agent is on one account only, so its name tells two accounts of one provider apart.
-  const accountName = a => 'the ' + PROVIDER_TEXT[a.provider] + ' seat account (' + a.agentIds.map(agentName).join(', ') + ')';
+  // An agent is on one account only, so its name tells two accounts of one provider apart. Agents may share a name: then the
+  // account's ID does.
+  const accountText = a => PROVIDER_TEXT[a.provider] + ' seat account (' + a.agentIds.map(agentName).join(', ') + ')';
+  const accountName = a => 'the ' + accountText(a) +
+    (holds?.some(other => other.accountKey !== a.accountKey && accountText(other) === accountText(a)) ? ', ' + a.accountKey : '');
   const accountHeading = key => el('hold-accounts').querySelector('article[data-account="' + key + '"] h3');
   function accountView(a, index, kept) {
     const article = node('article', '', 'hold-account'); article.dataset.account = a.accountKey;
@@ -236,6 +239,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     }
     const formKey = [a.accountKey, h.roomId.toLowerCase(), h.sequence, h.reason].join('|');
     const form = holdForms.get(formKey) ?? releaseForm(a, h, id);
+    form.setAttribute('aria-label', (h.reason === 'usageLimited' ? 'Release the usage hold on ' : 'Release the sign-in hold on ') + accountName(a));
     form.onsubmit = event => { event.preventDefault(); void submitRelease(form, a, h); };
     kept.set(formKey, form);
     li.append(form);
@@ -244,7 +248,6 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   function releaseForm(a, h, id) {
     const usage = h.reason === 'usageLimited';
     const form = document.createElement('form'); form.className = 'release-form'; form.noValidate = true;
-    form.setAttribute('aria-label', (usage ? 'Release the usage hold on ' : 'Release the sign-in hold on ') + accountName(a));
     if (usage) {
       const input = document.createElement('input'); input.type = 'datetime-local'; input.name = 'reset'; input.id = 'release-reset-' + id; input.step = '60';
       input.min = localMinute(Math.floor(Date.parse(h.heldUtc) / 60000) * 60000 + 60000);
@@ -310,11 +313,13 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     const current = selected?.room;
     const sorted = rooms.map(r => current && same(r.id, current.id) && current.revision > r.revision ? current : r)
       .sort((a, b) => Date.parse(b.updatedAtUtc) - Date.parse(a.updatedAtUtc));
+    // The host keeps its rooms when it changes from practice agents to real ones, or back.
+    const bothKinds = status?.runtime === 'mixed' || rooms.some(room => room.execution !== status?.runtime);
     const buttons = sorted.map(room => {
       const button = node('button', room.title, 'room-link'); button.type = 'button';
       button.dataset.roomId = room.id;
       button.setAttribute('aria-current', same(selected?.id, room.id) ? 'page' : 'false');
-      button.append(node('small', [humanize(room.state), status?.runtime === 'mixed' && RUNTIME_TAG[room.execution], room.participants.length + ' agents'].filter(Boolean).join(' · ')));
+      button.append(node('small', [humanize(room.state), bothKinds && RUNTIME_TAG[room.execution], room.participants.length + ' agents'].filter(Boolean).join(' · ')));
       button.onclick = () => select(room.id);
       return button;
     });
@@ -359,6 +364,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   function renderRoom(view) {
     const room = view.room;
     if (!room || view !== selected) return;
+    // On a phone the list goes when a room opens. The keyboard goes on from the room's title.
+    const fromList = phone.matches && el('room-list').contains(document.activeElement);
     el('room-content').hidden = false; el('empty').hidden = true; el('alpha-roster').hidden = true;
     renderList();
     el('room-title').textContent = room.title;
@@ -456,6 +463,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('messages-note').textContent = !total ? 'No messages yet.' : total > messages.length ? 'Showing the latest ' + messages.length + ' messages.' : '';
     el('compose-state').textContent = closed ? 'Conversation closed' : actions.includes('steer') ? '' : 'Steering is unavailable in this state';
     toggle();
+    if (fromList) el('room-title').focus();
     if (!pending) buttons.find(button => button.dataset.action === focusAction)?.focus({ preventScroll: true });
   }
   function toggle() {
@@ -629,8 +637,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('message-label').textContent = 'Steering message';
     el('budget-title').textContent = 'Time and usage';
     el('show-prompts').onchange = () => { if (selected) renderRoom(selected); };
-    // Only a phone folds the room's facts. A wider window shows no control to open them again.
-    phone.addEventListener('change', () => { if (!phone.matches) el('room-facts').open = true; });
+    el('facts-label').textContent = 'Brief, agents and time limit';
     el('message').maxLength = LIMITS.briefBytes;
     el('message').placeholder = 'Steer the agents: add context, narrow the question or ask for a change of direction…';
     el('compose').querySelector('button[type=submit]').textContent = 'Send steer';

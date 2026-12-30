@@ -11,8 +11,8 @@ function makeFixtureOverview(overrides = {}) {
     surfaces: [
       { id: 'collaborate', label: 'Collaborate', enabled: true, reason: 'Local loopback Rooms active.', consoleLink: '/collaboration/' },
       { id: 'engineering', label: 'Engineering', enabled: true, reason: 'Offline engineering fixture active.', consoleLink: null },
-      { id: 'live', label: 'Live', enabled: false, reason: 'Live sessions disabled until C25 enrollment.', consoleLink: null },
-      { id: 'memory', label: 'Memory', enabled: false, reason: 'C29 Memory UI not mounted.', consoleLink: null },
+      { id: 'live', label: 'Live', enabled: false, reason: 'Live sessions are off.', consoleLink: null },
+      { id: 'memory', label: 'Memory', enabled: false, reason: 'Notes are off.', consoleLink: null },
       { id: 'connect', label: 'Connect', enabled: false, reason: 'Loopback-only; remote access disabled by default.', consoleLink: null }
     ],
     capabilities: ['rooms.strategies'],
@@ -28,8 +28,8 @@ function makeFixtureOverview(overrides = {}) {
       artifacts: [{ artifactId: 'art-1', title: 'Spec diff ' + xssPayload, scope: 'room', contentDigest: 'a'.repeat(64), exportApproved: false }],
       decisions: [{ decisionId: '77000000-0000-4000-8000-000000000001', surface: 'engineering', title: 'Approve plan ' + xssPayload, digest: 'b'.repeat(64), status: 'pending', actionAllowed: true }]
     },
-    live: { enabled: false, disabledReason: 'Live sessions disabled until C25 enrollment.', activeSessions: 0, usage: { state: 'unknown', inputTokens: null, outputTokens: null, activeRooms: 0, maxRooms: 0, note: 'Disabled.' } },
-    memory: { enabled: false, disabledReason: 'C29 Memory UI not mounted.', mountId: 'surface-memory-mount', componentMounted: false, ownerTrack: 'C29' },
+    live: { enabled: false, disabledReason: 'Live sessions are off.', activeSessions: 0, usage: { state: 'unknown', inputTokens: null, outputTokens: null, activeRooms: 0, maxRooms: 0, note: 'Disabled.' } },
+    memory: { enabled: false, disabledReason: 'Notes are off.', mountId: 'surface-memory-mount', componentMounted: false, ownerTrack: 'C29' },
     connect: {
       enabled: false,
       disabledReason: 'Loopback-only; remote access disabled by default.',
@@ -134,7 +134,7 @@ try {
         })()`);
         assert.equal(state.selected, 'true', `${surface} tab must be selected`);
         assert.deepEqual(state.shown, [...new Set(['collaborate', 'engineering', surface])], `${surface} shows its own tab and those that are on`);
-        assert.doesNotMatch(state.text, /Features\/Memory|integration is enabled/, `${surface} speaks no build language`);
+        assert.doesNotMatch(state.text, /\bC\d\d\b|Features\/Memory/, `${surface} speaks no build language`);
         assert.equal(state.panelHidden, false, `${surface} panel must be visible`);
         assert.equal(state.collabHidden, true, `Collaborate must hide when ${surface} active`);
         assert.equal(state.hash, `#surface=${surface}`);
