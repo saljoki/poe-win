@@ -7,7 +7,7 @@ import {
   ACTION_TEXT, AUTHORIZATION_TEXT, AlphaAttempts, AlphaFeed, BLOCKED_GENERIC, BLOCKED_TEXT, CLOSED, ELIGIBILITY_TEXT, ENROLLMENT_TEXT, HOLDS_PATH,
   HOLD_REASON_TEXT, KIND_TEXT, LIMITS, NATIVE_TEXT, PROVIDER_TEXT, QUOTA_TEXT, REASON_TEXT, RELEASE_ERROR_TEXT, RELEASE_PATH, RUNTIME_TAG, RUNTIME_TEXT,
   SEAT_HOLD_REASONS, SEAT_TEXT, STUCK_REASONS, USAGE_HOLD_TEXT, actionsOf, alphaRequest, alphaRoomPath, canSelect, commandPath, fixed, humanize,
-  parseAccountHolds, parseReleaseReceipt, parseRoom, parseRoomList, parseStatus, releaseRequest, releasedRooms, utf8Bytes
+  isPrompt, parseAccountHolds, parseReleaseReceipt, parseRoom, parseRoomList, parseStatus, releaseRequest, releasedRooms, utf8Bytes
 } from './alpha.mjs';
 
 const el = id => document.getElementById(id);
@@ -59,7 +59,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   for (const [target, k] of parked) target[k] = event => { event?.preventDefault?.(); notice('Waiting for the room service to answer.'); };
 
   function notice(message) { el('notice').textContent = message; el('notice').hidden = !message; }
-  function fresh(id) { return { id, room: null, feed: new AlphaFeed(), rows: [], count: 0 }; }
+  function fresh(id) { return { id, room: null, feed: new AlphaFeed(), rows: [], count: 0, prompts: 0, placed: null }; }
+  const phone = window.matchMedia('(max-width:46rem)');
   const agentOf = id => status?.agents.find(a => same(a.id, id)) ?? null;
   // Seats of any room seen paused on a usage limit or sign-in failure (agent id → those rooms), kept for this page
   // session (fail closed: a later cancel of that room does not clear it). Only the host's own release record for that
@@ -92,7 +93,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     if (reason !== 'transport' && reason !== 'unavailable') el('prompt').value = '';
     el('create').reset(); el('ready-count').textContent = '';
     el('overview').disabled = true; el('new-room').disabled = true;
-    if (selected) Object.assign(selected, fresh(selected.id));
+    if (selected) Object.assign(selected, fresh(selected.id), { placed: selected.placed });
     el('room-list').replaceChildren(); el('more-rooms').hidden = true;
     el('alpha-agents').replaceChildren(); el('alpha-roster').hidden = true; el('alpha-banner').hidden = true;
     holds = null; holdsShown = null; holdForms.clear();
@@ -111,7 +112,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   function clearRoomView() {
     el('room-content').hidden = true; el('actions').replaceChildren(); el('room-mode').textContent = ''; el('room-state').hidden = true;
     delete el('actions').dataset.roomId;
-    el('room-state').textContent = ''; el('compose-state').textContent = ''; delete el('compose').dataset.closed;
+    el('room-state').textContent = ''; delete el('room-state').dataset.state; el('compose-state').textContent = '';
+    el('room-agents').hidden = true; el('room-agents').textContent = ''; delete el('room-agents').dataset.runtime; el('prompts-field').hidden = true; delete el('compose').dataset.closed;
     el('room-hold').hidden = true; el('room-hold').textContent = ''; el('room-recovery').hidden = true;
     for (const id of ['messages', 'participants', 'budget', 'events', 'disagreements']) el(id).replaceChildren();
     el('synthesis').textContent = ''; el('outcome').hidden = true; el('brief-text').textContent = ''; el('brief-edit').value = '';
@@ -123,20 +125,24 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     return ['unauthorized', 'denied', 'invalidResponse', 'unavailable'].includes(error.code) ? error.code : 'invalidResponse';
   }
 
+  // The overview says what kind of agents the host has. An open room says it once, beside its title.
+  const showBanner = () => { el('alpha-banner').hidden = !status || Boolean(selected); };
   function renderBanner() {
     const native = status.runtime === 'native' ? '' : ' ' + fixed(NATIVE_TEXT, status.nativeState) +
       (status.nativeReason ? ': ' + fixed(REASON_TEXT, status.nativeReason) : '.');
     el('alpha-banner').textContent = RUNTIME_TEXT[status.runtime] + native;
-    el('alpha-banner').dataset.runtime = status.runtime; el('alpha-banner').hidden = false;
+    el('alpha-banner').dataset.runtime = status.runtime; showBanner();
   }
-  function agentLine(a) {
-    return [a.modelId, RUNTIME_TAG[a.mode], ENROLLMENT_TEXT[a.enrollment], ELIGIBILITY_TEXT[a.eligibility], AUTHORIZATION_TEXT[a.authorization],
-      QUOTA_TEXT[a.quota]].join(' · ');
-  }
+  // Practice or real is named on the agent only where the host has both.
+  const agentLine = a => [a.modelId, status.runtime === 'mixed' && RUNTIME_TAG[a.mode]].filter(Boolean).join(' · ');
   function guidance(a) {
     if (selectable(a)) return '';
     const codes = [isHeld(a.id) ? 'seatHeld' : null, a.reason, a.enrollment === 'eligible' ? 'enrollmentRequired' : null, a.quota === 'held' ? 'usageHeld' : null].filter(Boolean);
-    return codes.length ? [...new Set(codes)].map(c => fixed(REASON_TEXT, c)).join(' ') : 'Not available to take a seat now.';
+    if (codes.length) return [...new Set(codes)].map(c => fixed(REASON_TEXT, c)).join(' ');
+    // The host gave no reason, so the signals that block the seat are all there is to say.
+    const signals = [a.enrollment !== 'enrolled' && ENROLLMENT_TEXT[a.enrollment], a.eligibility !== 'eligible' && ELIGIBILITY_TEXT[a.eligibility],
+      a.authorization !== 'permitted' && AUTHORIZATION_TEXT[a.authorization], a.quota !== 'available' && QUOTA_TEXT[a.quota]].filter(Boolean);
+    return ['Not available to take a seat now', ...signals].join('. ') + '.';
   }
   function renderRoster() {
     el('overview').disabled = false; el('new-room').disabled = false;
@@ -185,12 +191,14 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     else if (focused) (accountHeading(focused.closest('article').dataset.account) ?? el('holds-title')).focus();
     toggle();
   }
+  // An agent is on one account only, so its name tells two accounts of one provider apart.
+  const accountName = a => 'the ' + PROVIDER_TEXT[a.provider] + ' seat account (' + a.agentIds.map(agentName).join(', ') + ')';
   const accountHeading = key => el('hold-accounts').querySelector('article[data-account="' + key + '"] h3');
   function accountView(a, index, kept) {
     const article = node('article', '', 'hold-account'); article.dataset.account = a.accountKey;
     const heading = node('h3', PROVIDER_TEXT[a.provider] + ' seat account'); heading.id = 'hold-account-' + index; heading.tabIndex = -1;
     article.setAttribute('aria-labelledby', heading.id);
-    const key = node('p', '', 'account-key'); key.append(node('code', a.accountKey));
+    const key = node('details', '', 'account-key'); key.append(node('summary', 'Account ID'), node('code', a.accountKey));
     const seat = fixed(SEAT_TEXT, a.seat.availability) + (a.seat.code ? ' (' + humanize(a.seat.code) + ')' : '') + ', ' + fixed(USAGE_HOLD_TEXT, a.seat.usageHold);
     article.append(heading, key, node('p', 'Seat: ' + seat + '. Agents: ' + a.agentIds.map(agentName).join(', ') + '.', 'guidance'));
     article.append(node('h4', 'Current holds'));
@@ -236,7 +244,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   function releaseForm(a, h, id) {
     const usage = h.reason === 'usageLimited';
     const form = document.createElement('form'); form.className = 'release-form'; form.noValidate = true;
-    form.setAttribute('aria-label', (usage ? 'Release the usage hold on ' : 'Release the sign-in hold on ') + PROVIDER_TEXT[a.provider] + ' ' + a.accountKey);
+    form.setAttribute('aria-label', (usage ? 'Release the usage hold on ' : 'Release the sign-in hold on ') + accountName(a));
     if (usage) {
       const input = document.createElement('input'); input.type = 'datetime-local'; input.name = 'reset'; input.id = 'release-reset-' + id; input.step = '60';
       input.min = localMinute(Math.floor(Date.parse(h.heldUtc) / 60000) * 60000 + 60000);
@@ -278,8 +286,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
         renderRoster();
         accountHeading(account.accountKey)?.focus();
       }
-      notice('Released the ' + (hold.reason === 'usageLimited' ? 'usage' : 'sign-in') + ' hold on ' + PROVIDER_TEXT[account.provider] + ' ' +
-        account.accountKey + '. The room that stopped on it stays cancel-only: cancel it, then create a new room.');
+      notice('Released the ' + (hold.reason === 'usageLimited' ? 'usage' : 'sign-in') + ' hold on ' + accountName(account) +
+        '. The room that stopped on it stays cancel-only: cancel it, then create a new room.');
       void refresh();
     } catch (e) {
       attempts.settle(signature, e);
@@ -306,7 +314,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       const button = node('button', room.title, 'room-link'); button.type = 'button';
       button.dataset.roomId = room.id;
       button.setAttribute('aria-current', same(selected?.id, room.id) ? 'page' : 'false');
-      button.append(node('small', [humanize(room.state), RUNTIME_TAG[room.execution], room.participants.length + ' agents'].join(' · ')));
+      button.append(node('small', [humanize(room.state), status?.runtime === 'mixed' && RUNTIME_TAG[room.execution], room.participants.length + ' agents'].filter(Boolean).join(' · ')));
       button.onclick = () => select(room.id);
       return button;
     });
@@ -323,14 +331,14 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     workspace?.selectSurface('collaborate', false);
     selected = fresh(id.toLowerCase());
     el('overview').setAttribute('aria-current', 'false');
-    clearRoomView(); notice('');
+    clearRoomView(); showBanner(); notice('');
     el('room-title').textContent = 'Loading room…'; el('empty').hidden = true; el('alpha-roster').hidden = true;
     history.replaceState(null, '', '#' + selected.id);
     if (status) renderList();
     void refresh();
   }
   function showList() {
-    selected = null; clearRoomView();
+    selected = null; clearRoomView(); showBanner();
     history.replaceState(null, '', location.pathname + location.search);
     el('room-title').textContent = 'Start a roundtable'; el('empty').hidden = true;
     el('overview').setAttribute('aria-current', 'page');
@@ -345,7 +353,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   }
   function sender(room, m) {
     if (m.kind === 'steer') return 'Operator';
-    if (m.agentId === null) return 'Room engine';
+    if (isPrompt(m)) return 'Poe';
     return seatName(room, m.agentId);
   }
   function renderRoom(view) {
@@ -354,9 +362,18 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('room-content').hidden = false; el('empty').hidden = true; el('alpha-roster').hidden = true;
     renderList();
     el('room-title').textContent = room.title;
-    el('room-mode').textContent = humanize(room.mode) + ' · ' + RUNTIME_TAG[room.execution];
-    el('room-state').textContent = humanize(room.state); el('room-state').hidden = false;
+    el('room-mode').textContent = status.modes.length > 1 ? humanize(room.mode) : '';
+    el('room-state').textContent = humanize(room.state); el('room-state').dataset.state = room.state; el('room-state').hidden = false;
+    el('room-agents').textContent = RUNTIME_TAG[room.execution] + ' agents'; el('room-agents').dataset.runtime = room.execution; el('room-agents').hidden = false;
     const closed = CLOSED.includes(room.state);
+    // Set when a room is opened and when it starts, so neither a refresh nor a lost connection folds what the operator opened.
+    // A finished room leads with its answer. A phone shows a draft's brief and folds it once the discussion is on.
+    const stage = room.state === 'draft' ? 'draft' : 'started';
+    if (view.placed !== stage) {
+      if (!view.placed) el('transcript').open = room.synthesis === null;
+      el('room-facts').open = !phone.matches || stage === 'draft';
+      view.placed = stage;
+    }
     const cancelOnly = room.state === 'paused' && STUCK_REASONS.has(room.reason);
     const lines = [];
     // A normal finish shows its outcome. A room that ended at its deadline or budget has none, so it shows the reason.
@@ -399,12 +416,12 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('participants').replaceChildren(...room.participants.map(p => {
       const li = node('li', p.role);
       const a = agentOf(p.agentId);
-      li.append(node('small', a ? [a.displayName, agentLine(a)].join(' · ') : 'Not in the current agent catalog'));
+      li.append(node('small', a ? [a.displayName, agentLine(a), !closed && !canSelect(a) && 'Not ready'].filter(Boolean).join(' · ') : 'Not in the current agent catalog'));
       return li;
     }));
 
     const values = [['Deadline', room.deadlineUtc ? time(room.deadlineUtc) : room.state === 'draft' ? 'Set when the room starts' : 'None'],
-      ['Updated', time(room.updatedAtUtc)], ['Revision', String(room.revision)], ['Token usage', 'Not reported by this host']];
+      ['Last change', time(room.updatedAtUtc)], ['Token usage', 'Not reported by this host']];
     el('budget').replaceChildren(...values.flatMap(([k, v]) => [node('dt', k), node('dd', v)]));
 
     el('outcome').hidden = room.synthesis === null && !room.disagreements.length;
@@ -415,7 +432,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       return li;
     }) : [node('li', 'None recorded.')]));
 
-    el('messages').replaceChildren(...view.rows.map(m => {
+    const messages = view.rows.filter(m => !isPrompt(m)), total = view.count - view.prompts;
+    el('messages').replaceChildren(...(el('show-prompts').checked ? view.rows : messages).map(m => {
       const article = document.createElement('article'); article.setAttribute('role', 'listitem');
       article.dataset.kind = m.kind;
       const index = status.agents.findIndex(a => same(a.id, m.agentId));
@@ -423,16 +441,19 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       const name = sender(room, m);
       article.dataset.initial = Array.from(name.trim())[0]?.toUpperCase() || '?';
       const byline = node('div', '', 'byline'); byline.append(node('strong', name));
-      const agent = status.agents[index];
-      const runtime = agent?.mode ?? (m.agentId && room.execution !== 'mixed' ? room.execution : null);
+      // The label beside the title covers every message, unless the room seats both kinds.
+      const runtime = room.execution === 'mixed' ? status.agents[index]?.mode : null;
       if (runtime) byline.append(node('small', RUNTIME_TAG[runtime], 'tag tag-' + runtime));
       if (m.toAgentId) byline.append(node('small', 'to ' + seatName(room, m.toAgentId)));
-      byline.append(node('small', KIND_TEXT[m.kind] + ' · ' + time(m.atUtc)));
-      article.append(byline, node('p', m.text, 'body'));
+      byline.append(node('small', (isPrompt(m) ? 'Prompt' : KIND_TEXT[m.kind]) + ' · ' + time(m.atUtc)));
+      const above = m.kind === 'synthesis' && m.text === room.synthesis;
+      article.append(byline, above ? node('p', 'Shown above as the final synthesis.', 'body placeholder') : node('p', m.text, 'body'));
       return article;
     }));
-    el('count').textContent = view.count === 1 ? '1 message' : view.count + ' messages';
-    el('messages-note').textContent = !view.rows.length ? 'No messages yet.' : view.count > view.rows.length ? 'Showing the latest ' + view.rows.length + ' messages.' : '';
+    el('prompts-field').hidden = !view.prompts;
+    el('prompts-label').textContent = view.prompts === 1 ? 'Show the prompt Poe sent to an agent' : 'Show the ' + view.prompts + ' prompts Poe sent to the agents';
+    el('count').textContent = total === 1 ? '1 message' : total + ' messages';
+    el('messages-note').textContent = !total ? 'No messages yet.' : total > messages.length ? 'Showing the latest ' + messages.length + ' messages.' : '';
     el('compose-state').textContent = closed ? 'Conversation closed' : actions.includes('steer') ? '' : 'Steering is unavailable in this state';
     toggle();
     if (!pending) buttons.find(button => button.dataset.action === focusAction)?.focus({ preventScroll: true });
@@ -493,7 +514,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       } else if (view === selected && room) {
         if (!view.room || room.revision >= view.room.revision) view.room = room;
         view.feed.after = transcript.after;
-        for (const m of transcript.rows) { view.count++; view.rows.push(m); if (view.rows.length > 200) view.rows.shift(); }
+        for (const m of transcript.rows) { view.count++; if (isPrompt(m)) view.prompts++; view.rows.push(m); if (view.rows.length > 200) view.rows.shift(); }
         renderRoom(view);
       }
       if (Object.values(WITHHELD).includes(el('notice').textContent)) notice('');
@@ -606,6 +627,10 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     // The v1 budget fields are not part of an alpha room; disabled controls take no part in form validation.
     el('budget-fields').querySelectorAll('input').forEach(n => { n.disabled = true; });
     el('message-label').textContent = 'Steering message';
+    el('budget-title').textContent = 'Time and usage';
+    el('show-prompts').onchange = () => { if (selected) renderRoom(selected); };
+    // Only a phone folds the room's facts. A wider window shows no control to open them again.
+    phone.addEventListener('change', () => { if (!phone.matches) el('room-facts').open = true; });
     el('message').maxLength = LIMITS.briefBytes;
     el('message').placeholder = 'Steer the agents: add context, narrow the question or ask for a change of direction…';
     el('compose').querySelector('button[type=submit]').textContent = 'Send steer';

@@ -43,9 +43,9 @@ if (!host || !process.env.ALPHA_CLIENT_PFX || !stateFile) { console.error('Set A
     await page.goto(new URL('/collaboration/', host).href);
     // Discovery: the alpha banner must appear. The v1 dashboard (no banner, budget fields) is a failed integration.
     await page.locator('#alpha-banner').waitFor({ timeout: 15000 });
-    assert.match(await page.locator('#alpha-banner').innerText(), /^Synthetic exercise:[\s\S]*Native providers are off on this host/);
+    assert.match(await page.locator('#alpha-banner').innerText(), /^Practice agents:[\s\S]*Real agents are off on this host/);
     assert.equal(await page.evaluate(() => document.body.dataset.alpha), 'on');
-    pass('real host: dashboard discovers /api/v2/collaboration and labels it synthetic');
+    pass('real host: dashboard discovers /api/v2/collaboration and says that its agents are for practice');
 
     if (phase === 'journey') {
       const selectable = await page.locator('#alpha-agents li').count();
@@ -96,11 +96,16 @@ if (!host || !process.env.ALPHA_CLIENT_PFX || !stateFile) { console.error('Set A
         await state('Completed');
         await page.locator('#messages article[data-kind=assessment]').first().waitFor();
         assert.equal(await page.locator('#messages article[data-kind=assessment]').count(), seats);
-        assert.ok(await page.locator('#messages article .tag-synthetic').count() >= seats);
+        assert.equal(await page.locator('#room-agents').innerText(), 'Practice agents');
+        // The page folds the questions the host writes itself. The transcript kept for the restart includes them.
+        assert.equal(await page.locator('#messages article[data-kind=peerRequest]').count(), 0);
+        await page.locator('#show-prompts').check();
+        assert.equal(await page.locator('#messages article[data-kind=peerRequest]').count(), seats);
         assert.ok((await page.locator('#synthesis').innerText()).length > 0);
         assert.equal(await page.locator('#actions button').count(), 0);
         rooms.push({ title, seats, messages: await page.locator('#messages article').allInnerTexts(), synthesis: await page.locator('#synthesis').innerText(),
           brief: await page.locator('#brief-text').innerText() });
+        await page.locator('#show-prompts').uncheck();
         await shot('host-' + seats + '-seat-completed');
         pass('real host: ' + seats + '-seat room created, started and completed with assessments and synthesis');
       }
@@ -118,9 +123,14 @@ if (!host || !process.env.ALPHA_CLIENT_PFX || !stateFile) { console.error('Set A
     } else {
       const rooms = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
       for (const r of rooms) {
+        // This phase runs at a phone's width, where an open room hides the list.
+        await page.getByRole('button', { name: 'Room overview' }).click();
         await page.locator('#room-list button').filter({ hasText: r.title }).click();
         await page.getByRole('heading', { name: r.title, level: 1 }).waitFor();
         await state('Completed');
+        await page.locator('#room-facts > summary').click();
+        await page.locator('#transcript > summary').click();
+        await page.locator('#show-prompts').check();
         await page.locator('#messages article').nth(r.messages.length - 1).waitFor();
         // The retained transcript is the same transcript, in the same order.
         const texts = (await page.locator('#messages article').allInnerTexts()).map(t => t.replace(/\d{1,2}:\d{2}( [AP]M)?/g, ''));

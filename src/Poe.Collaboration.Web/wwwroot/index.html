@@ -20,12 +20,14 @@
   </aside>
   <main>
     <header class="top"><span id="surface-crumb" class="sr-only">Collaborate</span>
-      <div id="workspace-tabs" class="surface-tabs" role="tablist" aria-label="Workspace surfaces"></div><span id="room-state" class="pill" hidden></span></header>
+      <div id="workspace-tabs" class="surface-tabs" role="tablist" aria-label="Workspace surfaces"></div></header>
     <p id="alpha-banner" class="alpha-banner" role="note" hidden></p>
     <div id="notice" role="alert" hidden></div>
     <div id="panel-collaborate" role="tabpanel" aria-labelledby="tab-collaborate">
       <div class="heading">
-        <div><p id="room-mode" class="eyebrow"></p><h1 id="room-title" tabindex="-1">Your workspace</h1></div>
+        <div><p id="room-mode" class="eyebrow"></p>
+          <div class="title-row"><h1 id="room-title" tabindex="-1">Your workspace</h1><span id="room-state" class="pill" hidden></span></div>
+          <p id="room-agents" class="room-agents" data-alpha-only hidden></p></div>
         <div id="actions" class="actions"></div>
       </div>
       <p id="room-hold" class="room-hold" role="status" hidden></p>
@@ -56,11 +58,24 @@
         </section>
       </div>
       <div id="room-content" class="room-content" hidden>
+        <section id="outcome" aria-labelledby="outcome-title" hidden><h2 id="outcome-title">Final synthesis</h2><p id="synthesis"></p><h3>Unresolved disagreements</h3><ul id="disagreements"></ul></section>
+        <aside class="details" aria-label="Room details"><details id="room-facts" open><summary>Brief, agents and time limit</summary>
+          <section id="brief-section" data-alpha-only><h2>Brief</h2><p id="brief-text"></p><button type="button" id="edit-brief" hidden>Edit brief</button>
+            <form id="brief-form" hidden><label for="brief-edit">Room brief</label><textarea id="brief-edit" rows="5" required></textarea>
+              <div class="submit-row"><button type="button" id="brief-discard">Discard changes</button><button type="submit" class="primary">Save brief</button></div></form></section>
+          <section><h2>Participants</h2><ul id="participants"></ul></section>
+          <section><h2 id="budget-title">Room budget</h2><dl id="budget"></dl></section>
+
+          <section data-v1-only><h2>Activity</h2><ol id="events"></ol></section>
+          <div id="workspace-summary"></div>
+        </details></aside>
         <section class="conversation" aria-label="Conversation">
-          <section id="outcome" hidden><h2>Final synthesis</h2><p id="synthesis"></p><h3>Unresolved disagreements</h3><ul id="disagreements"></ul></section>
-          <div class="section-heading"><h2>Conversation</h2><span id="count" role="status" aria-live="polite"></span></div>
-          <p id="messages-note" class="placeholder"></p>
-          <div id="messages" role="list"></div>
+          <details id="transcript" open>
+            <summary class="section-heading"><h2>Conversation</h2><span id="count" role="status" aria-live="polite"></span></summary>
+            <p id="messages-note" class="placeholder"></p>
+            <label id="prompts-field" class="prompts-field" data-alpha-only hidden><input type="checkbox" id="show-prompts"><span id="prompts-label"></span></label>
+            <div id="messages" role="list"></div>
+          </details>
           <form id="compose">
             <div class="compose-top" id="recipient-field"><label for="recipient">Send to</label><select id="recipient"></select></div>
             <div id="message-kind-field"><label for="message-kind">Message type</label><select id="message-kind"><option value="question">Question</option><option value="proposal">Proposal</option><option value="challenge">Challenge</option><option value="evidence">Evidence</option><option value="review">Review</option></select></div>
@@ -68,16 +83,6 @@
             <div class="submit-row"><span id="compose-state"></span><button type="submit" class="primary">Send message</button></div>
           </form>
         </section>
-        <aside class="details" aria-label="Room details">
-          <section id="brief-section" data-alpha-only><h2>Brief</h2><p id="brief-text"></p><button type="button" id="edit-brief" hidden>Edit brief</button>
-            <form id="brief-form" hidden><label for="brief-edit">Room brief</label><textarea id="brief-edit" rows="5" required></textarea>
-              <div class="submit-row"><button type="button" id="brief-discard">Discard changes</button><button type="submit" class="primary">Save brief</button></div></form></section>
-          <section><h2>Participants</h2><ul id="participants"></ul></section>
-          <section><h2>Room budget</h2><dl id="budget"></dl></section>
-
-          <section data-v1-only><h2>Activity</h2><ol id="events"></ol></section>
-          <div id="workspace-summary"></div>
-        </aside>
       </div>
     </div>
     <section id="panel-engineering" class="surface-panel" role="tabpanel" aria-labelledby="tab-engineering" hidden></section>

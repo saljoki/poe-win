@@ -79,7 +79,7 @@ function renderRoom(view) {
   if (view.stamp !== stamp) {
     view.stamp = stamp;
     el('room-title').textContent = room.title; el('room-mode').textContent = label(room.mode);
-    el('room-state').textContent = label(room.state); el('room-state').hidden = false;
+    el('room-state').textContent = label(room.state); el('room-state').dataset.state = room.state; el('room-state').hidden = false;
     people(room);
     const allowed = {draft:['start','cancel'],running:['pause','cancel'],waitingApproval:['pause','cancel'],paused:['start','cancel']}[room.state] ?? [];
     el('actions').replaceChildren(...allowed.map(action => {

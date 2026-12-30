@@ -104,7 +104,8 @@ export function alphaService(options = {}) {
     }
     r.at++;
     if (kind === 'assessment') post(r, 'assessment', seat.agentId, null, seat.role + ' independent assessment of the brief.');
-    if (kind === 'peerRequest') post(r, 'peerRequest', seat.agentId, r.participants[j].agentId, seat.role + ' asks ' + r.participants[j].role + ' to justify the plan.');
+    // The real host writes this question itself, so it has no author seat.
+    if (kind === 'peerRequest') post(r, 'peerRequest', options.hostPrompts ? null : seat.agentId, r.participants[j].agentId, seat.role + ' asks ' + r.participants[j].role + ' to justify the plan.');
     if (kind === 'peerReply') post(r, 'peerReply', seat.agentId, r.participants[j].agentId, seat.role + ' replies with evidence.');
     if (kind === 'synthesis') {
       post(r, 'synthesis', seat.agentId, null, 'Synthesis: ' + r.participants.map(p => p.role).join(', ') + ' agree to record decisions with evidence.');

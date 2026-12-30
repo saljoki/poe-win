@@ -97,12 +97,13 @@ try {
       );
 
       const collab = await browser.evalJs(`({
-        tabs: [...document.querySelectorAll('#workspace-tabs [role=tab]')].map(b => ({ id: b.dataset.surface, selected: b.getAttribute('aria-selected'), text: b.textContent })),
+        tabs: [...document.querySelectorAll('#workspace-tabs [role=tab]')].map(b => ({ id: b.dataset.surface, selected: b.getAttribute('aria-selected'), text: b.textContent, shown: b.checkVisibility() })),
         modes: [...document.querySelectorAll('#mode option')].map(o => o.value),
         summaryText: document.getElementById('workspace-summary').textContent,
         overflow: document.documentElement.scrollWidth > window.innerWidth
       })`);
       assert.equal(collab.tabs.length, 5);
+      assert.deepEqual(collab.tabs.filter(t => t.shown).map(t => t.id), ['collaborate', 'engineering'], 'only surfaces that are on have a tab');
       assert.equal(collab.tabs[0].id, 'collaborate');
       assert.equal(collab.tabs[0].selected, 'true');
       assert.deepEqual(collab.modes, ['roundtable'], 'v1 create dialog must stay strictly Roundtable-only');
@@ -111,10 +112,14 @@ try {
       assert.equal(collab.overflow, false, `horizontal overflow on Collaborate at ${width}px`);
 
       for (const surface of ['engineering', 'live', 'memory', 'connect']) {
-        const state = await browser.evalJs(`(() => {
-          document.getElementById('tab-${surface}').click();
+        // A surface that is off has no tab to press. Its link still opens it and says why it is off.
+        const state = await browser.evalJs(`(async () => {
+          if ('${surface}' === 'engineering') document.getElementById('tab-engineering').click();
+          else await new Promise(done => { window.addEventListener('hashchange', done, { once: true }); location.hash = '#surface=${surface}'; });
+          const shown = [...document.querySelectorAll('#workspace-tabs [role=tab]')].filter(b => b.checkVisibility()).map(b => b.dataset.surface);
           const panel = document.getElementById('panel-${surface}');
           return {
+            shown,
             selected: document.getElementById('tab-${surface}').getAttribute('aria-selected'),
             panelHidden: panel.hidden,
             collabHidden: document.getElementById('panel-collaborate').hidden,
@@ -128,6 +133,8 @@ try {
           };
         })()`);
         assert.equal(state.selected, 'true', `${surface} tab must be selected`);
+        assert.deepEqual(state.shown, [...new Set(['collaborate', 'engineering', surface])], `${surface} shows its own tab and those that are on`);
+        assert.doesNotMatch(state.text, /Features\/Memory|integration is enabled/, `${surface} speaks no build language`);
         assert.equal(state.panelHidden, false, `${surface} panel must be visible`);
         assert.equal(state.collabHidden, true, `Collaborate must hide when ${surface} active`);
         assert.equal(state.hash, `#surface=${surface}`);
@@ -159,6 +166,17 @@ try {
       assert.equal(back.selected, 'true');
       assert.equal(back.collabHidden, false);
       assert.equal(back.hash, '#12000000-0000-4000-8000-000000000001');
+
+      // Arrow keys move between the tabs on show, and only those.
+      const arrows = await browser.evalJs(`(() => {
+        const seen = [];
+        for (const key of ['ArrowRight', 'ArrowRight', 'ArrowLeft', 'End', 'Home']) {
+          document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+          seen.push(document.activeElement.dataset.surface);
+        }
+        return seen;
+      })()`);
+      assert.deepEqual(arrows, ['engineering', 'collaborate', 'engineering', 'engineering', 'collaborate']);
 
       // Real room creation using the advertised #mode option succeeds end-to-end.
       if (width === 1280) {

@@ -9,13 +9,16 @@ const shots = process.env.ALPHA_SHOTS;
   const { demo } = await import('./demo.mjs');
   const fake = await import('./alpha-fake.mjs');
   const { AGENTS } = fake;
+  const { defaultOverview } = await import('../../src/Poe.Collaboration.Web/wwwroot/surfaces.mjs');
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE || undefined, headless: true });
   let passed = 0;
   const pass = name => { passed++; console.log('PASS ' + name); };
 
-  async function open(width, options = {}, { ready = true, ...pageOptions } = {}) {
+  async function open(width, options = {}, { ready = true, engineering = false, ...pageOptions } = {}) {
     const service = fake.alphaService(options);
-    const instance = await demo({ alpha: service });
+    const overview = defaultOverview();
+    overview.surfaces.find(s => s.id === 'engineering').enabled = overview.engineering.enabled = true;
+    const instance = await demo({ alpha: service, ...(engineering ? { workspaceOverview: overview } : {}) });
     const page = await browser.newPage({ viewport: { width, height: 900 }, ...pageOptions });
     const errors = [], external = [], posts = [];
     page.on('pageerror', e => errors.push(e.message));
@@ -63,6 +66,14 @@ const shots = process.env.ALPHA_SHOTS;
   }
   const shot = async (page, name) => { if (shots) await page.screenshot({ path: path.join(shots, name + '.png'), fullPage: true }); };
   const noOverflow = async page => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1), 'horizontal overflow');
+  // Every control on a phone that a finger has to hit. A checkbox counts with its label.
+  const fingerSized = async page => assert.deepEqual(await page.locator('button, select, textarea, summary, input, .prompts-field').evaluateAll(all => all
+    .map(n => n.type === 'checkbox' ? n.closest('label') : n).filter(n => n.checkVisibility())
+    .map(n => [n.id || n.className || n.textContent.trim(), Math.round(n.getBoundingClientRect().height * 10) / 10]).filter(([, h]) => h < 44)), [], 'controls under 44 pixels');
+  const saysPracticeOnce = async page => {
+    assert.equal(await page.locator('#room-agents').innerText(), 'Practice agents');
+    assert.equal((await page.locator('body').innerText()).match(/practice|synthetic/gi).length, 1, 'an open room names its agents\' kind once');
+  };
   const xss = '<img src=x onerror="document.body.dataset.injected=1">';
   const noInjection = async page => {
     assert.equal(await page.locator('#messages img, #brief-text img, #room-list img, #disagreements img, #alpha-agents img, #hold-accounts img, main b, #room-list b').count(), 0);
@@ -188,14 +199,16 @@ const shots = process.env.ALPHA_SHOTS;
       const { page, posts, close } = await open(width);
       const tag = width === 390 ? 'narrow' : 'desktop';
       assert.match(await page.locator('#alpha-banner').innerText(),
-        /^Synthetic exercise: built-in fixture agents, no model calls and no subscription usage\. Native providers are off on this host: the native runtime is not enabled/);
+        /^Practice agents: built into Poe for testing\. No model is called and no subscription is used\. Real agents are off on this host: they have not been switched on/);
       const roster = await page.locator('#alpha-agents').innerText();
-      assert.match(roster, /Planner fixture\nfixture-planner · Synthetic · Enrolled · Eligible · Authorized · Quota available/);
-      assert.match(roster, /Spare fixture\n.*Disabled · Not eligible now · Not authorized[\s\S]*not in the browser/);
-      assert.match(roster, /Signed-out fixture[\s\S]*Poe never asks for or shows credentials here/);
-      assert.match(roster, /Held fixture[\s\S]*Usage hold[\s\S]*does not fall back to paid usage/);
+      assert.match(roster, /^Planner fixture\s+fixture-planner\s+Ready\s/, 'a ready agent shows no signals');
+      assert.doesNotMatch(roster, /\bEnrolled|Eligible|eligible|uthorized|Quota|unverified|Practice/, 'the reason is enough: no raw signals');
+      assert.match(roster, /\sSpare fixture\s+fixture-spare\s+Disabled by the owner\.[^\n]*not in the browser\.\s+Unavailable\s/);
+      assert.match(roster, /\sSigned-out fixture\s+fixture-signed-out\s+Sign in to this provider[^\n]*Poe never asks for or shows credentials here\.\s+Unavailable\s/);
+      assert.match(roster, /\sHeld fixture\s+fixture-held\s+On a usage hold[^\n]*does not fall back to paid usage\.\s+Unavailable$/);
       assert.ok(await page.locator('#workspace-summary').isHidden(), 'v1 workspace summary hidden in alpha');
-      await noOverflow(page); await shot(page, tag + '-01-roster');
+      assert.ok(await page.locator('#workspace-tabs').isHidden(), 'no tab bar with one surface switched on');
+      await noOverflow(page); if (width === 390) await fingerSized(page); await shot(page, tag + '-01-roster');
 
       await page.getByRole('button', { name: 'New room' }).click();
       for (const blocked of ['Spare fixture', 'Signed-out fixture', 'Held fixture']) assert.ok(await page.getByRole('checkbox', { name: blocked }).isDisabled());
@@ -210,16 +223,21 @@ const shots = process.env.ALPHA_SHOTS;
       assert.deepEqual(Object.keys(created.data).sort(), ['brief', 'deadlineMinutes', 'idempotencyKey', 'mode', 'participants', 'title']);
       assert.equal(created.data.deadlineMinutes, 15);
       assert.equal(await page.locator('#room-state').innerText(), 'Draft');
-      assert.equal(await page.locator('#room-mode').textContent(), 'Roundtable · Synthetic');
+      assert.equal(await page.locator('#room-mode').textContent(), '', 'the only mode is not named');
+      await saysPracticeOnce(page);
       assert.deepEqual(await page.locator('#actions button').allInnerTexts(), ['Start', 'Cancel']);
       assert.match(await page.locator('#brief-text').innerText(), /Assess the release plan\. <img/);
-      assert.match(await page.locator('#budget').innerText(), /Deadline\s*Set when the room starts[\s\S]*Token usage\s*Not reported by this host/);
+      assert.match(await page.locator('#budget').innerText(), /^Deadline\s*Set when the room starts\s*Last change\s*\S+( [AP]M)?\s*Token usage\s*Not reported by this host$/);
       assert.ok(await page.locator('#compose textarea').isDisabled(), 'no steering before start');
       assert.ok(await page.locator('#recipient-field').isHidden());
       if (width === 390) {
         const headingBox = await page.locator('#room-title').boundingBox();
         const actionBox = await page.locator('#actions').boundingBox();
         assert.ok(actionBox.y >= headingBox.y + headingBox.height, 'actions sit below a narrow room heading');
+        assert.ok(headingBox.y < 150, 'an open room starts with its title on a phone, not at ' + headingBox.y);
+        assert.ok(await page.locator('#room-list').isHidden(), 'Room overview leads back to the list');
+        assert.ok(await page.locator('#room-facts > summary').isVisible());
+        await fingerSized(page);
       }
       await shot(page, tag + '-03-draft');
 
@@ -235,12 +253,14 @@ const shots = process.env.ALPHA_SHOTS;
       await page.locator('#room-state').getByText('Running').waitFor();
       assert.deepEqual(posts.find(p => p.url.endsWith('/start')).body.data.text, undefined);
       assert.ok(!(await page.locator('#edit-brief').isVisible()), 'brief locked once running');
+      assert.equal(await page.locator('#brief-text').isVisible(), width !== 390, 'a phone folds the facts once the discussion is on');
       await tick(page); // Start, this poll, the steer and Resume take a turn each. The room needs five, so it still runs then.
       const assessment = page.locator('#messages article').filter({ hasText: 'Planner independent assessment' });
       await assessment.waitFor();
       assert.equal(await assessment.getAttribute('data-seat'), '0');
       assert.match(await assessment.innerText(),
-        /Planner \(Planner fixture\)[\s\S]*Synthetic[\s\S]*Independent assessment/);
+        /^Planner \(Planner fixture\)\s*Independent assessment · /);
+      await saysPracticeOnce(page);
 
       await page.getByRole('textbox', { name: 'Steering message' }).fill('Focus on rollback ' + xss);
       await page.getByRole('button', { name: 'Send steer' }).click();
@@ -259,6 +279,10 @@ const shots = process.env.ALPHA_SHOTS;
       await page.locator('#room-state').getByText('Running').waitFor();
       await tick(page, 5);
       await page.locator('#room-state').getByText('Completed').waitFor();
+      assert.equal(await page.locator('#room-state').getAttribute('data-state'), 'completed');
+      const words = await page.locator('#synthesis').innerText();
+      assert.equal((await page.locator('main').innerText()).split(words).length - 1, 1, 'the answer is on the page once');
+      assert.match(await page.locator('#messages article[data-kind=synthesis]').innerText(), /Shown above as the final synthesis\.$/);
       assert.match(await page.locator('#messages article[data-kind=peerRequest]').innerText(), /Reviewer \(Reviewer fixture\)[\s\S]*to Planner \(Planner fixture\)[\s\S]*Peer question/);
       assert.match(await page.locator('#messages article[data-kind=peerReply]').innerText(), /Planner \(Planner fixture\)[\s\S]*to Reviewer \(Reviewer fixture\)/);
       assert.match(await page.locator('#synthesis').innerText(), /^Synthesis: Planner, Reviewer/);
@@ -268,15 +292,29 @@ const shots = process.env.ALPHA_SHOTS;
       await noInjection(page); await noOverflow(page);
       await shot(page, tag + '-05-synthesis');
       assert.ok(await page.locator('#compose').isHidden());
-      assert.ok((await page.locator('#outcome').boundingBox()).y < (await page.locator('#messages').boundingBox()).y);
+      if (width === 390) await page.locator('#room-facts > summary').click();
+      const [outcomeBox, factsBox, messagesBox] = await Promise.all(['#outcome', '#brief-text', '#messages'].map(s => page.locator(s).boundingBox()));
+      assert.ok(outcomeBox.y < messagesBox.y);
+      if (width === 390) assert.ok(outcomeBox.y < factsBox.y && factsBox.y < messagesBox.y, 'a phone reads the answer, the facts, then the conversation');
       const current = page.locator('#room-list .room-link[aria-current=page]');
-      assert.match(await current.textContent(), /Completed · Synthetic/);
+      assert.match(await current.textContent(), /Completed · 2 agents$/);
+      assert.ok(await page.locator('#messages').isVisible(), 'the conversation the operator was reading stays open');
       await page.locator('#overview').click();
       assert.equal(await page.locator('#prompt').inputValue(), '');
       assert.ok(await page.locator('#outcome').isHidden());
       await page.locator('#room-list .room-link').first().click();
       await page.locator('#outcome').waitFor();
-      assert.match(await current.textContent(), /Completed · Synthetic/);
+      assert.match(await current.textContent(), /Completed · 2 agents$/);
+      // A finished room opens on its answer. What the operator then opens stays open while the page refreshes.
+      assert.ok(await page.locator('#messages').isHidden());
+      assert.match(await page.locator('#count').innerText(), /^\d+ messages$/);
+      assert.equal(await page.locator('#brief-text').isVisible(), width !== 390, 'only a phone folds the facts');
+      await page.locator('#transcript > summary').click();
+      if (width === 390) await page.locator('#room-facts > summary').click();
+      await tick(page);
+      assert.ok(await page.locator('#messages').isVisible());
+      assert.ok(await page.locator('#brief-text').isVisible());
+      await noOverflow(page); if (width === 390) await fingerSized(page);
       // Every write carried a fresh UUID key; every command carried the revision it was sent against.
       assert.ok(posts.every(p => /^[0-9a-f-]{36}$/.test(p.body.data.idempotencyKey)));
       assert.ok(posts.filter(p => !p.url.endsWith('/rooms')).every(p => Number.isSafeInteger(p.body.data.expectedRevision)));
@@ -292,18 +330,81 @@ const shots = process.env.ALPHA_SHOTS;
       await start(page).click();
       await tick(page, 7);
       await page.locator('#room-state').getByText('Completed').waitFor();
-      assert.equal(await page.locator('#messages article .tag-synthetic').count(), 6);
+      assert.equal(await page.locator('#messages article .tag').count(), 0, 'the room says it once, not on each message');
+      await saysPracticeOnce(page);
       assert.equal(await page.locator('#messages article[data-kind=assessment]').count(), 3);
       await tick(page);
-      await page.locator('#room-list').getByText('Completed · Synthetic · 3 agents').waitFor();
+      await page.locator('#room-list').getByText('Completed · 3 agents').waitFor();
       await shot(page, 'desktop-06-three-seats');
       await close();
       const nativeAgents = fake.syntheticCatalog().map(a => ({ ...a, mode: 'native', modelId: 'native-model' }));
       const native = await open(390, { execution: 'native', agents: nativeAgents });
-      assert.equal(await native.page.locator('#alpha-banner').innerText(), 'Native agents: real subscription-signed-in providers on this PC.');
-      assert.match(await native.page.locator('#alpha-agents').innerText(), /native-model · Native · Enrolled/);
+      assert.equal(await native.page.locator('#alpha-banner').innerText(), 'Real agents: signed in to your own subscriptions on this PC.');
+      assert.match(await native.page.locator('#alpha-agents').innerText(), /^Planner fixture\s+native-model\s+Ready\s/);
+      await createRoom(native.page, { title: 'Real seats', brief: 'Say which agents these are.', seats: two });
+      assert.equal(await native.page.locator('#room-agents').innerText(), 'Real agents');
+      assert.doesNotMatch(await native.page.locator('body').innerText(), /practice/i);
       await native.close();
-      pass('three-seat room completes; native host labelled native');
+      pass('three-seat room completes; a room with real agents says so');
+    }
+
+    // 2b. A host with both kinds names the kind on every agent and room in a list. A room that seats both names it on each message.
+    {
+      const { page, close } = await open(1280);
+      await createRoom(page, { title: 'Both kinds', brief: 'Tell the two apart.', seats: two });
+      await start(page).click();
+      let execution = 'synthetic';
+      const kinds = async route => {
+        const r = await route.fetch(), b = await r.json(), url = new URL(route.request().url()).pathname;
+        if (url.endsWith('/availability')) b.data.mode = 'mixed';
+        if (url.endsWith('/agents')) for (const a of b.data) if (a.id === AGENTS.c || (execution === 'mixed' && a.id === AGENTS.b)) a.mode = 'native';
+        if (url.endsWith('/rooms')) for (const room of b.data) room.execution = execution;
+        if (/\/rooms\/[0-9a-f-]{36}$/.test(url)) b.data.execution = execution;
+        await route.fulfill({ response: r, json: b });
+      };
+      await page.route(/\/api\/v2\/collaboration\/(availability|agents|rooms)(\/[0-9a-f-]{36})?$/, kinds);
+      await tick(page, 2);
+      assert.equal(await page.locator('#room-agents').innerText(), 'Practice agents');
+      assert.equal(await page.locator('#messages article .tag').count(), 0);
+      assert.match(await page.locator('#room-list').innerText(), /· Practice · 2 agents/);
+      execution = 'mixed';
+      await tick(page, 6);
+      assert.equal(await page.locator('#room-agents').innerText(), 'Practice and real agents');
+      assert.match(await page.locator('#room-list').innerText(), /· Practice and real · 2 agents/);
+      assert.match(await page.locator('#participants').innerText(), /fixture-planner · Practice[\s\S]*fixture-reviewer · Real/);
+      const tags = await page.locator('#messages article').evaluateAll(all => all.map(m => [m.querySelector('strong').textContent, m.querySelector('.tag')?.textContent]));
+      assert.ok(tags.length >= 4);
+      for (const [name, tag] of tags) assert.equal(tag, name.startsWith('Planner') ? 'Practice' : 'Real');
+      await page.locator('#overview').click();
+      const roster = await page.locator('#alpha-agents').innerText();
+      assert.match(roster, /fixture-planner · Practice[\s\S]*fixture-reviewer · Real[\s\S]*fixture-observer · Real/);
+      assert.match(await page.locator('#alpha-banner').innerText(), /^Some agents here are real and use your subscriptions\./);
+      await idle(page);
+      await close();
+      pass('a host with both kinds of agent names the kind wherever they can be mixed up');
+    }
+
+    // 2c. The prompts the host writes to open each reply are not part of the discussion: they are folded away and counted apart.
+    {
+      const { page, close } = await open(1280, { hostPrompts: true });
+      await createRoom(page, { title: 'Prompts', brief: 'Fold the prompts.', seats: two });
+      await start(page).click();
+      await tick(page, 7);
+      await page.locator('#room-state').getByText('Completed').waitFor();
+      const kinds = () => page.locator('#messages article').evaluateAll(all => all.map(m => m.dataset.kind));
+      assert.deepEqual(await kinds(), ['assessment', 'assessment', 'peerReply', 'synthesis']);
+      assert.equal(await page.locator('#count').innerText(), '4 messages');
+      const box = page.getByRole('checkbox', { name: 'Show the prompt Poe sent to an agent' });
+      await box.check();
+      assert.deepEqual(await kinds(), ['assessment', 'assessment', 'peerRequest', 'peerReply', 'synthesis']);
+      assert.match(await page.locator('#messages article[data-kind=peerRequest]').innerText(), /^Poe\s*to Planner \(Planner fixture\)\s*Prompt · /);
+      assert.equal(await page.locator('#count').innerText(), '4 messages');
+      await tick(page);
+      assert.equal((await kinds()).length, 5, 'still shown after a refresh');
+      await box.uncheck();
+      assert.equal((await kinds()).length, 4);
+      await close();
+      pass('host prompts are folded away, counted apart and shown on request');
     }
 
     // 3. Disabled or newly ineligible agents cannot start a room; the server is never asked.
@@ -320,15 +421,22 @@ const shots = process.env.ALPHA_SHOTS;
       await page.getByRole('checkbox', { name: 'Reviewer fixture' }).check();
       await page.getByRole('textbox', { name: 'Room role for Reviewer fixture' }).fill('Reviewer');
       // The Reviewer loses its authorization while the dialog is open.
+      let reason = 'authRequired';
       await page.route('**/api/v2/collaboration/agents', async route => {
         const r = await route.fetch(), b = await r.json();
-        Object.assign(b.data.find(a => a.id === AGENTS.b), { authorization: 'unverified', eligibility: 'blocked', reason: 'authRequired', selectable: false });
+        Object.assign(b.data.find(a => a.id === AGENTS.b), { authorization: 'unverified', eligibility: 'blocked', reason, selectable: false });
         await route.fulfill({ response: r, json: b });
       });
       await tick(page);
       await page.getByRole('button', { name: 'Create room' }).click();
       await page.locator('#create-error').getByText('An agent is no longer available.', { exact: false }).waitFor();
       assert.equal(posts.filter(p => p.url.endsWith('/rooms')).length, 0);
+      // An agent that is blocked without a reason shows the signals that block it.
+      await page.getByRole('button', { name: 'Close' }).click();
+      reason = null;
+      await tick(page);
+      assert.match(await page.locator('#alpha-agents').innerText(),
+        /\sReviewer fixture\s+fixture-reviewer\s+Not available to take a seat now\. Not eligible now\. Authorization unverified\.\s+Unavailable\s/);
       await close();
       pass('disabled and newly unready agents cannot start a room and no create request is sent');
     }
@@ -343,7 +451,8 @@ const shots = process.env.ALPHA_SHOTS;
       assert.match(await page.locator('#room-hold').innerText(), /^Paused: a provider usage limit was reached; there is no paid fallback\./);
       assert.match(await page.locator('#room-hold').innerText(), /can only be cancelled\. Usage hold on Reviewer \(Reviewer fixture\)\.$/);
       assert.deepEqual(await page.locator('#actions button').allInnerTexts(), ['Cancel']);
-      assert.match(await page.locator('#participants').innerText(), /Reviewer fixture · fixture-reviewer · Synthetic · Enrolled · Not eligible now · Authorization unverified · Usage hold/);
+      await page.locator('#room-facts > summary').click();
+      assert.match(await page.locator('#participants').innerText(), /Planner fixture · fixture-planner\n[\s\S]*Reviewer fixture · fixture-reviewer · Not ready$/);
       await shot(page, 'narrow-07-usage-hold');
       await page.getByRole('button', { name: 'New room' }).click();
       assert.ok(await page.getByRole('checkbox', { name: 'Reviewer fixture' }).isDisabled(), 'held seat not offered again');
@@ -511,9 +620,10 @@ const shots = process.env.ALPHA_SHOTS;
       await s.close();
       s = await open(390, { store });
       await s.page.locator('#room-list').getByText('Survives restart').waitFor();
-      assert.match(await s.page.locator('#room-list').textContent(), /Paused · Synthetic · 2 agents/);
+      assert.match(await s.page.locator('#room-list').textContent(), /Paused · 2 agents/);
       await s.page.locator('#room-list').getByText('Survives restart').click();
       await s.page.locator('#messages').getByText('A independent assessment', { exact: false }).waitFor();
+      await s.page.locator('#room-facts > summary').click();
       assert.equal(await s.page.locator('#brief-text').innerText(), 'Keep this.');
       assert.match(await s.page.locator('#room-hold').innerText(), /^Paused: the host stopped; check the transcript before resuming\./);
       assert.deepEqual(await s.page.locator('#actions button').allInnerTexts(), ['Resume', 'Cancel']);
@@ -535,7 +645,7 @@ const shots = process.env.ALPHA_SHOTS;
 
     // 8. Keyboard: create a room and operate controls without a pointer.
     {
-      const { page, close } = await open(1280);
+      const { page, close } = await open(1280, {}, { engineering: true });
       await page.locator('#new-room').focus();
       await page.keyboard.press('Enter');
       assert.equal(await page.evaluate(() => document.activeElement.id), 'title');
@@ -654,7 +764,14 @@ const shots = process.env.ALPHA_SHOTS;
       await page.locator('#alpha-holds').waitFor();
       assert.equal(await page.locator('#holds-count').innerText(), '0 current holds');
       assert.equal(await page.locator('#hold-accounts article').count(), 2);
-      assert.match(await account(page).innerText(), /^Codex seat account\s+codex-S-1-5-21-100-200-300-1001\s+Seat: Ready, seat record clear\. Agents: Reviewer fixture\.\s+Current holds\s+No current hold\.\s+Release history\s+No release recorded\.$/i);
+      assert.match(await account(page).innerText(), /^Codex seat account\s+Account ID\s+Seat: Ready, seat record clear\. Agents: Reviewer fixture\.\s+Current holds\s+No current hold\.\s+Release history\s+No release recorded\.$/i);
+      // The account's Windows ID is there when it is asked for, and nowhere else.
+      const windowsId = page.getByText(CODEX);
+      assert.ok(await windowsId.isHidden());
+      await account(page).getByText('Account ID', { exact: true }).click();
+      await tick(page);
+      assert.ok(await windowsId.isVisible(), 'still open after a refresh');
+      await account(page).getByText('Account ID', { exact: true }).click();
       const roomId = await stopOnHold(page, xss + ' quota');
       assert.ok(await page.locator('#room-recovery').isVisible());
       const hold = await review(page);
@@ -683,7 +800,8 @@ const shots = process.env.ALPHA_SHOTS;
       await shot(page, tag + '-10-hold-release-form');
       // One release at a time: two submits in the same task send one request.
       await hold.locator('form').evaluate(f => { f.requestSubmit(); f.requestSubmit(); });
-      await page.locator('#notice').getByText('Released the usage hold on Codex ' + CODEX + '. The room that stopped on it stays cancel-only', { exact: false }).waitFor();
+      await page.locator('#notice').getByText('Released the usage hold on the Codex seat account (Reviewer fixture). The room that stopped on it stays cancel-only', { exact: false }).waitFor();
+      assert.ok(!(await page.locator('body').innerText()).includes('S-1-5-'));
       assert.equal(releases(posts).length, 1, 'two submits send one release');
       const [sent] = releases(posts);
       assert.deepEqual(Object.keys(sent.body.data), ['idempotencyKey', 'accountKey', 'roomId', 'sequence', 'reason', 'limitResetObservedUtc']);

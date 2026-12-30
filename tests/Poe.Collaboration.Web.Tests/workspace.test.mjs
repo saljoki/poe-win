@@ -5,6 +5,7 @@ import {
   SURFACES,
   defaultOverview,
   formatUsageSummary,
+  renderSurfaceTabs,
   syncMemoryPanel,
   unavailableOverview
 } from '../../src/Poe.Collaboration.Web/wwwroot/surfaces.mjs';
@@ -68,6 +69,33 @@ test('hash routing is stable for all five surfaces and distinguishes explicit su
   assert.equal(hasExplicitSurfaceHash('#surface=../../admin'), false);
   assert.equal(parseSurfaceFromHash(''), 'collaborate');
   assert.equal(hasExplicitSurfaceHash(''), false);
+});
+
+test('tabs: only surfaces that are on, plus the open one; one tab shows no bar; an unread overview keeps them', () => {
+  const saved = globalThis.document;
+  globalThis.document = createFakeDocument();
+  try {
+    const bar = document.createElement('div');
+    const on = (...ids) => ({ surfaces: SURFACES.map(s => ({ id: s.id, enabled: s.id === 'collaborate' || ids.includes(s.id), reason: '' })) });
+    const shown = (overview, active = 'collaborate') => {
+      renderSurfaceTabs(bar, overview, active, () => {});
+      return [bar.hidden, ...bar.children.filter(b => !b.hidden).map(b => b.id.slice(4))];
+    };
+    assert.deepEqual(shown(defaultOverview()), [true, 'collaborate']);
+    assert.deepEqual(shown(unavailableOverview('x')), [true, 'collaborate'], 'a lost connection adds no tab');
+    assert.deepEqual(shown(on('memory')), [false, 'collaborate', 'memory']);
+    const first = [...bar.children];
+    assert.deepEqual(shown(unavailableOverview('x')), [false, 'collaborate', 'memory'], 'nor does it take one away');
+    assert.deepEqual(shown(on('memory', 'engineering')), [false, 'collaborate', 'engineering', 'memory']);
+    assert.deepEqual(shown(on(), 'live'), [false, 'collaborate', 'live'], 'a link to a surface that is off shows its tab');
+    assert.deepEqual(shown(on()), [true, 'collaborate'], 'and leaving it takes the tab away');
+    assert.deepEqual([...bar.children], first, 'the buttons are the same ones throughout, so the keyboard stays where it is');
+  } finally { globalThis.document = saved; }
+});
+
+test('no text on a page speaks of build tracks', () => {
+  const text = JSON.stringify([defaultOverview(), unavailableOverview()], (k, v) => k === 'ownerTrack' ? undefined : v);
+  assert.doesNotMatch(text, /\bC\d\d\b/);
 });
 
 test('mode dropdown stays Roundtable-only for v1 POST /rooms even when rooms.strategies is advertised, and every option creates a room', async () => {
@@ -485,11 +513,12 @@ function createFakeDocument() {
       getAttribute(k) { return this.attributes.get(k) ?? null; },
       addEventListener(type, handler) { this['on' + type] = handler; },
       contains() { return false; },
-      append(...nodes) { this.children.push(...nodes); },
-      replaceChildren(...nodes) { this._text = ''; this.children = [...nodes]; },
+      append(...nodes) { for (const n of nodes) n.parentNode = this; this.children.push(...nodes); },
+      replaceChildren(...nodes) { this._text = ''; this.children = []; this.append(...nodes); },
+      remove() { this.parentNode.children = this.parentNode.children.filter(c => c !== this); },
       querySelectorAll(sel) {
         const out = [];
-        const match = node => sel.startsWith('.') ? node.className.split(/\s+/).includes(sel.slice(1)) : node.tagName.toLowerCase() === sel.toLowerCase();
+        const match = node => sel.startsWith('#') ? node.id === sel.slice(1) : sel.startsWith('.') ? node.className.split(/\s+/).includes(sel.slice(1)) : node.tagName.toLowerCase() === sel.toLowerCase();
         const walk = node => {
           for (const c of node.children) {
             if (match(c)) out.push(c);
