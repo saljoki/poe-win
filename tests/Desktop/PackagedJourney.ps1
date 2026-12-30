@@ -219,6 +219,49 @@ try {
         }
         Stop-SessionFixture
     }
+    # A failed sign-in stops the review and holds only that reviewer. After signing in and reopening Poe, the owner
+    # confirms it and the reviewer can take a new review. Nothing sends the stopped turn again.
+    $signin = $root.CreateSubdirectory('signin').FullName
+    $claude = { @((Send-Request @{op='status'}).agents | Where-Object provider -EQ 'Claude')[0] }
+    $client = Start-SessionFixture 'signedout' $signin
+    $one = $request.Clone()
+    $one.agents = @((& $claude).id)
+    $room = Send-Room step (Send-Request @{op='start';digest=(Send-Request $one).preview.digest}).room
+    $agent = & $claude
+    Assert-Review ($room.state -eq 'Paused' -and ($room.actions -join ',') -eq 'cancel' -and
+        $room.reason -ceq 'Claude needs to sign in again. This review stopped and sends nothing more. Only cancel is available.' -and
+        $agent.held -and !$agent.ready -and $null -eq $agent.signIn -and
+        $agent.note -clike 'Held: a turn stopped because sign-in was needed. Sign in outside Poe, then reopen Poe. *') 'failed sign-in stops the review and asks for a new sign-in and a restart'
+    Stop-SessionFixture
+    $client = Start-SessionFixture 'expired' $signin
+    $agent = & $claude
+    Assert-Review ($agent.held -and $null -eq $agent.signIn -and
+        $agent.note -clike "Held: *once this is resolved: The owner's provider authorization has expired or needs verification. *") 'a held reviewer that is not ready says what to resolve first'
+    Stop-SessionFixture
+    $client = Start-SessionFixture 'normal' $signin
+    $agent = & $claude
+    $confirm = @{op='confirmSignIn';agents=@($agent.id);id=$agent.signIn.id;version=$agent.signIn.version}
+    Assert-Review ($agent.held -and !$agent.ready -and $agent.signIn.id -eq $room.id -and
+        $agent.note -clike 'Held: a turn stopped because sign-in was needed. Sign in outside Poe, then confirm it below. *') 'reopening offers the sign-in confirmation for that hold'
+    Send-Request $one -Refuse
+    foreach ($change in @{version=$confirm.version + 1}, @{id=[guid]::NewGuid()}, @{agents=@([guid]::NewGuid())}, @{agents=@()}, @{version=$null}) {
+        $bad = $confirm.Clone()
+        foreach ($name in $change.Keys) { $bad[$name] = $change[$name] }
+        Send-Request $bad -Refuse
+    }
+    Assert-Review ((& $claude).held) 'a confirmation that names another hold releases nothing'
+    $agent = @((Send-Request $confirm).agents | Where-Object provider -EQ 'Claude')[0]
+    Assert-Review ($agent.ready -and !$agent.held -and $null -eq $agent.signIn -and (Get-Launches $signin) -eq 0) 'the confirmation releases the hold and starts nothing'
+    Send-Request $confirm -Refuse
+    $stopped = (Send-Request @{op='get';id=$room.id}).room
+    Send-Request @{op='resume';id=$room.id;version=$stopped.version} -Refuse
+    $null = Send-Room cancel $stopped
+    Stop-SessionFixture
+    $client = Start-SessionFixture 'normal' $signin
+    $room = (Send-Request @{op='start';digest=(Send-Request $one).preview.digest}).room
+    for ($i = 0; $i -lt 3 -and $room.state -eq 'Running'; $i++) { $room = Send-Room step $room }
+    Assert-Review ($room.state -eq 'Completed' -and (Get-Launches $signin) -eq 2) 'the reviewer completes a new review after the confirmed sign-in'
+    Stop-SessionFixture
     # One reviewer: an assessment, then a check of its own findings. The second reviewer gets nothing.
     $alone = $root.CreateSubdirectory('single').FullName
     $client = Start-SessionFixture 'normal' $alone

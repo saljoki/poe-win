@@ -62,11 +62,12 @@ public sealed partial class SqliteRoomStore
     internal Task<AlphaHoldRelease?> AlphaFindReleaseAsync(Guid owner, Guid key, AlphaHoldReleaseRequest request, CancellationToken ct) =>
         Transaction(ct, false, q => AlphaReleaseReplay(q, owner, key, request));
 
-    internal Task<AlphaAccountHold> AlphaCheckReleaseAsync(Guid owner, AlphaHoldReleaseRequest request, DateTimeOffset now,
-        CancellationToken ct) => Transaction(ct, false, q => AlphaReleasable(q, owner, request, now));
+    internal Task<AlphaAccountHold> AlphaCheckReleaseAsync(Guid owner, AlphaHoldReleaseRequest request, Func<string, Guid> accountOf,
+        DateTimeOffset now, CancellationToken ct) => Transaction(ct, false, q => AlphaReleasable(q, owner, request, accountOf, now));
 
     // Every guard the owner decision names, evaluated against the current index and releases.
-    static AlphaAccountHold AlphaReleasable(Queries q, Guid owner, AlphaHoldReleaseRequest request, DateTimeOffset now)
+    static AlphaAccountHold AlphaReleasable(Queries q, Guid owner, AlphaHoldReleaseRequest request, Func<string, Guid> accountOf,
+        DateTimeOffset now)
     {
         if (request is null) throw new ContractException(ErrorCode.InvalidInput);
         Require(AlphaAccounts.IsHoldKey(request.AccountKey) && request.RoomId != Guid.Empty && request.Sequence > 0 &&
@@ -78,7 +79,7 @@ public sealed partial class SqliteRoomStore
             """, request.RoomId, request.Sequence, owner) ?? throw new ContractException(ErrorCode.NotFound);
         var hold = AlphaHoldRow(row);
         // Another provider or Windows account never reaches this hold: the key must hash to the hold's account.
-        Require(hold.AccountId == AlphaAccounts.FromHoldKey(request.AccountKey), ErrorCode.Denied);
+        Require(hold.AccountId == accountOf(request.AccountKey), ErrorCode.Denied);
         // The request is never Unknown, so a matching reason is never Unknown either.
         Require(hold.Reason == request.Reason, ErrorCode.Denied);
         Require(q.Number("SELECT EXISTS(SELECT 1 FROM alpha_releases WHERE room=$1 AND hold=$2)",
@@ -101,12 +102,12 @@ public sealed partial class SqliteRoomStore
     }
 
     internal Task<AlphaHoldRelease> AlphaReleaseAsync(Guid owner, Guid key, AlphaHoldReleaseRequest request, AlphaHoldEvidence evidence,
-        DateTimeOffset now, CancellationToken ct) => Transaction(ct, true, q =>
+        Func<string, Guid> accountOf, DateTimeOffset now, CancellationToken ct) => Transaction(ct, true, q =>
     {
         if (evidence is null) throw new ContractException(ErrorCode.InvalidInput);
         Require(key != Guid.Empty);
         if (AlphaReleaseReplay(q, owner, key, request) is { } replay) return replay;
-        var hold = AlphaReleasable(q, owner, request, now);
+        var hold = AlphaReleasable(q, owner, request, accountOf, now);
         if (hold.Reason == AlphaHoldReason.UsageLimited)
             // The host cleared the A02 seat hold after the attested reset and before this write.
             Require(evidence.ReadyObservedUtc is null && evidence.SeatHoldClearedUtc is { Offset.Ticks: 0 } cleared &&

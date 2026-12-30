@@ -1,7 +1,7 @@
 # #176: targeted mutation evidence for the owner's verified release of usage and sign-in account holds. Each mutation
 # removes or weakens one guard in a scratch copy of src and tests; at least one named suite must then fail, and the first
-# failing assertion is reported. Suites: the Alpha store checks, the hold recovery host checks and the portable seat runtime
-# checks. Requires PowerShell 7 and the .NET 10 SDK. Offline: fixture seats, temporary A02 seat hold records and local
+# failing assertion is reported. Suites: the Alpha store checks, the hold recovery host checks, the desktop roundtable
+# checks and the portable seat runtime checks. Requires PowerShell 7 and the .NET 10 SDK. Offline: fixture seats, temporary A02 seat hold records and local
 # SQLite only; no provider client is started. -Only runs the named mutations.
 param([string[]] $Only = @())
 $ErrorActionPreference = 'Stop'
@@ -13,11 +13,13 @@ Write-Output "Hold recovery mutations on $([Runtime.InteropServices.RuntimeInfor
 $S = [pscustomobject]@{ Project = 'tests/Poe.Collaboration.Store.Tests'; Args = @('--alpha-only') }
 $I = [pscustomobject]@{ Project = 'tests/Poe.Collaboration.Integration.Tests'; Args = @('--alpha-holds') }
 $R = [pscustomobject]@{ Project = 'tests/Poe.Runtime.Windows.Collaboration.Tests'; Args = @() }
+$D = [pscustomobject]@{ Project = 'tests/Poe.Collaboration.Integration.Tests'; Args = @('--desktop-roundtable') }
 $store = 'src/Poe.Collaboration.Store/AlphaHoldPersistence.cs'
 $index = 'src/Poe.Collaboration.Store/AlphaPersistence.cs'
 $recovery = 'src/PoeWin/AlphaHoldRecovery.cs'
 $rooms = 'src/PoeWin/AlphaRooms.cs'
 $routes = 'src/PoeWin/AlphaRoomsEndpoints.cs'
+$desktop = 'src/PoeWin/DesktopRoundtable.cs'
 $a02 = 'src/Poe.Runtime.Windows.Collaboration/SeatUsageHoldFile.cs'
 function M($name, $file, $from, $to, $suites, $occurrence = 1, $count = 1) {
     [pscustomobject]@{ Name = $name; File = $file; From = $from; To = $to; Suites = $suites; Occurrence = $occurrence; Count = $count }
@@ -25,7 +27,7 @@ function M($name, $file, $from, $to, $suites, $occurrence = 1, $count = 1) {
 $mutations = @(
     # Store guards (A03)
     M 'foreign owner reaches the hold' $store 'WHERE h.room=$1 AND h.seq=$2 AND o.owner=$3' 'WHERE h.room=$1 AND h.seq=$2 AND $3 IS NOT NULL' @($S)
-    M 'another account or provider releases' $store 'Require(hold.AccountId == AlphaAccounts.FromHoldKey(request.AccountKey), ErrorCode.Denied);' '' @($S, $I)
+    M 'another account or provider releases' $store 'Require(hold.AccountId == accountOf(request.AccountKey), ErrorCode.Denied);' '' @($S, $I)
     M 'hold reason not matched' $store 'Require(hold.Reason == request.Reason, ErrorCode.Denied);' '' @($S, $I)
     M 'Unknown on the account ignored' $store 'Require(outstanding.All(h => h.Reason != AlphaHoldReason.Unknown), ErrorCode.Denied);' '' @($S, $I)
     M 'a second current hold ignored' $store 'Require(outstanding is [var only] && only.RoomId == hold.RoomId && only.Sequence == hold.Sequence, ErrorCode.StaleVersion);' '' @($S)
@@ -59,6 +61,12 @@ $mutations = @(
     M 'Start admits an unready seat' $rooms 'await RequireReadyAsync(room.Participants, ct);' '' @($I)
     M 'Start checks only the recorded accounts' $rooms 'if (inventory.TryGetValue(participant.AgentId, out var entry) && await HoldAsync(entry, ct) is not null)' 'if (participant.AgentId == Guid.Empty && inventory.TryGetValue(participant.AgentId, out var entry) && await HoldAsync(entry, ct) is not null)' @($I)
     M 'unready seat selectable' $rooms 'bool eligible = native is null or NativeSeatAvailability.Ready &&' 'bool eligible = true &&' @($I)
+    # Desktop roundtable: the owner's sign-in confirmation
+    M 'desktop confirms for any reviewer' $store 'Require(hold.AccountId == accountOf(request.AccountKey), ErrorCode.Denied);' '' @($D)
+    M 'desktop hold keyed as an Alpha account' $desktop 'HasUnsuccessfulSettlement, AlphaAccounts.FromDesktopHoldKey);' 'HasUnsuccessfulSettlement);' @($D)
+    M 'desktop confirms without Ready' $desktop 'if (status.Availability != NativeSeatAvailability.Ready) throw new ContractException(ErrorCode.InvalidState);' '' @($D)
+    M 'desktop offers a release before Ready' $desktop 'signIn && native?.Availability == NativeSeatAvailability.Ready &&' 'signIn &&' @($D)
+    M 'desktop confirmation open to another caller' $desktop "RequireOwner(caller);`n        if (!seats.TryGetValue(agentId, out var seat)) throw new ContractException(ErrorCode.Denied);" 'if (!seats.TryGetValue(agentId, out var seat)) throw new ContractException(ErrorCode.Denied);' @($D)
     # Seat runtime (A02): the route's clearance refuses any unended launch under the lock of its write
     M 'A02 erases a launch it was not asked to review' $a02 'if (!reviewed && r.Pending.Length != 0)' 'if (!reviewed && r.Pending.Length < 0)' @($R, $I)
     # Route (A01): only inside the operator-certificate group, with its Origin check
@@ -91,7 +99,7 @@ try {
             Copy-Item -LiteralPath $_.FullName -Destination $target
         }
     }
-    foreach ($suite in $S, $I, $R) {
+    foreach ($suite in $S, $I, $D, $R) {
         $baseline = Invoke-Suite $work $suite
         if (-not $baseline.Passed) { throw "Baseline $($suite.Project) failed: $($baseline.Failure)" }
         Write-Output "baseline $($suite.Project) $($suite.Args -join ' ') passed"

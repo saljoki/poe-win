@@ -153,6 +153,12 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
             case "enroll":
                 SaveSelection(command.Provider, command.Executable);
                 break;
+            case "confirmSignIn":
+                // The owner's statement for one listed hold: the room and event that recorded it.
+                if (command is not { Agents: [var signedIn], Id: { } heldRoom, Version: { } heldEvent })
+                    throw new ContractException(ErrorCode.InvalidInput);
+                await host.ConfirmSignInAsync(owner, signedIn, heldRoom, heldEvent, default);
+                break;
             case "preview":
                 var roster = await host.AgentsAsync(owner, default);
                 if (command.Agents is not { Length: 1 or 2 } || command.Agents.Distinct().Count() != command.Agents.Length ||
@@ -221,7 +227,8 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
             ok = true, preview, room = result is null ? null : View(result), providerNotices = notices,
             agents = agents.Select(s => new { id = s.AgentId, provider = s.Provider.ToString(), model = ModelLabel(s),
                 ready = s.Availability == NativeSeatAvailability.Ready, reason = s.Availability.ToString(),
-                held = s.Held, note = Note(s) }),
+                held = s.Held, note = Note(s),
+                signIn = s.SignInHold is { } hold ? new { id = hold.RoomId, version = hold.Sequence } : null }),
             history = rooms.OrderByDescending(r => r.Events[^1].AtUtc).Select(r => new
                 { id = r.Room.RoomId, r.Room.Title, state = r.State.State.ToString() })
         };
@@ -293,7 +300,7 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
                 PeerReasons.TurnUnknown => $"{Reviewer(TurnStatus.Unknown)}'s turn ended without a confirmed result. {Held}",
                 PeerReasons.HostStopped => "Paused when Poe closed. Finished turns are saved.",
                 PeerReasons.Operator => "You paused this review.",
-                PeerReasons.AuthRequired => $"{Reviewer(TurnStatus.AuthRequired)} needs to sign in again. {Held}",
+                PeerReasons.AuthRequired => $"{Reviewer(TurnStatus.AuthRequired)} needs to sign in again. This review stopped and sends nothing more.",
                 PeerReasons.UsageLimited => $"{Reviewer(TurnStatus.UsageLimited)} reached a usage limit. {Held}",
                 PeerReasons.DispatchDenied => DispatchRefusal(),
                 _ => "This review is paused."
@@ -315,32 +322,21 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
     // The window shows this beside each participant. It explains a hold and the next safe step, never a way around it.
     static string Note(DesktopSeatView seat)
     {
-        const string held = " Cancel any paused review that uses this reviewer. Local Git review stays available. " +
-            "The hold stays in place in this version of Poe.";
+        const string next = "Cancel any paused review that uses this reviewer. Local Git review stays available.";
+        const string held = " " + next + " The hold stays in place in this version of Poe.";
         if (seat.Diagnostic == NativeSeats.HoldUnreadableCode)
             return "Held: Poe could not verify the local usage record." + held;
-        if (!seat.Held && seat.Availability == NativeSeatAvailability.Denied)
-        {
-            return seat.Diagnostic switch
-            {
-                AttendedSeats.LiveDisabledCode => "This version of Poe disables live reviews for this client.",
-                AttendedSeats.ClientUnsafeCode => "This client has not qualified for read-only reviews under your Windows account.",
-                AttendedSeats.AuthorizationMissingCode => "The owner's provider authorization is required before a review.",
-                AttendedSeats.AuthorizationStaleCode => "The owner's provider authorization has expired or needs verification.",
-                AttendedSeats.BillingUnverifiedCode => "The provider's subscription and usage credit requirements could not be verified.",
-                AttendedSeats.ClientUnqualifiedCode => "Choose an audited version of the installed client. See the desktop provider instructions.",
-                AttendedSeats.IdentityUnsafeCode => "Run Poe under the enrolled Windows account without elevation.",
-                AttendedSeats.PolicyCode => "Managed client settings prevent Poe from verifying a read-only review.",
-                AttendedSeats.ContainmentCode => "This client requires a 64-bit Windows host.",
-                DesktopRoundtable.EnrollmentChanged => "The local enrollment changed. Reopen Poe and preview your review again.",
-                _ => "This reviewer is unavailable for reviews on this device."
-            };
-        }
+        if (!seat.Held && seat.Availability == NativeSeatAvailability.Denied) return Denial(seat.Diagnostic);
         return (seat.Availability, seat.Held) switch
         {
             (NativeSeatAvailability.Ready, _) when seat.ChecksSignIn => "Poe checks your subscription sign-in immediately before a turn.",
             (NativeSeatAvailability.Ready, _) => "",
-            (NativeSeatAvailability.AuthRequired, true) => "Held: a turn stopped because sign-in was needed." + held,
+            (NativeSeatAvailability.AuthRequired, true) => "Held: a turn stopped because sign-in was needed. " + seat switch
+            {
+                { SignInHold: not null } => "Sign in outside Poe, then confirm it below.",
+                { Diagnostic: NativeSeats.AuthCode } => "Sign in outside Poe, then reopen Poe.",
+                _ => "You can confirm a new sign-in once this is resolved: " + Denial(seat.Diagnostic)
+            } + " " + next,
             (NativeSeatAvailability.UsageHeld, true) => "Held: a turn stopped at a usage limit." + held,
             (_, true) => "Held: a turn ended without a confirmed result, so Poe will not send it again." + held,
             (NativeSeatAvailability.AuthRequired, false) when seat.ChecksSignIn => "Sign in outside Poe, then reopen Poe to check availability.",
@@ -349,6 +345,21 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
             _ => "Not available right now. Check availability again later."
         };
     }
+
+    static string Denial(string? code) => code switch
+    {
+        AttendedSeats.LiveDisabledCode => "This version of Poe disables live reviews for this client.",
+        AttendedSeats.ClientUnsafeCode => "This client has not qualified for read-only reviews under your Windows account.",
+        AttendedSeats.AuthorizationMissingCode => "The owner's provider authorization is required before a review.",
+        AttendedSeats.AuthorizationStaleCode => "The owner's provider authorization has expired or needs verification.",
+        AttendedSeats.BillingUnverifiedCode => "The provider's subscription and usage credit requirements could not be verified.",
+        AttendedSeats.ClientUnqualifiedCode => "Choose an audited version of the installed client. See the desktop provider instructions.",
+        AttendedSeats.IdentityUnsafeCode => "Run Poe under the enrolled Windows account without elevation.",
+        AttendedSeats.PolicyCode => "Managed client settings prevent Poe from verifying a read-only review.",
+        AttendedSeats.ContainmentCode => "This client requires a 64-bit Windows host.",
+        DesktopRoundtable.EnrollmentChanged => "The local enrollment changed. Reopen Poe and preview your review again.",
+        _ => "This reviewer is unavailable for reviews on this device."
+    };
 
     // A recapture always uses the scripts next to the running host. No scripts or executable names
     // are taken from the reviewed checkout. The focus and repository are data, never command arguments.
