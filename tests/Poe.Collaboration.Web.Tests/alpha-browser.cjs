@@ -561,10 +561,15 @@ const shots = process.env.ALPHA_SHOTS;
 
     // 5. Authorization loss, malformed data, 503 and transport loss withhold every protected item; recovery reloads.
     for (const failure of ['401', 'malformedRoom', 'malformedMessage', 'wrongExecution', 'roomExecution', '503', 'abort', 'staleReceipt', 'featureRemoved']) {
-      const { page, close } = await open(1280);
+      const { page, close } = await open(1280, { hostPrompts: true });
+      // Everything the room's part of the page holds, also what is hidden.
+      const held = () => page.locator('#room-content').evaluate(n => [n.textContent, ...[...n.querySelectorAll('input, select, textarea')].map(f => f.type === 'checkbox' ? '' : f.value)]);
+      const empty = await held();
       await createRoom(page, { title: 'Protected title', brief: 'Protected brief text', seats: two });
       await start(page).click();
-      await tick(page, 2);
+      await tick(page, 3);
+      await page.locator('#prompts-field').waitFor();
+      assert.notDeepEqual(await held(), empty);
       await page.locator('#messages').getByText('Planner independent assessment', { exact: false }).waitFor();
       const handler = async route => {
         const url = route.request().url();
@@ -597,6 +602,7 @@ const shots = process.env.ALPHA_SHOTS;
         assert.ok(!body.includes(secret), failure + ' leaked ' + secret);
       assert.equal(await page.locator('#messages article').count(), 0);
       assert.equal(await page.locator('#room-agents').textContent(), '');
+      assert.deepEqual(await held(), empty, failure + ': the page keeps nothing of the room, also not in what is hidden');
       if (failure === '401') await shot(page, 'desktop-08-withheld-unauthorized');
       if (!['featureRemoved', 'staleReceipt'].includes(failure)) {
         await page.unroute('**/api/v2/collaboration/**');

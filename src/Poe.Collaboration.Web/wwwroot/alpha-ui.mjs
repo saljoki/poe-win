@@ -113,7 +113,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('room-content').hidden = true; el('actions').replaceChildren(); el('room-mode').textContent = ''; el('room-state').hidden = true;
     delete el('actions').dataset.roomId;
     el('room-state').textContent = ''; delete el('room-state').dataset.state; el('compose-state').textContent = '';
-    el('room-agents').hidden = true; el('room-agents').textContent = ''; delete el('room-agents').dataset.runtime; el('prompts-field').hidden = true; delete el('compose').dataset.closed;
+    el('room-agents').hidden = true; el('room-agents').textContent = ''; delete el('room-agents').dataset.runtime;
+    el('prompts-field').hidden = true; el('prompts-label').textContent = ''; delete el('compose').dataset.closed;
     el('room-hold').hidden = true; el('room-hold').textContent = ''; el('room-recovery').hidden = true;
     for (const id of ['messages', 'participants', 'budget', 'events', 'disagreements']) el(id).replaceChildren();
     el('synthesis').textContent = ''; el('outcome').hidden = true; el('brief-text').textContent = ''; el('brief-edit').value = '';
