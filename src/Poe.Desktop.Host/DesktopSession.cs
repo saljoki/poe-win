@@ -300,7 +300,7 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
                 PeerReasons.TurnUnknown => $"{Reviewer(TurnStatus.Unknown)}'s turn ended without a confirmed result. {Held}",
                 PeerReasons.HostStopped => "Paused when Poe closed. Finished turns are saved.",
                 PeerReasons.Operator => "You paused this review.",
-                PeerReasons.AuthRequired => $"{Reviewer(TurnStatus.AuthRequired)} needs to sign in again. This review stopped and sends nothing more.",
+                PeerReasons.AuthRequired => $"{Reviewer(TurnStatus.AuthRequired)} needs a new sign-in, so this review stopped. Sign in outside Poe, then close and reopen Poe.",
                 PeerReasons.UsageLimited => $"{Reviewer(TurnStatus.UsageLimited)} reached a usage limit. {Held}",
                 PeerReasons.DispatchDenied => DispatchRefusal(),
                 _ => "This review is paused."
@@ -324,8 +324,15 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
     {
         const string next = "Cancel any paused review that uses this reviewer. Local Git review stays available.";
         const string held = " " + next + " The hold stays in place in this version of Poe.";
-        if (seat.Diagnostic == NativeSeats.HoldUnreadableCode)
-            return "Held: Poe could not verify the local usage record." + held;
+        const string unknown = "Held: a turn ended without a confirmed result, so Poe will not send it again." + held;
+        const string limit = "Held: a turn stopped at a usage limit." + held;
+        // The seat's own record comes first: a confirmed sign-in does not clear it.
+        switch (seat.Diagnostic)
+        {
+            case NativeSeats.HoldUnreadableCode: return "Held: Poe could not verify the local usage record." + held;
+            case NativeSeats.UnendedCode: return unknown;
+            case NativeSeats.HoldCode: return limit;
+        }
         if (!seat.Held && seat.Availability == NativeSeatAvailability.Denied) return Denial(seat.Diagnostic);
         return (seat.Availability, seat.Held) switch
         {
@@ -337,8 +344,8 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
                 { Diagnostic: NativeSeats.AuthCode } => "Sign in outside Poe, then reopen Poe.",
                 _ => "You can confirm a new sign-in once this is resolved: " + Denial(seat.Diagnostic)
             } + " " + next,
-            (NativeSeatAvailability.UsageHeld, true) => "Held: a turn stopped at a usage limit." + held,
-            (_, true) => "Held: a turn ended without a confirmed result, so Poe will not send it again." + held,
+            (NativeSeatAvailability.UsageHeld, true) => limit,
+            (_, true) => unknown,
             (NativeSeatAvailability.AuthRequired, false) when seat.ChecksSignIn => "Sign in outside Poe, then reopen Poe to check availability.",
             (NativeSeatAvailability.AuthRequired, false) => "Sign-in needed. Sign in outside Poe, then check availability again.",
             (NativeSeatAvailability.UsageHeld, false) => "Usage limit reached. Check availability again later.",
@@ -357,6 +364,7 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
         AttendedSeats.IdentityUnsafeCode => "Run Poe under the enrolled Windows account without elevation.",
         AttendedSeats.PolicyCode => "Managed client settings prevent Poe from verifying a read-only review.",
         AttendedSeats.ContainmentCode => "This client requires a 64-bit Windows host.",
+        DesktopRoundtable.ClockBehind => "This PC's clock shows an earlier time than when the reviewer was held. Check the clock.",
         DesktopRoundtable.EnrollmentChanged => "The local enrollment changed. Reopen Poe and preview your review again.",
         _ => "This reviewer is unavailable for reviews on this device."
     };

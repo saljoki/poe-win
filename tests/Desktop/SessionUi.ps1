@@ -146,6 +146,11 @@ Complete-PoeRoundtableRequest
 $rows = $controls.EnrollmentOptions.Children
 Assert-SessionFixture ($controls.Participants.Children.Count -eq 2 -and $rows.Count -eq 1 -and $controls.EnrollmentOptions.IsEnabled -and
     $rows[0].Children[0].Content -ceq 'I have signed in to Claude' -and $rows[0].Children[1].Text -like 'Claude · Confirm after you have signed in outside Poe.*') 'A sign-in hold was shown without its confirmation.'
+Stage-SessionReply confirmSignIn ([pscustomobject]@{ ok = $false; error = 'The request was refused.' })
+Click-SessionFixture $rows[0].Children[0]
+Complete-PoeRoundtableRequest
+Assert-SessionFixture ($controls.SessionStatus.Text -like 'The reviewer is still held. Choose Check availability*' -and
+    !$controls.Participants.Children[0].IsEnabled) 'A refused confirmation gave no next step or freed the reviewer.'
 Stage-SessionReply confirmSignIn ([pscustomobject]@{ ok = $true; history = @(); agents = @(
     New-SessionFixtureAgent claude Claude
     New-SessionFixtureAgent codex Codex
@@ -156,7 +161,7 @@ Assert-SessionFixture ($confirmed.Count -eq 4 -and $confirmed.op -ceq 'confirmSi
     $confirmed.id -ceq $heldRoom -and $confirmed.version -eq 7 -and !$controls.EnrollmentOptions.IsEnabled) 'The confirmation sent extra fields or could be repeated.'
 Complete-PoeRoundtableRequest
 Assert-SessionFixture ($controls.EnrollmentOptions.Children.Count -eq 0 -and $controls.Participants.Children[0].IsEnabled -and
-    $controls.SessionStatus.Text -like 'Sign-in confirmed. Poe checks it again*') 'A confirmed sign-in still showed the hold or implied that Poe had checked it.'
+    $controls.SessionStatus.Text -like 'Your confirmation is saved. Poe has not checked the sign-in yet*') 'A confirmed sign-in still showed the hold or implied that Poe had checked it.'
 
 $agents = @(
     New-SessionFixtureAgent claude 'Claude Code'

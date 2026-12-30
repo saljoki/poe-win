@@ -1,8 +1,8 @@
 # #176: targeted mutation evidence for the owner's verified release of usage and sign-in account holds. Each mutation
 # removes or weakens one guard in a scratch copy of src and tests; at least one named suite must then fail, and the first
 # failing assertion is reported. Suites: the Alpha store checks, the hold recovery host checks, the desktop roundtable
-# checks and the portable seat runtime checks. Requires PowerShell 7 and the .NET 10 SDK. Offline: fixture seats, temporary A02 seat hold records and local
-# SQLite only; no provider client is started. -Only runs the named mutations.
+# checks and the portable seat runtime checks. Requires PowerShell 7 and the .NET 10 SDK. Offline: fixture seats, temporary
+# A02 seat hold records and local SQLite only; no provider client is started. -Only runs the named mutations.
 param([string[]] $Only = @())
 $ErrorActionPreference = 'Stop'
 $repo = (Get-Item -LiteralPath $PSScriptRoot).Parent.FullName
@@ -66,7 +66,8 @@ $mutations = @(
     M 'desktop hold keyed as an Alpha account' $desktop 'HasUnsuccessfulSettlement, AlphaAccounts.FromDesktopHoldKey);' 'HasUnsuccessfulSettlement);' @($D)
     M 'desktop confirms without Ready' $desktop 'if (status.Availability != NativeSeatAvailability.Ready) throw new ContractException(ErrorCode.InvalidState);' '' @($D)
     M 'desktop offers a release before Ready' $desktop 'signIn && native?.Availability == NativeSeatAvailability.Ready &&' 'signIn &&' @($D)
-    M 'desktop confirmation open to another caller' $desktop "RequireOwner(caller);`n        if (!seats.TryGetValue(agentId, out var seat)) throw new ContractException(ErrorCode.Denied);" 'if (!seats.TryGetValue(agentId, out var seat)) throw new ContractException(ErrorCode.Denied);' @($D)
+    M 'desktop offers a release the clock forbids' $desktop 'if (only.HeldUtc <= clock.GetUtcNow()) releasable = only;' 'if (only.HeldUtc != default) releasable = only;' @($D)
+    M 'desktop confirmation open to another caller' $desktop 'RequireOwner(caller);' '' @($D) 2 9
     # Seat runtime (A02): the route's clearance refuses any unended launch under the lock of its write
     M 'A02 erases a launch it was not asked to review' $a02 'if (!reviewed && r.Pending.Length != 0)' 'if (!reviewed && r.Pending.Length < 0)' @($R, $I)
     # Route (A01): only inside the operator-certificate group, with its Origin check

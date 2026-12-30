@@ -85,8 +85,8 @@ sealed class Fixture(NativeSeatProvider provider, string mode, string parent) : 
         ? new NativeSeatStatus(AgentId, Provider, NativeSeatAvailability.AuthRequired, "seat.auth_required")
         : new NativeSeatStatus(AgentId, Provider,
             mode switch { "auth" => NativeSeatAvailability.AuthRequired, "quota" => NativeSeatAvailability.UsageHeld,
-                "expired" => NativeSeatAvailability.Denied, _ => NativeSeatAvailability.Ready },
-            mode == "expired" ? AttendedSeats.AuthorizationStaleCode : null));
+                "expired" => NativeSeatAvailability.Denied, "unended" => NativeSeatAvailability.Unknown, _ => NativeSeatAvailability.Ready },
+            mode switch { "expired" => AttendedSeats.AuthorizationStaleCode, "unended" => "seat.unended_launch", _ => null }));
 
     public async Task<TurnResult> InvokeAsync(TurnRequest request, CancellationToken ct)
     {

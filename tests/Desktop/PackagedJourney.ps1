@@ -229,7 +229,7 @@ try {
     $room = Send-Room step (Send-Request @{op='start';digest=(Send-Request $one).preview.digest}).room
     $agent = & $claude
     Assert-Review ($room.state -eq 'Paused' -and ($room.actions -join ',') -eq 'cancel' -and
-        $room.reason -ceq 'Claude needs to sign in again. This review stopped and sends nothing more. Only cancel is available.' -and
+        $room.reason -ceq 'Claude needs a new sign-in, so this review stopped. Sign in outside Poe, then close and reopen Poe. Only cancel is available.' -and
         $agent.held -and !$agent.ready -and $null -eq $agent.signIn -and
         $agent.note -clike 'Held: a turn stopped because sign-in was needed. Sign in outside Poe, then reopen Poe. *') 'failed sign-in stops the review and asks for a new sign-in and a restart'
     Stop-SessionFixture
@@ -237,6 +237,11 @@ try {
     $agent = & $claude
     Assert-Review ($agent.held -and $null -eq $agent.signIn -and
         $agent.note -clike "Held: *once this is resolved: The owner's provider authorization has expired or needs verification. *") 'a held reviewer that is not ready says what to resolve first'
+    Stop-SessionFixture
+    $client = Start-SessionFixture 'unended' $signin
+    $agent = & $claude
+    Assert-Review ($agent.held -and $null -eq $agent.signIn -and $agent.note -cnotlike '*sign*' -and
+        $agent.note -clike 'Held: a turn ended without a confirmed result*The hold stays in place in this version of Poe.') 'an unended launch is never offered a sign-in confirmation'
     Stop-SessionFixture
     $client = Start-SessionFixture 'normal' $signin
     $agent = & $claude

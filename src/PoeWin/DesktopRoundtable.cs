@@ -17,7 +17,7 @@ internal sealed partial class DesktopRoundtable : IDisposable
     internal sealed class SlowCaptureException : TimeoutException;
     // Public attended approval contract. Keep the full snapshot recheck at each launch boundary.
     static readonly TimeSpan ApprovalBudget = TimeSpan.FromSeconds(5);
-    internal const string EnrollmentChanged = "desktop.enrollment_changed";
+    internal const string EnrollmentChanged = "desktop.enrollment_changed", ClockBehind = "desktop.clock_behind";
     readonly Caller owner;
     readonly SqliteRoomStore store;
     readonly SqliteConnection registryDatabase;
@@ -117,8 +117,14 @@ internal sealed partial class DesktopRoundtable : IDisposable
             }
             string? diagnostic = native is { Availability: var observed } && (signIn || observed == availability) ? native.Code : null;
             bool held = hold is not null || diagnostic is NativeSeats.HoldCode or NativeSeats.HoldUnreadableCode or NativeSeats.UnendedCode;
-            var releasable = signIn && native?.Availability == NativeSeatAvailability.Ready &&
-                await service.GetAccountHoldsAsync(owner, seat.AccountId, ct) is [{ Reason: AlphaHoldReason.AuthRequired } only] ? only : null;
+            AlphaAccountHold? releasable = null;
+            if (signIn && native?.Availability == NativeSeatAvailability.Ready &&
+                await service.GetAccountHoldsAsync(owner, seat.AccountId, ct) is [{ Reason: AlphaHoldReason.AuthRequired } only])
+            {
+                // The store refuses a release dated before its hold, so do not offer one.
+                if (only.HeldUtc <= clock.GetUtcNow()) releasable = only;
+                else diagnostic = ClockBehind;
+            }
             result.Add(new(seat.Seat.AgentId, seat.Approved.ProviderId, seat.Approved.ModelId, seat.Seat.Provider,
                 status?.Entry.Revision ?? 0, availability, held, diagnostic, seat.VerifyEnrollment is not null, releasable));
         }

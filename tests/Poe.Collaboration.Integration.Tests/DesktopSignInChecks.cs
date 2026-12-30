@@ -18,7 +18,7 @@ internal static partial class DesktopRoundtableChecks
         var enrolled = true;
         DesktopRoundtable? current = null;
         // A new seat for each host, as after closing and reopening Poe.
-        async Task<DesktopRoundtable> Open()
+        async Task<DesktopRoundtable> Open(TimeProvider? clock = null)
         {
             var now = DateTimeOffset.UtcNow;
             var seat = AttendedSeats.ForCheck(new(NativeFamily.Codex, pin.AgentId, pin.ProviderId, pin.ModelId,
@@ -26,7 +26,8 @@ internal static partial class DesktopRoundtableChecks
                 key.AccountSid, SeatUsageHoldFile.Open(fixture.DirectoryPath, key),
                 (request, ct) => current!.ApproveTurnAsync(Owner, request, ct), SecretScan.Matches,
                 client, client, new(true, _ => "test", _ => [FirstHash], _ => null));
-            return current = await fixture.OpenAsync([fixture.Claude.Enrollment, new(seat, pin, SecondHash, () => enrolled)]);
+            return current = await DesktopRoundtable.OpenAsync(fixture.DirectoryPath, Owner,
+                [fixture.Claude.Enrollment, new(seat, pin, SecondHash, () => enrolled)], (source, ct) => Task.FromResult(fixture.Snapshot), default, clock);
         }
         static async Task<DesktopSeatView> Codex(DesktopRoundtable host) =>
             (await host.AgentsAsync(Owner, default)).Single(s => s.Provider == NativeSeatProvider.Codex);
@@ -53,6 +54,13 @@ internal static partial class DesktopRoundtableChecks
                 "a sign-in hold is not offered for release before Poe is reopened");
             await Refused(() => host.ConfirmSignInAsync(Owner, pin.AgentId, first.Room, first.Event, default), ErrorCode.InvalidState,
                 "a sign-in cannot be confirmed before Poe is reopened");
+        }
+        using (var host = await Open(new EarlierClock()))
+        {
+            Check(await Codex(host) is { Held: true, SignInHold: null, Diagnostic: DesktopRoundtable.ClockBehind },
+                "a clock set back before the hold gets no offer that the store would refuse");
+            await Refused(() => host.ConfirmSignInAsync(Owner, pin.AgentId, first.Room, first.Event, default), ErrorCode.Denied,
+                "a release dated before its hold is refused");
         }
         using (var host = await Open())
         {
@@ -102,6 +110,11 @@ internal static partial class DesktopRoundtableChecks
             Check(done.State.State == PeerRoomState.Completed && client.Probes == 4 && client.Turns == 2 && fixture.Turns.Count == 0,
                 "after signing in again, the reviewer completes a new review and each turn checks the sign-in");
         }
+    }
+
+    sealed class EarlierClock : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => base.GetUtcNow().AddHours(-1);
     }
 
     // The desktop releases a sign-in hold only. A usage limit and an unknown result keep the reviewer held.
