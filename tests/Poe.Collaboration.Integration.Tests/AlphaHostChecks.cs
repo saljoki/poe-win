@@ -65,6 +65,7 @@ internal static partial class AlphaHostChecks
             item => item with { Visibility = PeerVisibility.Recipients, Audience = [item.To] });
         await CheckQueuedDispatchAsync(server, peer, "work kind outside the scheduled slot", "host.slot_refused",
             item => item with { Kind = PeerWorkKind.Question });
+        await CheckTurnsAsync(server, peer);
         await CheckRosterAsync(server, peer);
         await CheckDeadlineAsync(server, peer);
         await CheckLateResultAsync(server, peer);

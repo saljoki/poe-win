@@ -1,0 +1,296 @@
+/* Side by side: agents are columns, stages are rows, and a rail on the left names each row. The paper says how far a turn is:
+   grey is still to be written, yellow is not settled, white is written. Sans is Poe or you, serif is always an agent's own words.
+   First the one column of a narrow window, in the order things were written; the columns come with the width, the rail last. */
+:root {
+  --ground:#e3e3e3;
+  --blank:#cacaca;        /* a turn still to be written */
+  --on-blank:#424242;
+  --line:#cacaca;
+  --edge:#6b6b6b;
+  --hover:#cacaca;
+  --mark:#fd3;            /* not settled: the running turn, an open point, a hold */
+  --tool:Bahnschrift,"Barlow Semi Condensed","DIN Alternate","Segoe UI",sans-serif;
+  --agent:"Sitka Text","Source Serif 4",Georgia,serif;
+  --agent-large:"Sitka Display","Source Serif 4",Georgia,serif;
+  --pad:1.25rem;
+  --seam:4px;             /* the ground between two sheets */
+  --inset:0px;            /* the width of the rail */
+}
+body { line-height:1.25rem; font-stretch:87.5%; }
+h1 { font-size:1.5rem; line-height:1.875rem; }
+
+/* Controls are flat: black for the main one, white for the others, underlined text for the small ones. */
+button { padding:.5rem 1.1rem; border-color:transparent; background:var(--sheet); }
+input,select,textarea { padding:.5rem .75rem; }
+.bar button,.surface-tab,.more,#copy-answer,#open-all { --hover:none; padding-inline:0; background:none; }
+.bar button,#copy-answer,#open-all { border-width:0; }
+.bar button:hover,.bar [aria-current=page],.more,#copy-answer,#open-all { text-decoration:underline; text-decoration-thickness:1px; text-underline-offset:4px; }
+.more:hover,#copy-answer:hover,#open-all:hover { text-decoration-thickness:2px; }
+button:not(.primary):is(.surface-card *,dialog *) { background:var(--ground); }
+#review-holds { background:var(--action); color:var(--on-action); }
+#review-holds:hover { background:var(--action-hover); }
+
+/* The bar, and what stands between it and the room. */
+.shell { max-width:102.5rem; padding:0 0 3rem; }
+.bar { gap:0 1.25rem; padding:.25rem var(--pad); }
+.brand { font-size:1.25rem; }
+#design { padding-block:.25rem; background:transparent; }
+.top,.surface-panel { margin-left:var(--inset); padding-inline:var(--pad); }
+.surface-tabs { margin-bottom:.75rem; }
+.alpha-banner,#empty,#messages-note { margin:0 0 .75rem var(--inset); padding:0 var(--pad); }
+#notice { margin:0 0 .75rem var(--inset); padding:.75rem var(--pad); }
+.surface-grid { gap:var(--seam); }
+.surface-card { padding:.875rem var(--pad) 1.125rem; }
+.heading { gap:.75rem; padding:.25rem var(--pad) 1rem; }
+.status-line,.room-agents { margin-top:.25rem; }
+.room-content>*,.focus>* { margin-bottom:var(--seam); }
+#brief-section { padding:0 var(--pad) 1rem; }
+#brief-text { --brief:4; max-width:46em; margin-top:.25rem; font-size:1rem; line-height:1.5625rem; }
+#brief-form { margin-top:.75rem; }
+#brief-form label { display:block; margin-bottom:.375rem; }
+
+/* What needs you, the answer, and what is still open. */
+.stopped { margin-left:var(--inset); padding:1rem var(--pad) 1.375rem; }
+#room-hold { font-size:1rem; line-height:1.375rem; }
+#room-hold .lead { display:block; margin-bottom:.25rem; font-size:1.75rem; line-height:2.125rem; font-weight:500; text-wrap:balance; }
+#room-recovery { margin-top:.875rem; }
+.answer-head,.open-points h3,.stage>h3 { margin:0; padding:.875rem var(--pad) .625rem; }
+.answer-head { gap:0 .75rem; overflow-wrap:anywhere; }
+.answer-head h2,.open-points h3,.stage>h3 { font-size:1.25rem; }
+#copy-answer { margin-left:auto; }
+#synthesis { container-type:inline-size; padding:1.25rem var(--pad) 1.625rem; background:var(--sheet); font-stretch:100%; font-size:1rem; line-height:1.625rem; }
+#synthesis .line { max-width:34em; }
+#synthesis { --item:1.35em; }
+#synthesis .line:has(.lead) { white-space:normal; }
+#synthesis .line[data-item]+.line[data-item] { margin-top:.5rem; }
+#synthesis .lead { display:block; width:100cqi; margin-bottom:.375rem; font:400 2rem/1.18 var(--agent-large); letter-spacing:-.015em; text-wrap:balance; }
+.open-points { margin:0; }
+#disagreements { display:grid; gap:var(--seam); }
+#disagreements li { min-width:0; margin:0; overflow-wrap:anywhere; padding:.875rem var(--pad) 1.125rem; background:var(--mark); color:var(--on-mark); }
+#disagreements .none { background:none; color:var(--quiet); }
+#disagreements small { font-size:inherit; }
+#disagreements .prose { max-width:31em; margin-top:.375rem; font-stretch:100%; font-size:1rem; line-height:1.5625rem; }
+.now { display:flex; flex-wrap:wrap; align-items:baseline; gap:0 1rem; margin-left:var(--inset); padding:.625rem var(--pad); background:var(--mark); color:var(--on-mark); }
+.now p { display:flex; flex-wrap:wrap; gap:0 1rem; }
+.now h2 { font-size:1.25rem; font-weight:500; }
+
+/* The turns. One that is cut short says so with its button; a first view stops sooner, as three of them are compared. */
+.turns-head { gap:0 1.25rem; padding:.625rem var(--pad) 0; }
+#open-all { margin-left:auto; }
+#participants { padding-inline:var(--pad); }
+.stage-turns { display:grid; gap:var(--seam); }
+#messages article,.turn { padding:.875rem var(--pad) 1.125rem; border:0; background:var(--sheet); }
+.byline>* { min-width:0; overflow-wrap:anywhere; }
+.byline :is(strong,.number) { font-size:1.25rem; line-height:1.625rem; }
+.byline small { font-size:inherit; }
+.byline .number { font-weight:600; }
+.byline time { padding-left:.5rem; }
+.stage [data-seat]:not([data-kind=peerRequest]) .kind { display:none; }
+.body { max-width:31em; margin-top:.5rem; font-stretch:100%; font-size:1rem; line-height:1.5625rem; }
+.more { margin-top:.375rem; }
+.stage { --cut:14; }
+.stage[data-stage=assessment],.stage [data-kind=peerRequest] { --cut:6; }
+.stage article:not([data-open])>.body { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:var(--cut); overflow:hidden; }
+.turn { display:flex; flex-wrap:wrap; align-content:flex-start; align-items:baseline; justify-content:space-between; gap:0 1rem; background:var(--blank); color:var(--on-blank); }
+.turn .byline small { color:inherit; }
+.turn-state { margin-left:auto; font-size:.8667rem; }
+.turn[data-state=skipped] { background:none; color:var(--quiet); }
+.turn[data-state=running],.turn[data-state=stopped] { background:var(--mark); color:var(--on-mark); }
+.turn:is([data-state=running],[data-state=stopped]) .turn-state { flex-basis:100%; margin-top:.375rem; font-size:1.25rem; line-height:1.625rem; font-weight:500; }
+/* A note and a prompt belong to no agent: a strip across the page, on the ground. */
+#messages .stage article:not([data-seat]) { padding-block:.75rem; background:none; }
+.stage article:not([data-seat])>.body { max-width:46em; margin-top:.125rem; font-family:var(--tool); font-stretch:87.5%; line-height:1.375rem; }
+.stage [data-kind=steer]>.body { font-weight:500; }
+.details { padding:.875rem var(--pad) 0; }
+.details summary { width:fit-content; }
+
+/* The start page. */
+#create { padding-inline:var(--pad); }
+#brief { min-height:9.5rem; max-height:26rem; padding:.75rem 1rem; font-size:1.125rem; line-height:1.625rem; field-sizing:content; }
+.agent-option { display:block; }
+.agent-option .participant-role { margin:.375rem 0; }
+#alpha-holds>summary { padding-inline:var(--pad); }
+#holds-intro { margin:.5rem 0 .75rem; padding-inline:var(--pad); }
+#hold-accounts { display:grid; gap:var(--seam); }
+.hold-account { padding:.875rem var(--pad) 1.125rem; border:0; background:var(--sheet); }
+.hold-account h3 { font-size:1.25rem; }
+.hold-list li { margin:.375rem calc(-1*var(--pad)) 0; padding:.875rem var(--pad) 1.125rem; border:0; background:var(--mark); color:var(--on-mark); }
+#rooms { margin-top:2rem; }
+#rooms h2,.no-history { margin:0; padding:0 var(--pad) .5rem; }
+.room-link { padding:.625rem var(--pad); border:0; background:none; font-weight:400; }
+.room-link:hover { background:var(--sheet); }
+.room-link:focus-visible,#alpha-holds>summary:focus-visible { outline-offset:-3px; }
+.room-link .room-name { font-size:1rem; font-weight:500; }
+
+/* The note box stands at the foot of the window for as long as the agents can read a note. */
+#compose { padding:.5rem var(--pad) .625rem; }
+[data-alpha=on] #compose:not([data-closed=true]) { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:.25rem .5rem; margin:0; }
+[data-alpha=on] .message-field,[data-alpha=on] #compose .submit-row { display:contents; }
+#message-label,#compose-state,#compose-error { grid-column:1/-1; }
+[data-alpha=on] #compose-error { margin:0; padding-block:.35rem; }
+#compose-state:has(~#compose-error:not(:empty)),.submit-row:has(+#compose-error:not(:empty)) #compose-state { display:none; }
+[data-alpha=on] #message-label { margin:0; }
+[data-alpha=on] #message { min-height:2.75rem; max-height:7.5rem; field-sizing:content; resize:none; }
+[data-alpha=on] #compose button { align-self:end; }
+#compose-state { font-size:.8667rem; }
+@media(min-height:30rem) {
+  #compose[data-closed=false] { position:fixed; z-index:3; inset:auto 0 0; max-width:102.5rem; background:var(--ground); }
+  .shell:has(#compose[data-closed=false]) { padding-bottom:12.5rem; }  /* the box at its tallest */
+  html:has(#compose[data-closed=false]) { scroll-padding-bottom:12.25rem; }
+}
+
+@media(min-width:46.01rem) { button,input:not([type=checkbox]),select { min-height:2.625rem; } #design { min-height:2.25rem; } #copy-answer,#open-all { min-height:0; padding-block:.125rem; } }
+
+/* A tablet: who wrote it stands beside the text. */
+@media(min-width:40rem) and (max-width:59.99rem) {
+  .stage article,.turn { display:grid; grid-template-columns:11rem minmax(0,1fr); column-gap:1.25rem; }
+  .stage article { grid-template-rows:auto auto minmax(0,1fr); }
+  .stage article>.byline { grid-row:1/span 3; align-content:flex-start; }
+  .stage article>:not(.byline),.turn>.turn-state { grid-column:2; justify-self:start; margin:0; }
+  .byline time { flex-basis:100%; margin:0; padding:0; }
+}
+
+/* The agents' columns. Everything hangs on one grid: --a is the line where the first agent starts, and a row's name takes the
+   place from line 1 to --named: the whole width here, and the rail in a wide window. */
+@media(min-width:60rem) {
+  :root { --pad:1.5rem; scroll-padding-top:4rem; }
+  h1 { font-size:1.75rem; line-height:2rem; letter-spacing:-.005em; }
+  [data-alpha=on] {
+    --n:3; --a:1; --named:-1; --agents:repeat(var(--n),minmax(0,1fr)); --cols:var(--agents);
+    &:has([data-seats="2"]) { --n:2; }
+    #panel-collaborate,.answer,.open-points,#participants,.stage,#create,#rooms { display:grid; grid-template-columns:var(--cols); gap:0 var(--seam); }
+    .answer-head,.open-points h3,.stage>h3,label[for=brief],#seats-field legend,#rooms h2,#message-label { grid-column:1/var(--named); }
+    #synthesis,#disagreements,#brief,#brief-help,#seats-help,#agent-options,#create-error,#room-list,.no-history { grid-column:var(--a)/-1; }
+
+    /* The title takes the first column. The state, the buttons and the brief stand beside it. */
+    #panel-collaborate { grid-template-rows:repeat(4,auto) 1fr; align-items:start; }
+    .heading,.titles,.room-content,#brief-section { display:contents; }
+    #empty,#alpha-roster,.focus,.conversation,.details { grid-column:1/-1; }
+    #empty,#alpha-roster,.focus { grid-row:7; }
+    .conversation { grid-row:8; }
+    .details { grid-row:9; }
+    .titles>*,.heading>*,#brief-section>* { grid-column:calc(var(--a) + 1)/-1; margin:0; padding-inline:var(--pad); }
+    #room-mode { grid-area:1/var(--a); }
+    #room-title { grid-area:2/var(--a)/6; padding-bottom:1.125rem; }
+    .heading:has(~.room-content[hidden]) #room-title { grid-column-end:-1; }
+    .status-line { grid-area:2/calc(var(--a) + 1); padding:.375rem 0 0 var(--pad); }
+    #room-agents { grid-row:3; }
+    #room-agents:not([data-runtime=native]) { margin-left:var(--pad); padding-inline:.35rem; }
+    #actions { grid-area:2/-2/4/-1; padding-bottom:.5rem; }
+    &:has([data-seats="2"]) .status-line { padding-right:15.5rem; }
+    &:has([data-seats="2"]) #actions { justify-self:end; }
+    #brief-section h2 { grid-row:4; padding-top:.375rem; }
+    #brief-text { grid-row:5; margin-bottom:.75rem; }
+    #brief-section>:is(.brief-tools,form) { grid-row:6; margin-bottom:.75rem; }
+
+    /* The heads stay in sight, so a cell gives its number, whom it answers and when. */
+    #participants { position:sticky; z-index:2; top:0; margin:0; padding:.5rem 0; background:var(--ground); }
+    #participants li { padding-inline:var(--pad); }
+    #participants strong { font-size:1.25rem; line-height:1.625rem; }
+    #participants small { font-size:inherit; }
+    .stage { margin-bottom:var(--seam); }
+    .stage-turns { display:contents; }
+    .byline :is(strong,.number) { font-size:inherit; line-height:inherit; }
+    .stage:not([data-stage=synthesis]) [data-seat]>.byline {
+      :is(strong,.agent) { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+      .to::first-letter { text-transform:uppercase; }
+    }
+    .stage article { display:flex; flex-direction:column; }
+    .stage .more { place-self:start; margin-top:auto; padding-top:.625rem; }
+    .stage:has([data-open]) article { align-self:start; }
+    #disagreements { grid-template-columns:var(--agents); grid-auto-flow:dense; }
+    #disagreements>* { --a:1; }
+    #disagreements>.none { grid-column:1/-1; }
+    [data-seat="0"] { grid-column:var(--a); }
+    [data-seat="1"] { grid-column:calc(var(--a) + 1); }
+    [data-seat="2"] { grid-column:calc(var(--a) + 2); }
+    .stage-turns>:not([data-seat]),.stage[data-stage=synthesis] [data-seat] { grid-column:var(--a)/-1; }
+
+    /* The start page. */
+    #create { padding:0; row-gap:.375rem; }
+    .create-fields,#brief-field,#seats-field { display:contents; }
+    label[for=brief],#seats-field legend,#brief-help,#seats-help,#create-error { margin-block:0; padding-inline:var(--pad); }
+    #seats-field legend { float:left; margin-top:1.25rem; }
+    #brief { width:calc(100% - 2*var(--pad)); margin-inline:var(--pad); }
+    #agent-options,#hold-accounts { display:grid; grid-template-columns:var(--agents); }
+    #agent-options { column-gap:var(--seam); }
+    .agent-option,#title-field,#mode-field,#deadline-field,#create>.submit-row { padding-inline:var(--pad); }
+    #title-field { grid-column:var(--a); }
+    #title-field,#mode-field,#deadline-field { margin-top:.75rem; }
+    #create>.submit-row { grid-column:-2/-1; margin-top:2.375rem; }
+    #create-error:not(:empty)+.submit-row { margin-top:.5rem; }
+    .room-link { display:grid; grid-template-columns:var(--agents); gap:0 var(--seam); padding:.5rem 0; }
+    .room-link>* { grid-column:2; padding-inline:var(--pad); font-size:inherit; }
+    .room-link .room-name { grid-column:1; }
+    .room-link .room-result { grid-row:1; }
+    .room-link .room-open { grid-row:1; justify-self:start; margin-left:calc(var(--pad) + 4.75rem); padding-inline:.35rem; }
+    .room-answer,.room-when { grid-column:3; grid-row:1/span 3; }
+    .room-link .room-answer { padding-right:8rem; }
+    .room-link .room-when { justify-self:end; }
+
+    #compose:not([data-closed=true]) { grid-template-columns:var(--cols); gap:.25rem var(--seam); padding-inline:0; }
+    #message-label { padding-inline:var(--pad); }
+    #message { grid-column:var(--a)/-2; min-height:2.625rem; width:calc(100% - var(--pad)); padding-block:.625rem; margin-left:var(--pad); }
+    #compose .submit-row { display:flex; flex-wrap:nowrap; grid-column:-2/-1; align-items:center; margin:0; padding-right:var(--pad); }
+    #compose button { flex:none; margin-left:.25rem; }
+    #compose-state { line-height:1.0625rem; }
+    #compose-error { grid-column:2/-1; margin:0 var(--pad); }
+  }
+}
+
+/* The rail names each row. A note opens with its own name there, so a stage that starts with a note is named beside its first turn. */
+@media(min-width:70rem) {
+  [data-alpha=on] {
+    --rail:9.25rem; --inset:calc(var(--rail) + var(--seam)); --a:2; --named:2; --cols:var(--rail) var(--agents);
+    .brand,.turns-head h2 { width:calc(var(--inset) - 1.25rem); }
+    #message-label { padding:.6875rem 0 0 var(--pad); }
+    #rooms h2 { padding-top:.5rem; font-size:inherit; }
+    .answer-head h2,.open-points h3,.stage>h3,.turns-head h2 { font-size:inherit; line-height:inherit; }
+    .answer-head,.open-points h3,.stage>h3 { padding-right:.75rem; }
+    #brief-section h2 { grid-area:5/1; padding-top:.5rem; font-size:inherit; }
+    #brief-text { margin-block:.375rem .5rem; }
+    .now { padding-block:.3125rem; }
+    .now[data-state=running] { background:none; color:inherit; }  /* the turn itself is in view, in yellow */
+    .turns-head { padding-top:0; }
+    #participants { padding-block:.375rem .5rem; }
+    .stage[data-stage=assessment] { --cut:5; }
+    .answer-head { display:block; padding-top:1.9375rem; }
+    #outcome-by,#copy-answer { display:block; margin:.25rem 0 0; font-size:.8667rem; line-height:1.125rem; }
+    #synthesis { padding:1.25rem 2rem 2rem var(--pad); font-size:1.25rem; line-height:1.875rem; }
+    #synthesis .lead { font-size:2.5rem; }
+    #room-hold .lead { font-size:2.25rem; line-height:2.75rem; }
+    #stopped-title { right:100%; top:1.25rem; width:calc(var(--inset) - var(--pad)); height:auto; clip-path:none; white-space:normal; font-size:inherit; }
+    .stopped { overflow:visible; }
+    #messages .stage-turns>:not([data-seat]) { display:grid; grid-column:1/-1; grid-template-columns:var(--cols); column-gap:var(--seam); padding-inline:0; }
+    .stage-turns>:not([data-seat])>* { grid-column:2/-1; margin:0 var(--pad); }
+    .stage-turns>:not([data-seat])>.byline { grid-column:1; margin-right:.75rem; padding-top:.0625rem; }
+    .stage-turns>:not([data-seat])>.byline time { margin:0; padding:0; }
+    .stage-turns>:not([data-seat],[data-seat]~*) { order:-1; }
+    #seats-help { margin-top:1.25rem; }
+    #alpha-holds,.details section { margin-left:var(--inset); }
+    #alpha-holds>summary { position:relative; }
+    #alpha-holds>summary h2 { position:absolute; right:100%; width:calc(var(--inset) - var(--pad)); font-size:inherit; }
+  }
+}
+
+/* The v1 page has no stages: one list, with the rooms on the left. It does not say whose words a text is. */
+body:not([data-alpha=on]) {
+  #messages { display:grid; gap:var(--seam); margin-top:.625rem; }
+  .body { max-width:46em; font-family:var(--tool); font-stretch:87.5%; }
+  #recipient-field,#message-kind-field { display:inline-flex; align-items:center; max-width:100%; margin-right:1.25rem; }
+  #recipient,#participants li,#room-list strong { min-width:0; overflow-wrap:anywhere; }
+  .details section { padding-top:.625rem; }
+  .room-link[aria-current=page] { background:var(--sheet); font-weight:600; }
+  @media(min-width:60rem) {
+    .shell { display:grid; grid-template-columns:16rem minmax(0,1fr); align-content:start; }
+    .bar { grid-column:1/-1; }
+    main { grid-column:2; }
+    #rooms { grid-area:2/1; margin-top:.625rem; }
+  }
+}
+
+/* High contrast has no paper colours, so each sheet gets an edge. The words in it already say how far it is. */
+@media(forced-colors:active) {
+  #messages article,.turn,#synthesis,#disagreements li,.stopped,.now,#notice,.hold-account,.hold-list li,.surface-card { border:1px solid CanvasText; }
+  #compose { border-top:1px solid CanvasText; }
+}

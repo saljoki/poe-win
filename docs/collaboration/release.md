@@ -172,8 +172,8 @@ Nothing resumes a paused room for you. What you can do depends on the profile:
 
 - **Two-seat pilot:** the time that the host is down uses none of the paused room's budget. Resume the room to attempt the same slot with a fresh turn ID.
 - **Alpha:** the room's deadline is a fixed time, and it keeps running while the host is down. Until then you can resume a room that was paused between turns or whose turn was confirmed as stopped. Resume can be missing for two reasons:
-  - An agent in the room is not available. Check first on the dashboard that both agents show `Ready`. If one does not, the room may only be waiting for it.
-  - The room cannot go on. Its deadline has passed, or a turn has ended without a recorded answer, for example with `turnUnknown`. A room that shows `hostStopped` can also be in this state: the agent's answer had not been written yet when the host stopped, because it came after the stop or because the database was busy. Cancel the room.
+  - An agent in the room is not available. The dashboard names it, as an agent that `is not ready` or with `Usage hold on`. The room may only be waiting for it.
+  - The room cannot go on, and the dashboard calls it `Stopped`. Its deadline has passed, or a turn has ended without a recorded answer, for example with `turnUnknown`. A room that shows `hostStopped` can also be in this state: the agent's answer had not been written yet when the host stopped, because it came after the stop or because the database was busy. Cancel the room.
 
 **Exit code 0** means that the stop was clean: the scheduler finished, and every turn's outcome and every pause was written within that time. **Exit code 1** means that the stop was not clean, or that the host failed for another reason. Ctrl+C during the one-shot synthetic exercise, before the host serves anything, also gives 1.
 

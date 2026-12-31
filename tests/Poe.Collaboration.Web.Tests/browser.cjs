@@ -20,11 +20,11 @@ const {chromium}=require('playwright');
         });
         await page.goto(instance.url);
         await page.getByRole('heading',{name:'A durable handoff'}).waitFor();
-        const facts=page.getByRole('heading',{name:'Participants',exact:true});
+        const facts=page.getByRole('heading',{name:'Room budget',exact:true});
         if(width===390) {
           // A phone reads the conversation first. Its facts are one press away, and a wider window always shows them.
           assert.equal(await facts.isVisible(),false);
-          assert.equal(await page.locator('#room-facts > summary').innerText(),'Participants, budget and activity');
+          assert.equal(await page.locator('#room-facts > summary').innerText(),'Budget and activity');
           await page.setViewportSize({width:850,height:390});await facts.waitFor();
           await page.setViewportSize({width,height:850});
           await page.locator('#room-facts > summary').click();await facts.waitFor({state:'hidden'});
@@ -159,7 +159,7 @@ const {chromium}=require('playwright');
         await page.locator('#room-state').getByText('Cancelled',{exact:true}).waitFor();
         assert.equal(await page.locator('#room-state').getAttribute('data-state'),'cancelled');
         assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
-        assert.equal(await page.getByLabel('Room navigation').isVisible(),true);
+        assert.equal(await page.getByRole('navigation',{name:'Rooms',exact:true}).isVisible(),true);
         const missing='ffffffff-ffff-4fff-8fff-ffffffffffff';
         let missingReads=0;
         await page.route('**/rooms/'+missing,route=>{missingReads++;return route.continue();});

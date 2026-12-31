@@ -1,11 +1,32 @@
 # Alpha dashboard (A04, #177)
 
-The Alpha 0.1 room workflow runs inside the existing Rooms workspace (`/collaboration/`). Use **Room overview**
-to start a Roundtable. Write the question first, then select **Choose participants**. The optional starters add a
-review, comparison or risk question ahead of your text. You can switch starters without losing that text.
-Closing the dialog returns edits to the brief. The draft survives a network interruption or temporary service
-outage. The page clears it when authorization is lost, the host refuses the session, an unexpected response arrives,
-the room is created, or the page reloads. Choosing participants makes no request to create or start a room.
+The Alpha 0.1 room workflow runs inside the Rooms workspace (`/collaboration/`). The page opens on **All rooms**: the
+form for a new room, then the rooms so far. Write the brief and give two or three agents a role, which also ticks them.
+Nothing is sent until **Create room**, and no agent runs until **Start room**. The room name is optional: without one, the
+room takes the first sentence of its brief. The form keeps its text while the page refreshes, and an agent that is not
+ready for a moment comes back with its tick and role. A form that the operator typed also survives a network interruption
+or a temporary service outage, with its agents and time limit, so that sending it again repeats the same request and creates
+no second room. The page clears it when authorization is lost, the host refuses the session, an unexpected response arrives,
+the room is created or the page reloads. A form filled by **Same brief again** holds text that came from the host. It is
+cleared on every failure, with anything typed into it since.
+
+## The three designs
+
+**Design**, at the top right, switches the whole page between three layouts:
+
+| Design | Layout | On a phone |
+|---|---|---|
+| **Side by side** (the default) | A column per agent, a row per stage, so answers to the same question stand next to each other | One column, in the order the turns were written |
+| **Native** | Plain Windows look in two panes: the answer, the running turn and the note box above, the turns below with a column per agent, or one agent's turns only | One column |
+| **Ledger** | A numbered log, one line per turn until it is opened | One column |
+
+They share one document (`index.html`), one controller and every check in it. A design is one stylesheet,
+`design-side-by-side.css`, `design-native.css` or `design-ledger.css`, on top of the shared `rooms.css`, so it can change how something looks
+but not what the page does. `design.js` applies the choice before the page is first drawn. The choice is per browser: the
+page keeps the design's name in `localStorage` under `poe.design` and stores nothing else, no room, brief or message. An
+unknown name counts as the default. To remove a design, delete its stylesheet, its `link` and `option` in `index.html`, its
+name in `design.js`, and its lines in `RoomsEndpoints.cs`, `demo.mjs`, the tests and the `rooms-browser` job of
+`native-windows.yml`.
 
 ## When it is active
 
@@ -14,7 +35,7 @@ On load the page asks `GET /api/v2/collaboration/availability`. That is the A01 
 
 | Answer | Dashboard |
 |---|---|
-| 404 (feature off: route not mapped) | The v1 Rooms controller runs in the shared layout, with History in the rail and the final synthesis above the conversation. |
+| 404 (feature off: route not mapped) | The v1 Rooms controller runs in the shared layout, with its rooms listed on the left (below on a phone) and the final synthesis above the conversation. |
 | A valid availability answer | The alpha controller takes over the Collaborate panel. The v1 workspace summary, budget fields and activity list are hidden. |
 | 401, 403, 503, transport loss or a malformed answer | Nothing protected is shown. The page keeps asking every 3 s, and v1 controls are parked until the host answers. |
 
@@ -32,21 +53,27 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
 
 ## Operator workflow
 
-1. **Agents on this host.** Each agent is listed with its model and **Ready** or **Unavailable**. If it cannot take a
+1. **Agents on this host.** The form lists each agent with its model. If one cannot take a
    seat, fixed guidance text says why, chosen by the host's reason code. Without a reason code, the signals that block it
    are listed (enrolment, eligibility, authorization, quota). Enrolment and sign-in happen outside the browser (see the
    alpha onboarding guide). The page has no credential field and shows no token.
-2. **New room.** Name, mode (only the modes the host reports), brief, 2–3 participants with roles, and a deadline of
-   1–60 minutes after start. A seat can be ticked only if the host reports it `selectable` **and** it is enrolled,
+2. **New room.** Brief, 2–3 agents with roles, an optional name, the mode if the host reports more than one, and a time
+   limit of 1–60 minutes after start. A seat can be ticked only if the host reports it `selectable` **and** it is enrolled,
    eligible, authorized and has quota available. This is checked again at submit against the latest catalog. The
    browser never sends an ineligible seat.
-3. **Draft.** The brief can be edited (`editBrief` → `/edit-brief`). Only the controls in `allowedActions` are
-   shown. Start is absent while another room is active.
-4. **Running.** Independent assessments, peer questions and replies, and the synthesis appear in sequence order. Each
-   is attributed to role and seat name. The prompts the host writes to open each reply are left out of the count and
-   shown, marked "Poe", only on request. The operator steers with a message to the room.
-5. **Pause / Resume / Cancel** as allowed. A paused, failed or cancelled room shows its reason, for example "the host
-   stopped; check the transcript before resuming". So does a room that ended at its deadline or budget. A seat on a usage hold is named. Resume is not offered while a seat
+3. **Draft.** The room shows its plan: every turn, in order, as **Not written yet**. The brief can be edited (`editBrief` → `/edit-brief`). Only the controls in `allowedActions` are
+   shown. Start is absent while another room is active, and the page names that room. Start with an unsaved change to the brief
+   asks for it to be saved or discarded first.
+4. **Running.** The turns stand under **First views**, **Replies** and the answer, in the order of the host's plan
+   (`turns` in the room view). The page says which turn is being written, by whom and for how long; the text arrives when
+   the turn ends. Each turn is attributed to role and seat name. The prompts the host writes to open each reply are left out of the count and
+   shown, marked "Poe", only on request. A note to all agents (`steer`) stands with the turns it came after. Agents read it at the
+   start of a turn, so the note box closes when the last turn starts, unless a note is being written in it.
+5. **Pause / Resume / Cancel room** as allowed. A room that the host paused or ended shows the reason, for example "the host
+   stopped; check the transcript before resuming". So does a room that ended at its deadline or budget, and one that
+   finished without an answer because a turn failed. The operator's own pause or cancel needs no explanation. A paused room that
+   can only be cancelled is **Stopped**, not Paused: one whose turn ended without an answer, which includes a pause that reached
+   the turn too late, and one whose time limit ran out. The page says which, and takes no note for it. A seat on a usage hold is named. Resume is not offered while a seat
    is not ready, and there is no paid fallback.
    After a non-success turn settlement (`peer.turnUnknown`, `engine.recoveredUnknown`, `peer.usageLimited`,
    `peer.authRequired`, `provider.failure`, and the other policy or outcome refusals), the dashboard offers **only
@@ -54,18 +81,17 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
    If a turn was refused, a second line gives the host's reason code as a neutral label.
    After `peer.usageLimited` or `peer.authRequired`, that room's seats stay unselectable for the rest of the page
    session, even if `/agents` still reports them available. Any agent `reason` code also blocks selection.
-6. **Outcome.** The synthesis and any disagreements appear above the conversation, once: the synthesis turn in the
-   conversation points to them. Each disagreement names the participant who raised it. A room with a synthesis opens with
-   its conversation folded. One that ended without a synthesis opens with its conversation showing. A closed room hides
-   the steering box.
-7. **History.** The rail lists retained rooms, most recently updated first. After a host restart, a running room comes
+6. **Outcome.** The answer and the points still open appear above the conversation, once, with **Copy answer**. Each open
+   point names the participant who raised it. Points can be open before there is an answer. A closed room has no note box, and offers **Same brief again**, which fills
+   the form for a new room and sends nothing.
+7. **All rooms.** The start page lists retained rooms, most recently updated first. After a host restart, a running room comes
    back paused, or completed if it was over. Selecting it reopens its brief, transcript and outcome.
 
-8. **Account holds.** Below the agents, the overview lists each enrolled native seat account and lets the owner release
-   a verified usage or sign-in hold. See [Account holds](#account-holds).
+8. **Account holds.** The start page lists each enrolled native seat account and lets the owner release
+   a verified usage or sign-in hold. The list is folded while no account is held. See [Account holds](#account-holds).
 
 **Practice or real.** The page calls the host's `synthetic` agents *practice agents* and its `native` agents *real agents*.
-The overview states which the host has and, when real agents are off, the host's reason. An open room says it once, beside
+The start page states which the host has and, when real agents are off, the host's reason. An open room says it once, beside
 its title: `Practice agents`, `Real agents` or `Practice and real agents`. A `mixed` host also names the kind on every
 agent and in the room list, and a room that seats both kinds names it on every agent's message. The list names it as well
 when the host has kept rooms from before it changed from one kind to the other.
@@ -73,10 +99,12 @@ when the host has kept rooms from before it changed from one kind to the other.
 **Tabs.** Engineering, Live, Memory and Connect have a tab only when the host has switched them on. With Collaborate
 alone there is no tab bar. A `#surface=` link to one that is off still opens it and says why it is off.
 
-**On a phone** (up to 46rem wide) an open room starts with its title. The room list is one step back, under **Room
-overview**. The brief, agents and time limit are folded once the discussion has started. Controls are at least 44 pixels
-high. A room opened from the list by keyboard takes the focus to its title. The older v1 page folds its participants,
-budget and activity the same way.
+**An open room** starts with its title. The room list is one step back, under **All rooms**. The brief stays on show, cut to a
+few lines with **Show in full** when it is long. The time limit and the token usage are folded under **Time and usage**.
+
+**Keyboard.** A room that was just created, or opened from the list by keyboard, takes the focus to its title. After a command
+the focus is back on the control that sent it, or on the title if that control is gone. A turn that arrives does not take it
+away. On a phone (up to 46rem wide) controls are at least 44 pixels high.
 
 ## Account holds
 
@@ -84,9 +112,9 @@ A settled usage limit or sign-in failure holds that seat's account in every room
 ([procedure](alpha-room-recovery.md#release-a-usage-or-sign-in-hold), #176/#199). The dashboard shows the host's list
 and sends the owner's release. The host decides what can be released and checks every guard again on release.
 
-- **Where.** The **Account holds** section of the overview. A room that stopped on `peer.usageLimited` or
-  `peer.authRequired` shows **Review account holds**, which opens the overview with focus on that room's account.
-  The list is read in the same validate-then-render cycle as the rest of the overview. It is also read while such a
+- **Where.** The **Account holds** section of the start page. A room that stopped on `peer.usageLimited` or
+  `peer.authRequired` shows **Review account holds**, which opens the start page with focus on that room's account.
+  The list is read in the same validate-then-render cycle as the rest of the page. It is also read while such a
   stopped room is open.
 - **Per account.** The provider, the seat's availability and its A02 seat record, and the agents on the account. The
   account key, which holds the Windows account's SID (`codex-S-1-5-21-…`), is folded under **Account ID**. Each current hold shows its reason, its room and event, the seat and when it began.
@@ -139,18 +167,22 @@ and sends the owner's release. The host decides what can be released and checks 
   page withheld is not applied or announced; the next validated cycle shows what the host recorded.
 - **Consistency checks.** Several mismatches count as malformed answers (account holds add their own, above): a synthetic host listing a native agent (or
   the reverse), a room whose execution disagrees with its seats' catalog entries, a message or disagreement attributed
-  to a non-seat, a steer with an author, or an answer without one.
+  to a non-seat, a steer with an author, an answer without one, or a list of turns that is missing, out of order, names
+  a non-seat or has two turns running.
 - **Withhold on failure.** On 401, 403, 503, transport loss, a malformed answer, or a command receipt whose revision
   does not pass the revision it was sent against, the page clears and forgets every room title, brief, message,
   catalog entry and outcome it received from the host. It keeps the selected room id so a later valid answer reloads
-  that room from `after=0`. If the feature disappears under a running alpha page (404), the page withholds everything
-  and does not fall back to v1.
+  that room from `after=0`. If the feature disappears under a running alpha page (404), the page withholds everything,
+  does not fall back to v1, and shows the rooms again once the host offers them. The answer to a command that arrives after
+  the page withheld is not shown either.
 - **Idempotency.** A request's UUID key and its exact data stay together until a definite answer arrives. After an
   ambiguous outcome (transport loss, `unavailable`, malformed reply), a retry resends the same body. A changed command
   or a new revision gets a new key. A second submission while a request is pending is ignored.
 - **409.** On `staleVersion`, `conflict` or `invalidState`, the page refreshes and shows "The room changed. Review the
   refreshed room before acting again." It never retries on its own. `hostBusy`, `denied` (with the key/token hint for
-  title, brief and steer text) and `tooLarge` get fixed messages.
+  title, brief and steer text) and `tooLarge` get fixed messages. The page checks the length of a text itself, so `tooLarge` means
+  that a count is used up: 32 rooms on the host, 32 notes and brief changes in a room, or its pauses and resumes. What is wrong
+  with a note is said beside the note box, or at the top of the page when the room no longer takes notes and the box is gone.
 
 A running room's revision advances with every turn, so a command sent against the last 3-second view can meet 409
 while turns are quick. The operator then acts again on the refreshed view.
@@ -161,6 +193,7 @@ while turns are quick. The operator then acts again on the refreshed view.
 node --test tests/Poe.Collaboration.Web.Tests/rooms.test.mjs tests/Poe.Collaboration.Web.Tests/workspace.test.mjs   # includes alpha.test.mjs
 dotnet run --project tests/Poe.Collaboration.Web.Tests -c Release                                                   # asset serving
 node tests/Poe.Collaboration.Web.Tests/alpha-browser.cjs        # Chromium + installed Playwright, mock A01 and #199 holds; ALPHA_SHOTS=<dir> saves screenshots
+# ALPHA_ONLY=rooms|designs|holds runs one part; POE_DESIGN=native|ledger runs the rooms and holds in that design
 dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --alpha-holds      # real hold route, contract sample
 node tests/Poe.Collaboration.Web.Tests/browser.cjs              # v1 regression
 node tests/Poe.Collaboration.Web.Tests/workspace-browser.mjs    # C24 regression
@@ -174,8 +207,8 @@ ALPHA_PHASE=reopen ... node tests/Poe.Collaboration.Web.Tests/alpha-host-browser
 ```
 
 Set `CHROMIUM_EXECUTABLE` if Chrome is not found, and `NODE_PATH` to the folder that holds Playwright. On every pull request
-the `rooms-browser` job in `native-windows.yml` runs the four fixture suites and the real-host suite on Ubuntu with the
-runner's Chrome.
+the `rooms-browser` job in `native-windows.yml` runs the four fixture suites, the room suite again in the other two designs,
+and the real-host suite on Ubuntu with the runner's Chrome.
 
 `--alpha-serve` is test code, not part of the product. It starts the real host on a free loopback port with synthetic agents,
 new certificates and a private temporary folder, and deletes that folder when it stops. Without a suite it prints the address

@@ -6,7 +6,7 @@ import { ApiError } from '../../src/Poe.Collaboration.Web/wwwroot/api.mjs';
 import {
   AlphaAttempts, AlphaFeed, BLOCKED_TEXT, HOLDS_PATH, PROVIDER_TEXT, REASON_TEXT, RELEASE_ERROR_TEXT, RELEASE_PATH, actionsOf, alphaPrefix, alphaRequest, alphaRoomPath,
   canSelect, commandPath, fixed, parseAccount, parseAccountHolds, parseMessage, parseReleaseReceipt, parseRoom, parseRoomList, parseStatus, releaseRequest,
-  releasedRooms
+  releasedRooms, stateText, titleFrom
 } from '../../src/Poe.Collaboration.Web/wwwroot/alpha.mjs';
 import { AGENTS, SIDS, alphaPath, alphaService, nativeCatalog, newStore, seatAccount, syntheticCatalog } from './alpha-fake.mjs';
 import { readFileSync } from 'node:fs';
@@ -18,7 +18,12 @@ const availability = () => ({ mode: 'synthetic', native: { state: 'disabled', re
 function room() {
   return { id: ROOM, title: 'T', mode: 'roundtable', execution: 'synthetic', state: 'running', reason: null, allowedActions: ['steer', 'pause', 'cancel'],
     brief: 'B', deadlineUtc: '2026-12-12T11:00:00Z', revision: 4, participants: [{ agentId: AGENTS.a, role: 'A' }, { agentId: AGENTS.b, role: 'B' }],
-    synthesis: null, disagreements: [{ agentId: AGENTS.b, text: 'x' }], updatedAtUtc: '2026-12-12T10:01:00Z' };
+    synthesis: null, disagreements: [{ agentId: AGENTS.b, text: 'x' }], updatedAtUtc: '2026-12-12T10:01:00Z',
+    turns: [turn(1, 'assessment', AGENTS.a, null, 'done'), turn(2, 'assessment', AGENTS.b, null, 'running'), turn(3, 'peerReply', AGENTS.a, AGENTS.b),
+      turn(4, 'peerReply', AGENTS.b, AGENTS.a), turn(5, 'synthesis', AGENTS.a)] };
+}
+function turn(number, kind, agentId, toAgentId = null, state = 'waiting') {
+  return { number, kind, agentId, toAgentId, state, startedUtc: state === 'waiting' ? null : '2026-12-12T10:00:00Z' };
 }
 const message = (sequence, extra = {}) => ({ sequence, kind: 'assessment', agentId: AGENTS.a, toAgentId: null, text: 'hi', atUtc: '2026-12-12T10:00:00Z', ...extra });
 
@@ -67,6 +72,14 @@ test('room: invariants that stop a mislabelled, misattributed or impossible room
     r => { delete r.updatedAtUtc; }, r => { r.mode = 'Round Table'; }, r => { r.refusal = 'The note says no.'; }
   ];
   for (const change of breaks) { const r = room(); change(r); invalid(() => parseRoom(r, ROOM, syntheticCatalog())); }
+  // The plan: numbered in order, one turn of a kind to a seat, at most one running, and a reply names another seat.
+  for (const change of [t => { t[1].number = 3; }, t => { t[0].kind = 'peerRequest'; }, t => { t[0].agentId = AGENTS.c; }, t => { t[0].state = 'writing'; },
+    t => { t[1].startedUtc = null; }, t => { t[1].startedUtc = 'soon'; }, t => { t[0].state = 'running'; }, t => { t[2].toAgentId = null; }, t => { t[2].toAgentId = AGENTS.a; },
+    t => { t[2].toAgentId = AGENTS.c; }, t => { t[0].toAgentId = AGENTS.b; }, t => { t[3].agentId = AGENTS.a; t[3].toAgentId = AGENTS.b; }, t => { t[0] = null; }]) {
+    const r = room(); change(r.turns); invalid(() => parseRoom(r, ROOM));
+  }
+  for (const turns of [undefined, null, {}, Array.from({ length: 17 }, (_, i) => turn(i + 1, 'assessment', AGENTS.a))]) { const r = room(); r.turns = turns; invalid(() => parseRoom(r, ROOM)); }
+  const unplanned = room(); unplanned.turns = []; parseRoom(unplanned, ROOM);
   const refused = room(); refused.refusal = 'policy.budget_exhausted'; parseRoom(refused, ROOM);
   const done = room(); done.state = 'completed'; done.allowedActions = []; parseRoom(done, ROOM);
   const draft = room(); draft.state = 'draft'; draft.deadlineUtc = null; draft.brief = ''; parseRoom(draft, ROOM);
@@ -181,8 +194,32 @@ test('mock A01 routes: shapes parse, replay, conflict, stale revision, blocked s
   for (let i = 0; i < 6; i++) parseRoom(await json(await call('GET', '/rooms/' + key)), key, status.agents);
   const feed = new AlphaFeed();
   const transcript = await feed.read('/rooms/' + key + '/messages', started, async path => json(await call('GET', path)));
-  assert.deepEqual(transcript.rows.map(m => m.kind), ['assessment', 'assessment', 'peerRequest', 'peerReply', 'synthesis']);
+  assert.deepEqual(transcript.rows.map(m => m.kind), ['assessment', 'assessment', 'peerRequest', 'peerReply', 'peerRequest', 'peerReply', 'synthesis']);
   assert.equal((await handle(new Request(origin + alphaPath + '/availability'), false)).status, 401);
+});
+
+test('a room without a name takes the first sentence of its brief, cut at a word', () => {
+  for (const [brief, title] of [
+    ['Release on Friday? We are on call.', 'Release on Friday?'], ['Compare both options. Then choose.', 'Compare both options'], ['  Two lines\r\nof brief', 'Two lines'],
+    ['Move to Hibernate 6.6 now', 'Move to Hibernate 6.6 now'], ['word '.repeat(40), 'word '.repeat(15) + 'word…'], ['x'.repeat(200), 'x'.repeat(80) + '…'],
+    ['x'.repeat(79) + '😀'.repeat(5), 'x'.repeat(79) + '…'],
+    ['1. Compare Postgres and SQLite\n2. Choose one', 'Compare Postgres and SQLite'], ['- Compare both. Then choose.', 'Compare both'],
+    ['Dr. Smith asks for a plan. Write it.', 'Dr. Smith asks for a plan'], ['Approve e.g. option A or B', 'Approve e.g. option A or B'], ['We compared... what now', 'We compared... what now'],
+    ['Compare Postgres vs. MySQL for the audit log. Then choose.', 'Compare Postgres vs. MySQL for the audit log'], ['Approve change request No. 5 before Friday?', 'Approve change request No. 5 before Friday?'],
+    ['We have approx. 140 queries. Move them?', 'We have approx. 140 queries']]) assert.equal(titleFrom(brief), title);
+  assert.ok(new TextEncoder().encode(titleFrom('漢'.repeat(500))).length <= 256);
+});
+
+test('a room that cannot go on is stopped, not paused', () => {
+  const r = room(); r.state = 'paused'; r.allowedActions = ['steer', 'cancel', 'resume'];
+  r.reason = 'peer.usageLimited'; assert.equal(stateText(r), 'Stopped');
+  r.reason = 'peer.operator'; assert.equal(stateText(r), 'Paused');
+  // The pause reached a turn too late: the host keeps its reason and offers nothing but to cancel.
+  r.allowedActions = ['cancel']; assert.equal(stateText(r), 'Stopped'); assert.deepEqual(actionsOf(r), ['cancel']);
+  // Past its time limit a paused room takes notes that no turn will read. Before it, only a seat is missing.
+  r.allowedActions = ['steer', 'cancel']; assert.equal(stateText(r), 'Stopped'); assert.deepEqual(actionsOf(r), ['cancel']);
+  r.deadlineUtc = '2126-12-12T11:00:00Z'; assert.equal(stateText(r), 'Paused'); assert.deepEqual(actionsOf(r), ['steer', 'cancel']);
+  r.state = 'completed'; assert.equal(stateText(r), 'Finished');
 });
 
 test('a room paused by a non-success settlement offers only cancel, whatever the host lists', () => {

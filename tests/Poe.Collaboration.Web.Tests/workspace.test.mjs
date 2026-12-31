@@ -21,7 +21,8 @@ import {
 import { fakeRoomService } from './fake.mjs';
 
 test('all C24 web assets have no external URLs, HTML interpreters, eval, or inline handlers', async () => {
-  for (const file of ['rooms.js', 'api.mjs', 'index.html', 'rooms.css', 'workspace.mjs', 'surfaces.mjs']) {
+  for (const file of ['rooms.js', 'api.mjs', 'index.html', 'rooms.css', 'workspace.mjs', 'surfaces.mjs', 'alpha.mjs', 'alpha-ui.mjs', 'design.js',
+    'design-side-by-side.css', 'design-native.css', 'design-ledger.css']) {
     const source = await readFile(new URL('../../src/Poe.Collaboration.Web/wwwroot/' + file, import.meta.url), 'utf8');
     assert.doesNotMatch(source, /https?:\/\/|\.innerHTML|insertAdjacentHTML|document\.write|\beval\s*\(|<[^>]+\son\w+=/i, `forbidden pattern in ${file}`);
   }

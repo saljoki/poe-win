@@ -342,6 +342,13 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
     static PeerSchedule? Schedule(AlphaRoomCreate room, PeerState state) =>
         RoundtableSchedule.NextPeerWork(Spec(room), state);
 
+    // A stored room that the schedule cannot read has no plan. It must not keep the operator from seeing the rooms.
+    internal static ImmutableArray<RoundtableSchedule.PlannedTurn> Plan(AlphaRoomCreate room)
+    {
+        try { return RoundtableSchedule.Plan(Spec(room)); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return []; }
+    }
+
     async Task<PeerOutcome> RunAsync(Guid agentId, PeerWork work, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
