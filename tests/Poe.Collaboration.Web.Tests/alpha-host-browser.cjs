@@ -24,14 +24,16 @@ if (!host || !process.env.ALPHA_CLIENT_PFX || !stateFile) { console.error('Set A
   const shot = async name => { if (shots) await page.screenshot({ path: path.join(shots, name + '.png'), fullPage: true }); };
   const state = s => page.locator('#room-state').getByText(s, { exact: true }).waitFor({ timeout: 90000 });
   // A running room's revision advances with every turn, so a command can meet 409 staleVersion; the dashboard then
-  // refreshes and asks the operator to act again. This helper is that operator: it acts again after the prompt.
+  // refreshes and asks the operator to act again. This helper is that operator: it acts again after the prompt, which stands
+  // beside the note box for a note and at the top of the page for a button.
   let conflicts = 0;
   async function act(click, done) {
     for (let i = 0; i < 8; i++) {
-      await page.locator('#notice').evaluate(n => { n.textContent = ''; n.hidden = true; });
+      await page.evaluate(() => { const n = document.getElementById('notice'); n.textContent = ''; n.hidden = true;
+        document.getElementById('compose-error').textContent = ''; });
       await click();
       const outcome = await Promise.race([done().then(() => 'done'),
-        page.locator('#notice').getByText('The room changed.', { exact: false }).waitFor({ timeout: 90000 }).then(() => 'conflict')]);
+        page.locator('#notice,#compose-error').getByText('The room changed.', { exact: false }).waitFor({ timeout: 90000 }).then(() => 'conflict')]);
       if (outcome === 'done') return;
       conflicts++; await page.waitForTimeout(3500);
     }

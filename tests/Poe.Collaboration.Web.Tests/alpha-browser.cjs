@@ -745,6 +745,12 @@ const design = process.env.POE_DESIGN;
       assert.ok(await page.locator('#notice').isHidden(), 'said once');
       assert.equal(await note.inputValue(), 'One note too many');
       await idle(page);
+      // Refused because the last turn has begun: the box says so in place of "The room changed".
+      for (let i = 0; i < 4 && !(await page.locator('#count').textContent()).startsWith('3 of 5'); i++) await tick(page);
+      await page.route('**/rooms/*/steer', route => route.fulfill({ status: 409, json: { schemaVersion: 1, data: { code: 'staleVersion', message: 'x' } } }), { times: 1 });
+      await send.click();
+      await page.locator('#compose-state').getByText('The last turn is being written, so no agent will read a note.').waitFor();
+      assert.equal(await page.locator('#compose-error').textContent(), '');
       await note.focus();
       for (let i = 0; i < 4 && (await page.locator('#now-text').textContent()) !== 'Planner is writing the answer'; i++) await tick(page);
       assert.equal(await page.locator('#now-text').textContent(), 'Planner is writing the answer');
@@ -756,9 +762,33 @@ const design = process.env.POE_DESIGN;
       await tick(page);
       await page.locator('#room-state').getByText('Finished').waitFor();
       assert.equal(await focused(page), 'room-title');
-      assert.equal(posts.filter(p => p.url.endsWith('/steer')).length, 1);
+      assert.equal(posts.filter(p => p.url.endsWith('/steer')).length, 2);
       await close();
-      pass('a note that comes too late is kept, refused notes say so beside the box');
+    }
+    // The room is cancelled in another window while a note is written: the box goes, and the page still says that the note was not sent.
+    {
+      const { page, close } = await open(1280);
+      await createRoom(page, { title: 'Cancelled elsewhere', brief: 'Two windows.', seats: two });
+      await start(page).click();
+      await tick(page);
+      await page.getByRole('button', { name: 'Pause' }).click();
+      await page.getByRole('button', { name: 'Resume' }).waitFor();
+      await idle(page);
+      await page.getByRole('textbox', { name: 'Note to all agents' }).fill('Important fact');
+      assert.equal(await page.evaluate(async () => {
+        const url = '/api/v2/collaboration/rooms/' + location.hash.slice(1), room = (await (await fetch(url)).json()).data;
+        return (await fetch(url + '/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Poe-Operator': '1' },
+          body: JSON.stringify({ schemaVersion: 1, data: { idempotencyKey: crypto.randomUUID(), expectedRevision: room.revision } }) })).status;
+      }), 200);
+      await page.getByRole('button', { name: 'Send note' }).click();
+      await page.locator('#room-state').getByText('Cancelled').waitFor();
+      assert.ok(await page.locator('#compose').isHidden());
+      assert.equal(await page.locator('#notice').textContent(), 'The room changed. Your note was not sent.');
+      assert.ok(await page.locator('#notice').isVisible());
+      await tick(page);
+      assert.ok(await page.locator('#notice').isVisible(), 'a poll leaves it');
+      await close();
+      pass('a note that comes too late is kept, and a refused note says so beside the box or, when the box closes, at the top');
     }
 
     // 4c-5. A poll between pressing and releasing a button does not swallow the click, and Start does not drop an unsaved brief.
@@ -1018,6 +1048,10 @@ const design = process.env.POE_DESIGN;
       assert.equal(new URL(page.url()).hash, '#surface=engineering');
       await skip();
       assert.ok(await page.locator('#panel-engineering').evaluate(n => n.checkVisibility() && n.contains(document.activeElement)));
+      // A surface may keep a hidden heading before the one on show, as Memory does once it is on.
+      await page.locator('#panel-engineering').evaluate(n => { const h = document.createElement('h2'); h.textContent = 'Hidden'; h.hidden = true; n.prepend(h); });
+      await skip();
+      assert.ok(await page.evaluate(() => /^H[1-3]$/.test(document.activeElement.tagName) && document.activeElement.checkVisibility()));
       await close();
       pass('the skip link and polls leave the address alone');
     }
@@ -1060,9 +1094,19 @@ const design = process.env.POE_DESIGN;
       const roomLink = page.locator('#room-list .room-link');
       await roomLink.focus();
       await roomLink.evaluate(el => { window.focusedBeforePoll = el; });
+      // The list is built again only when something in it changed, so the host's answer is changed here.
+      const listed = url => /\/rooms$/.test(url.pathname);
+      await page.route(listed, async route => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const r = await route.fetch(), b = await r.json();
+        for (const room of b.data) room.title = 'Renamed on the host';
+        await route.fulfill({ response: r, json: b });
+      });
       await tick(page);
-      await page.waitForFunction(() => !window.focusedBeforePoll.isConnected);
-      assert.ok(await roomLink.evaluate(el => el === document.activeElement));
+      await roomLink.getByText('Renamed on the host').waitFor();
+      assert.ok(await page.evaluate(() => !window.focusedBeforePoll.isConnected));
+      assert.ok(await roomLink.evaluate(el => el === document.activeElement), 'the keyboard goes on from the new link');
+      await page.unroute(listed);
       await page.keyboard.press('Enter');
       assert.equal(await page.evaluate(() => document.activeElement.id), 'room-title');
       await page.getByRole('button', { name: 'New room' }).focus(); await page.keyboard.press('Enter');

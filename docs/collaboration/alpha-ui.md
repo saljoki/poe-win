@@ -182,7 +182,7 @@ and sends the owner's release. The host decides what can be released and checks 
   refreshed room before acting again." It never retries on its own. `hostBusy`, `denied` (with the key/token hint for
   title, brief and steer text) and `tooLarge` get fixed messages. The page checks the length of a text itself, so `tooLarge` means
   that a count is used up: 32 rooms on the host, 32 notes and brief changes in a room, or its pauses and resumes. What is wrong
-  with a note is said beside the note box.
+  with a note is said beside the note box, or at the top of the page when the room no longer takes notes and the box is gone.
 
 A running room's revision advances with every turn, so a command sent against the last 3-second view can meet 409
 while turns are quick. The operator then acts again on the refreshed view.

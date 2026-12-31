@@ -607,6 +607,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     controls.dataset.roomId = room.id;
     // The box closes once no turn is left to read a note, but not under one that is being written.
     el('compose').dataset.closed = String(!actions.includes('steer') || !heard(room) && !el('message').value.trim() && !el('compose').contains(held));
+    keepRefusal(room);
 
     prose(el('brief-text'), room.brief || 'No brief yet.'); measureBrief();
     el('edit-brief').hidden = !actions.includes('editBrief') || !el('brief-form').hidden;
@@ -656,6 +657,14 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   }
   // Agents read a note at the start of a turn, so it needs one that still waits. A room without a readable plan may have one.
   const heard = room => !room.turns.length || room.turns.some(t => t.state === 'waiting');
+  // A refusal stands beside the note box. When the box closes it goes to the top of the page, and once no agent will read a note the
+  // box says that instead.
+  function keepRefusal(room) {
+    const error = el('compose-error'), closed = el('compose').dataset.closed === 'true';
+    if (!error.textContent || !closed && heard(room)) return;
+    error.textContent = '';
+    if (closed) notice('The room changed. Your note was not sent.');
+  }
   function act(action) {
     const room = selected?.room, edit = el('brief-edit');
     if (!room) return;
@@ -764,7 +773,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       const message = error.code === 'tooLarge' ? full(path, room)
         : ['staleVersion', 'conflict', 'invalidState'].includes(error.code) ? 'The room changed. Review the refreshed room before acting again.'
         : error.message;
-      if (form) { notice(''); form.textContent = message; } else notice(message);
+      if (form && view === selected) { notice(''); form.textContent = message; if (view?.room) keepRefusal(view.room); } else notice(message);
       if (['staleVersion', 'conflict', 'invalidState', 'hostBusy'].includes(error.code)) void refresh();
       return false;
     } finally { pending = false; toggle(); regain(used); }
