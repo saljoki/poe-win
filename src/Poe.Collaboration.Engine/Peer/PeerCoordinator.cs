@@ -328,6 +328,10 @@ public sealed class PeerCoordinator
             catch (ContractException) { return (Stopped(TurnStatus.Failed, PeerReasons.InvalidOutcome), false); }
             if (outcome.Status == TurnStatus.Success && (Sensitive(outcome.Answer!) || outcome.Disagreements.Any(Sensitive)))
                 return (Stopped(TurnStatus.Failed, PeerReasons.Sensitive), false);
+            // The timers of a host and its provider can fire a little before the clock reaches their time. A turn that they stopped just
+            // before the room's deadline ends with the room, so wait for the deadline. An operator's command or a host stop ends the wait.
+            if (schedule is not null && outcome.Status is TurnStatus.TimedOut or TurnStatus.Cancelled && work.DeadlineUtc - clock.GetUtcNow() < TimerSlack)
+                await Task.Delay(Timeout.InfiniteTimeSpan, linked.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             return (outcome with { Diagnostic = Evidence(outcome.Diagnostic) }, false);
         }
         // An operator pause/cancel or a host stop interrupts the turn; the adapter confirmed the stop by letting our own
@@ -342,7 +346,7 @@ public sealed class PeerCoordinator
         // screen. A ContractException there (an unavailable screen) is the coordinator's fault, not the agent's, and is
         // rethrown; the claim it leaves is recovered as Unknown on the next step. Any other policy fault fails the turn.
         catch (ContractException) { throw; }
-        catch (Exception e) when (e is not OutOfMemoryException) { return (Stopped(TurnStatus.Failed, PeerReasons.ProviderFailure), false); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return (Stopped(TurnStatus.Failed, PeerReasons.CheckFailed), false); }
         finally { await disarm.CancelAsync(); await armed; }
     }
 
@@ -381,7 +385,7 @@ public sealed class PeerCoordinator
         try { outcome.Validate(); return true; } catch (ContractException) { return false; }
     }
 
-    static readonly TimeSpan MaxTimerWait = TimeSpan.FromMilliseconds(int.MaxValue - 1);
+    static readonly TimeSpan MaxTimerWait = TimeSpan.FromMilliseconds(int.MaxValue - 1), TimerSlack = TimeSpan.FromSeconds(1);
 
     async Task<bool> Settle(Settlement pending)
     {

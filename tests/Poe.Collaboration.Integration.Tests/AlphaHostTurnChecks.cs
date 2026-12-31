@@ -23,7 +23,7 @@ internal static partial class AlphaHostChecks
         await CheckTurnsToTheEndAsync(server, peer, TwoSeatPlan);
         await CheckTurnsToTheEndAsync(server, peer, ThreeSeatPlan);
         foreach (var status in new[] { TurnStatus.UsageLimited, TurnStatus.AuthRequired, TurnStatus.Unknown, TurnStatus.Denied,
-            TurnStatus.Failed, TurnStatus.TimedOut })
+            TurnStatus.Failed, TurnStatus.TimedOut, TurnStatus.Cancelled })
             await CheckStoppedTurnAsync(server, peer, status);
         await CheckReturnedTurnAsync(server, peer);
         await CheckCancelledTurnAsync(server, peer);
@@ -189,7 +189,7 @@ internal static partial class AlphaHostChecks
             TurnStatus.UsageLimited => "peer.usageLimited", TurnStatus.AuthRequired => "peer.authRequired", TurnStatus.Unknown => "peer.turnUnknown",
             TurnStatus.Denied => "peer.dispatchDenied", TurnStatus.TimedOut => "peer.timedOut", _ => "peer.turnFailed"
         };
-        string? refusal = status == TurnStatus.Denied ? "fixture.stop" : null, failure = status is TurnStatus.Failed or TurnStatus.TimedOut ? "fixture.stop" : null;
+        string? refusal = status == TurnStatus.Denied ? "fixture.stop" : null, failure = status is TurnStatus.Failed or TurnStatus.TimedOut or TurnStatus.Cancelled ? "fixture.stop" : null;
         async Task StoppedAsync(string when)
         {
             var view = await bench.ViewAsync();
@@ -222,6 +222,7 @@ internal static partial class AlphaHostChecks
         await step.WaitAsync(StopBound);
         bench.Returned(1);
         await bench.ExpectAsync("a confirmed stop returns the turn to the queue", "done");
+        Check((await bench.ViewAsync()).GetProperty("failure").ValueKind == JsonValueKind.Null, "alpha turns: a turn that the operator interrupted did not fail");
         await bench.OpenAsync();
         await bench.ExpectAsync("a returned turn still waits after a host restart", "done");
         await bench.CommandAsync("resume");

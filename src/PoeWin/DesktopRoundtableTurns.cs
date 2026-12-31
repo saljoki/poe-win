@@ -169,7 +169,9 @@ internal sealed partial class DesktopRoundtable
         if (result is { Status: TurnStatus.Denied, DiagnosticCode: AttendedSeats.ApprovalStaleCode })
             return await PauseUnlaunchedAsync(work, ct);
         if (result.Status == TurnStatus.Cancelled) ct.ThrowIfCancellationRequested();
-        if ((result.Status is TurnStatus.Success or TurnStatus.Cancelled) && clock.GetUtcNow() >= request.DeadlineUtc)
+        // The seat reports every stop as Cancelled. If only the timer asked for it, the turn ran out of time, even if the clock is not quite there.
+        if (result.Status == TurnStatus.Cancelled && timeout.IsCancellationRequested ||
+            result.Status is TurnStatus.Success or TurnStatus.Cancelled && clock.GetUtcNow() >= request.DeadlineUtc)
             return Stop(TurnStatus.TimedOut, "turn.timed_out");
         return result.Status == TurnStatus.Success
             ? new(result.Status, result.Answer, result.Disagreements, [], result.DiagnosticCode)

@@ -412,8 +412,9 @@ export const REASON_TEXT = {
   // Why a turn failed. A client's usage limit can look like any other error to the host.
   'provider.failure': 'the provider gave an error or no readable answer, which can mean a usage limit',
   'provider.tool_call': 'it tried to use a tool, which this room does not allow',
-  'provider.client_unverified': 'the host could not verify its client or how it signed in',
+  'provider.client_unverified': 'the host could not verify its client, its sign-in or its output',
   'reply.sensitive': 'its answer held what looks like a credential, so the host did not keep it',
+  'engine.checkFailed': 'one of the host\'s own checks failed',
   'engine.invalidOutcome': 'its answer did not have a form that the host accepts',
   stuck: 'A turn did not settle successfully, so this room can only be cancelled.',
   seatHeld: 'A recent room paused on this seat with a usage limit or sign-in problem. It is offered again once the host lists the owner\'s release of that hold.'

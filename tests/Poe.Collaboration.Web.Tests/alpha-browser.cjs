@@ -631,7 +631,7 @@ const design = process.env.POE_DESIGN;
       await tick(page, 3);
       await page.locator('#room-hold').getByText('can only be cancelled', { exact: false }).waitFor();
       assert.equal(await page.locator('#room-hold').textContent(), 'Reviewer (Reviewer fixture)' + said +
-        ' This room can only be cancelled. Its finished turns stay readable. To try again, cancel it and choose Same brief again.' + (held ? ' Usage hold on Reviewer (Reviewer fixture).' : ''));
+        ' This room can only be cancelled. Its finished turns stay readable.' + (held ? ' Usage hold on Reviewer (Reviewer fixture).' : ' To try again, cancel it and choose Same brief again.'));
       assert.deepEqual([await page.locator('#room-state').textContent(), await page.locator('#room-turn').textContent()], ['Stopped', 'at turn 2 of 5.']);
       assert.deepEqual(await page.locator('#actions button').allInnerTexts(), ['Cancel room']);
       assert.ok(await page.locator('#compose').isHidden() && await page.locator('#room-recovery').isHidden());

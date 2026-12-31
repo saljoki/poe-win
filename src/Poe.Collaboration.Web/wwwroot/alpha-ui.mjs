@@ -448,7 +448,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       if (room.refusal) lines.push('Refused because: ' + fixed(REASON_TEXT, room.refusal) + '.');
       if (room.failure && room.reason === 'peer.turnFailed') lines.push('Failed because: ' + fixed(REASON_TEXT, room.failure) + '.');
       lines.push('This room can only be cancelled. Its finished turns stay readable.');
-      if (['peer.turnFailed', 'peer.timedOut'].includes(room.reason)) lines.push('To try again, cancel it and choose Same brief again.');
+      const ready = p => { const a = agentOf(p.agentId); return a && selectable(a); };
+      if (['peer.turnFailed', 'peer.timedOut'].includes(room.reason) && room.participants.every(ready)) lines.push('To try again, cancel it and choose Same brief again.');
       if (room.reason === 'peer.usageLimited') lines.push('Poe never switches to paid usage.');
     }
     // The host runs one room at a time.

@@ -592,6 +592,26 @@ internal static partial class Program
                 finally { dir.Delete(true); }
             }
 
+        // The host's own check broke before the agent was asked. The record must not say that the provider failed.
+        var faulted = FixtureDirectory.Create();
+        try
+        {
+            using var db = new SqliteRoomStore(faulted.FullName);
+            int calls = 0;
+            var service = new AlphaRoomService(db, new BrokenAlpha(), (_, config) => config.Participants.Select(p => new AlphaSeat(p.AgentId, (work, _) =>
+            {
+                calls++;
+                return Task.FromResult(Reply(work));
+            })), _ => false);
+            var input = AlphaInput(2);
+            await AlphaStart(service, input);
+            await service.StepAsync(Operator, input.RoomId, None);
+            var room = await service.GetAsync(Operator, input.RoomId, None);
+            Check(calls == 0 && room.Events[^2] is { Status: TurnStatus.Failed, Reason: PeerReasons.CheckFailed } && room.State is
+                { State: PeerRoomState.Paused, StateReason: PeerReasons.TurnFailed }, "a policy that breaks fails the turn as the host's own fault, and asks no agent");
+        }
+        finally { faulted.Delete(true); }
+
         // The time limit of the room ran out during the turn. The room is over then, as before.
         var clock = new AlphaClock();
         var folder = FixtureDirectory.Create();
@@ -673,6 +693,13 @@ internal static partial class Program
     {
         public Guid AgentId => id;
         public Task<PeerOutcome> RunAsync(PeerWork work, CancellationToken cancellation) => run(work, cancellation);
+    }
+
+    sealed class BrokenAlpha : IPeerPolicy
+    {
+        public ImmutableArray<string> Effective(Guid roomId, Guid agentId) => [];
+        public bool AuthorizeDispatch(Guid roomId, Guid agentId, WorkItem item, ImmutableArray<string> effective) => throw new InvalidOperationException("fixed fixture");
+        public bool AuthorizeDelegation(Guid roomId, Guid delegator, Guid delegatee, ImmutableArray<string> delegated) => false;
     }
 
     sealed class AllowAlpha : IPeerPolicy

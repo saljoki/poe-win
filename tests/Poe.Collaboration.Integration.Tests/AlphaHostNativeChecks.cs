@@ -168,6 +168,8 @@ internal static partial class AlphaHostNativeChecks
             await CheckCleanStopAsync(server, options, activations, interrupt);
             await CheckCleanStopAsync(server, options, activations, interrupt, limited: true);
         }
+        await CheckEarlyTimerAsync(server, options, activations, roomEnds: false);
+        await CheckEarlyTimerAsync(server, options, activations, roomEnds: true);
 
         int uncertainCalls = 0;
         var unknownEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -495,16 +497,51 @@ internal static partial class AlphaHostNativeChecks
         finally { Directory.Delete(data, true); Directory.Delete(directory, true); }
     }
 
+    // A timer can fire a little before the clock reaches its time. The seat then reports that it was cancelled. A turn that ran out of
+    // its own time is recorded as that all the same, and a turn that reached the room's deadline ends the room with it.
+    static async Task CheckEarlyTimerAsync(X509Certificate2 server, RoomsPilot.Options options, IReadOnlyList<SeatActivation> activations, bool roomEnds)
+    {
+        string data = Integration.PrivateDirectory(), directory = Integration.PrivateDirectory();
+        try
+        {
+            foreach (var key in activations.Select(SeatHoldKey.For)) SeatUsageHoldFile.Initialize(directory, key);
+            var clock = new NativeTurnClock();
+            var entered = new TaskCompletionSource<TurnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var fixture = ForBroker(directory, async (_, request, ct) =>
+            {
+                entered.TrySetResult(request);
+                await WaitForCancellationAsync(ct);
+                return new(TurnStatus.Cancelled, null, null, "runtime.cancelled", []);
+            });
+            await using var app = await RoomsPilot.BuildAsync(options, server, data, activations, alphaHooks: new(Clock: clock, NativeFixture: fixture));
+            var (host, owner) = Services(app.Services);
+            var room = await Command(host, owner, await Create(host, owner, Participants(options), deadlineMinutes: roomEnds ? 1 : 60), AlphaRoomCommand.Start);
+            var step = host.Rooms.StepAsync(owner, room.Room.RoomId, default);
+            var request = await entered.Task.WaitAsync(TestBound);
+            await clock.FireEarlyAsync(request.DeadlineUtc, step);
+            await step.WaitAsync(TestBound);
+            await host.Rooms.StepAsync(owner, room.Room.RoomId, default);
+            var ended = await host.Rooms.GetAsync(owner, room.Room.RoomId, default);
+            var settled = ended.Events.Single(e => e.Kind == PeerEventKind.Settled);
+            Check((request.DeadlineUtc == room.Room.Budget.DeadlineUtc) == roomEnds && settled.Status == TurnStatus.TimedOut && (roomEnds
+                ? ended.State is { State: PeerRoomState.Completed, StateReason: PeerReasons.Deadline }
+                : settled.Reason == "turn.timed_out" && ended.State is { State: PeerRoomState.Paused, StateReason: PeerReasons.TimedOut }),
+                $"native timer just before the {(roomEnds ? "room's deadline" : "turn's own limit")}: the turn timed out and the room {(roomEnds ? "ends at its deadline" : "is paused")} ({settled.Status}, {settled.Reason}, {ended.State.State}, {ended.State.StateReason})");
+        }
+        finally { Directory.Delete(data, true); Directory.Delete(directory, true); }
+    }
+
     static async Task WaitForCancellationAsync(CancellationToken ct)
     {
         try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
-    sealed class NativeTurnClock : TimeProvider
+    internal sealed class NativeTurnClock : TimeProvider
     {
         long utcTicks = DateTimeOffset.UtcNow.UtcTicks;
         ITimer? turnTimer;
+        readonly System.Collections.Concurrent.ConcurrentQueue<ITimer> limits = [];
 
         public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref utcTicks), TimeSpan.Zero);
 
@@ -513,10 +550,20 @@ internal static partial class AlphaHostNativeChecks
             var timer = base.CreateTimer(callback, state, dueTime, period);
             if (dueTime == TimeSpan.FromSeconds(RoomLimits.Pilot.TurnTimeoutSeconds))
                 Interlocked.CompareExchange(ref turnTimer, timer, null);
+            if (dueTime >= TimeSpan.FromSeconds(10)) limits.Enqueue(timer);
             return timer;
         }
 
         internal void Advance(TimeSpan by) => Interlocked.Add(ref utcTicks, by.Ticks);
+
+        // Every limit of this turn and its room fires while the clock is still just before this time. Then the clock reaches it.
+        internal async Task FireEarlyAsync(DateTimeOffset deadline, Task turn)
+        {
+            Interlocked.Exchange(ref utcTicks, deadline.AddMilliseconds(-5).UtcTicks);
+            foreach (var timer in limits) timer.Change(TimeSpan.Zero, Timeout.InfiniteTimeSpan);
+            await Task.WhenAny(turn, Task.Delay(300));
+            Interlocked.Exchange(ref utcTicks, deadline.UtcTicks);
+        }
 
         internal void ExpireTurn(DateTimeOffset deadline)
         {

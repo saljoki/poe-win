@@ -71,8 +71,8 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
    start of a turn, so the note box closes when the last turn starts, unless a note is being written in it.
 5. **Pause / Resume / Cancel room** as allowed. A room that the host paused or ended shows the reason, for example "the host
    stopped; check the transcript before resuming". So does a room that ended at its deadline or budget. A turn that
-   failed or ran out of time stops the room: the page says which agent it was, why it failed if the host has a reason, and that
-   the same brief can be tried again after a cancel. The operator's own pause or cancel needs no explanation. A paused room that
+   failed or ran out of time stops the room: the page says which agent it was, why it failed if the host has a reason and, if
+   every agent of the room can still be chosen, that the same brief can be tried again after a cancel. The operator's own pause or cancel needs no explanation. A paused room that
    can only be cancelled is **Stopped**, not Paused: one whose turn ended without an answer, which includes a pause that reached
    the turn too late, and one whose time limit ran out. The page says which, and takes no note for it. A seat on a usage hold is named. Resume is not offered while a seat
    is not ready, and there is no paid fallback.

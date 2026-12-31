@@ -98,9 +98,9 @@ sealed class Fixture(NativeSeatProvider provider, string mode, string parent) : 
         }
         if (mode == "unknown") return new(TurnStatus.Unknown, null, null, "runtime.cleanup_unverified", []);
         // The first reviewer answers, and the second one's turn fails or runs out of time.
-        if (provider == NativeSeatProvider.Codex && mode is "failed" or "tool" or "timeout")
+        if (provider == NativeSeatProvider.Codex && mode is "failed" or "tool" or "unverified" or "timeout")
             return mode == "timeout" ? new(TurnStatus.TimedOut, null, null, "runtime.deadline", [])
-                : new(TurnStatus.Failed, null, null, mode == "tool" ? NativeTranscript.ToolCall : NativeTranscript.Failure, []);
+                : new(TurnStatus.Failed, null, null, mode switch { "tool" => NativeTranscript.ToolCall, "unverified" => NativeTranscript.ClientUnverified, _ => NativeTranscript.Failure }, []);
         var info = new ProcessStartInfo(Environment.ProcessPath!)
         {
             UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true,
