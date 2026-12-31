@@ -289,8 +289,8 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
         string Failure() =>
             settled?.Reason switch
             {
-                // A client's usage limit can look like any other error to Poe.
-                NativeTranscript.Failure => " Its client gave an error or no readable answer, which can mean a usage limit.",
+                // A client's usage limit can look like any other error to Poe, and an answer over the limit has the same code.
+                NativeTranscript.Failure => " Its client gave an error, or no answer that Poe can keep. That can mean a usage limit, or an answer that is too long.",
                 NativeTranscript.ToolCall => " It tried to use a tool, which a review does not allow.",
                 NativeTranscript.ClientUnverified => " Poe could not verify its client, its sign-in or its output.",
                 PeerReasons.CheckFailed => " One of Poe's own checks failed.",

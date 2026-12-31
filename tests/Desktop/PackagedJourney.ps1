@@ -222,7 +222,7 @@ try {
     # A failed turn stops the review, says who failed and why, and keeps the finished turns. It holds no reviewer, so once the
     # review is cancelled another one can start.
     foreach ($case in @(
-        @{ Mode = 'failed'; Reason = "Codex's turn failed, so this review stopped. Its client gave an error or no readable answer, which can mean a usage limit. Finished turns are saved. Only cancel is available." }
+        @{ Mode = 'failed'; Reason = "Codex's turn failed, so this review stopped. Its client gave an error, or no answer that Poe can keep. That can mean a usage limit, or an answer that is too long. Finished turns are saved. Only cancel is available." }
         @{ Mode = 'tool'; Reason = "Codex's turn failed, so this review stopped. It tried to use a tool, which a review does not allow. Finished turns are saved. Only cancel is available." }
         @{ Mode = 'unverified'; Reason = "Codex's turn failed, so this review stopped. Poe could not verify its client, its sign-in or its output. Finished turns are saved. Only cancel is available." }
         @{ Mode = 'timeout'; Reason = 'Codex did not finish in time, so this review stopped. Finished turns are saved. Only cancel is available.' }

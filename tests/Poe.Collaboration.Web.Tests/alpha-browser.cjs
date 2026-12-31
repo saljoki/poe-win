@@ -620,7 +620,7 @@ const design = process.env.POE_DESIGN;
     // 4b-2. A turn that failed or ran out of time stops the room. The page says who, why and how to try again. The agent is not held.
     // Only a client that also reported a limit while it was stopped has a hold, and the page names it.
     for (const [holdReason, failure, said, held] of [
-      ['peer.turnFailed', 'provider.failure', ' failed to write its turn. Failed because: the provider gave an error or no readable answer, which can mean a usage limit.'],
+      ['peer.turnFailed', 'provider.failure', ' failed to write its turn. Failed because: the provider gave an error, or no answer that the host can keep. That can mean a usage limit, or an answer that is too long.'],
       ['peer.turnFailed', 'grok.turn-limit', ' failed to write its turn. Failed because: Grok turn limit.'],
       ['peer.turnFailed', undefined, ' failed to write its turn.'],
       ['peer.timedOut', 'turn.timed_out', ' did not finish its turn in time.'],

@@ -612,24 +612,28 @@ internal static partial class Program
         }
         finally { faulted.Delete(true); }
 
-        // The time limit of the room ran out during the turn. The room is over then, as before.
-        var clock = new AlphaClock();
-        var folder = FixtureDirectory.Create();
-        try
+        // The time limit of the room ran out during the turn. The room is over then, as before. The clock can be far past it while the
+        // turn's timers still wait, because they leave out the time that a computer sleeps. The step must not wait for them.
+        foreach (var status in new[] { TurnStatus.Failed, TurnStatus.TimedOut, TurnStatus.Cancelled })
         {
-            using var db = new SqliteRoomStore(folder.FullName, clock);
-            var service = new AlphaRoomService(db, new AllowAlpha(), (_, config) => config.Participants.Select(p => new AlphaSeat(p.AgentId, (_, _) =>
+            var clock = new AlphaClock();
+            var folder = FixtureDirectory.Create();
+            try
             {
-                clock.Advance(TimeSpan.FromHours(1));
-                return Task.FromResult(new PeerOutcome(TurnStatus.Failed, null, [], [], "fixture.stop"));
-            })), _ => false, clock);
-            var input = AlphaInput(2);
-            await AlphaStart(service, input);
-            await service.StepAsync(Operator, input.RoomId, None);
-            Check(!await service.StepAsync(Operator, input.RoomId, None) && (await service.GetAsync(Operator, input.RoomId, None)).State is
-                { State: PeerRoomState.Completed, StateReason: PeerReasons.Deadline }, "a room whose time ran out during a turn that failed ends at its deadline");
+                using var db = new SqliteRoomStore(folder.FullName, clock);
+                var service = new AlphaRoomService(db, new AllowAlpha(), (_, config) => config.Participants.Select(p => new AlphaSeat(p.AgentId, (_, _) =>
+                {
+                    clock.Advance(TimeSpan.FromHours(1));
+                    return Task.FromResult(new PeerOutcome(status, null, [], [], "fixture.stop"));
+                })), _ => false, clock);
+                var input = AlphaInput(2);
+                await AlphaStart(service, input);
+                await service.StepAsync(Operator, input.RoomId, None).WaitAsync(TimeSpan.FromSeconds(20));
+                Check(!await service.StepAsync(Operator, input.RoomId, None) && (await service.GetAsync(Operator, input.RoomId, None)).State is
+                    { State: PeerRoomState.Completed, StateReason: PeerReasons.Deadline }, $"a room whose time ran out during a turn that ended {status} ends at its deadline, at once");
+            }
+            finally { folder.Delete(true); }
         }
-        finally { folder.Delete(true); }
     }
 
     static async Task AlphaCommandBoundaries()

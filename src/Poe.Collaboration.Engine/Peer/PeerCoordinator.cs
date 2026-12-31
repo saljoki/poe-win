@@ -329,9 +329,11 @@ public sealed class PeerCoordinator
             if (outcome.Status == TurnStatus.Success && (Sensitive(outcome.Answer!) || outcome.Disagreements.Any(Sensitive)))
                 return (Stopped(TurnStatus.Failed, PeerReasons.Sensitive), false);
             // The timers of a host and its provider can fire a little before the clock reaches their time. A turn that they stopped just
-            // before the room's deadline ends with the room, so wait for the deadline. An operator's command or a host stop ends the wait.
-            if (schedule is not null && outcome.Status is TurnStatus.TimedOut or TurnStatus.Cancelled && work.DeadlineUtc - clock.GetUtcNow() < TimerSlack)
-                await Task.Delay(Timeout.InfiniteTimeSpan, linked.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            // before the room's deadline ends with the room, so wait those milliseconds. An operator's command or a host stop ends the wait,
+            // and so does its own bound: the timer of the deadline can be late, because it leaves out the time that a computer sleeps.
+            if (schedule is not null && outcome.Status is TurnStatus.TimedOut or TurnStatus.Cancelled &&
+                work.DeadlineUtc - clock.GetUtcNow() is var left && left > TimeSpan.Zero && left < TimerSlack)
+                await Task.Delay(5 * TimerSlack, linked.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             return (outcome with { Diagnostic = Evidence(outcome.Diagnostic) }, false);
         }
         // An operator pause/cancel or a host stop interrupts the turn; the adapter confirmed the stop by letting our own

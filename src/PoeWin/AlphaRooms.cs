@@ -433,8 +433,10 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
         try
         {
             var result = await seat.InvokeAsync(request, stop.Token);
-            // The seat reports every stop as Cancelled. If only this timer asked for it, the turn ran out of time, even if the clock is not quite there.
-            return result is { Status: TurnStatus.Cancelled } && deadline.IsCancellationRequested && !ct.IsCancellationRequested
+            // The seat reports a stop as Cancelled. If only this timer asked for it, the turn ran out of time, even if the clock is not
+            // quite there. The seat has a timer of its own for the same time, and which of the two fires first must not show.
+            return result is { Status: TurnStatus.TimedOut, DiagnosticCode: null } ||
+                result is { Status: TurnStatus.Cancelled } && deadline.IsCancellationRequested && !ct.IsCancellationRequested
                 ? result with { Status = TurnStatus.TimedOut, DiagnosticCode = "turn.timed_out" } : result;
         }
         catch (Exception error) when (error is not OutOfMemoryException) { return null; }

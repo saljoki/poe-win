@@ -409,8 +409,8 @@ export const REASON_TEXT = {
   'peer.quiescent': 'the discussion finished', 'engine.policyDenied': 'policy refused a turn', 'peer.turnFailed': 'a turn failed', 'peer.timedOut': 'a turn ran out of time',
   'peer.authRequired': 'a seat lost provider authorization', 'peer.usageLimited': 'a provider usage limit was reached; there is no paid fallback',
   'peer.dispatchDenied': 'the host refused to dispatch a turn',
-  // Why a turn failed. A client's usage limit can look like any other error to the host.
-  'provider.failure': 'the provider gave an error or no readable answer, which can mean a usage limit',
+  // Why a turn failed. A client's usage limit can look like any other error to the host, and an answer over the limit has the same code.
+  'provider.failure': 'the provider gave an error, or no answer that the host can keep. That can mean a usage limit, or an answer that is too long',
   'provider.tool_call': 'it tried to use a tool, which this room does not allow',
   'provider.client_unverified': 'the host could not verify its client, its sign-in or its output',
   'reply.sensitive': 'its answer held what looks like a credential, so the host did not keep it',
