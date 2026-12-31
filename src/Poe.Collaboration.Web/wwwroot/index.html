@@ -66,6 +66,7 @@
             <div id="message-kind-field"><label for="message-kind">Message type</label><select id="message-kind"><option value="question">Question</option><option value="proposal">Proposal</option><option value="challenge">Challenge</option><option value="evidence">Evidence</option><option value="review">Review</option></select></div>
             <div class="message-field"><label for="message" id="message-label">Message</label><textarea id="message" rows="3" maxlength="16384" dir="auto" required placeholder="Write a message…"></textarea></div>
             <div class="submit-row"><button type="submit" class="primary">Send message</button><span id="compose-state"></span></div>
+            <p id="compose-error" role="alert"></p>
           </form>
         </div>
         <section id="conversation" class="conversation" aria-labelledby="turns-title" tabindex="-1">

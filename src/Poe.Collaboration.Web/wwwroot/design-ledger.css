@@ -98,7 +98,6 @@ h1 { font-size:1.3125rem; line-height:1.75rem; }
 .byline :is(.number,time) { order:-1; margin:0; font-size:inherit; color:inherit; }
 .byline small { font-size:inherit; }
 .byline .to { order:1; }
-.byline :is(strong,.to),#disagreements strong { overflow-wrap:anywhere; }
 .byline .tag { order:2; padding:0; background:none; color:var(--ink); }
 .byline .agent { display:none; }  /* the line above the log says who is who */
 article[data-kind]:not([data-open]) .body { margin:0; overflow:hidden; color:var(--quiet); white-space:nowrap; text-overflow:ellipsis; }
@@ -148,7 +147,7 @@ dialog #create { padding:0; }
 #brief,#brief-edit { font-size:1.0625rem; line-height:1.5; }
 #agent-options>div { display:grid; grid-template-columns:8.5rem minmax(0,1fr); align-items:center; gap:.2rem .75rem; padding:.25rem 0; }
 #agent-options label { display:flex; align-items:center; gap:.5rem; }
-#alpha-roster #create-error { padding-inline:0; }
+#alpha-roster #create-error,#compose-error { padding-inline:0; }
 #alpha-holds { padding:.5rem var(--side); }
 #alpha-holds[open] { padding-block:.9rem 1.25rem; background:var(--sheet); }
 
@@ -282,10 +281,7 @@ dialog #create { padding:0; }
 @media(width>=72rem) { :root { --side:2rem; --who:6.5rem; --what:4.75rem; --whom:7.25rem; --col:1rem; --right:26rem; } }
 @media(width<=46rem) {
   #agent-options label,#messages .more,.turns-head button { min-height:44px; }
-  .bar { display:grid; grid-template-columns:auto auto 1fr auto; gap:0 1rem; padding-block:.375rem; }
-  .bar>button { justify-self:start; }
-  .design-field { grid-area:1/4; }
-  .connection { grid-row:2; grid-column:1/-1; }
+  .bar { gap:0 1rem; padding-block:.375rem; }
   .prompts-field { flex:1 1 calc(100% - 7rem); }  /* beside Open all */
   #outcome-by { flex:1 1 0; }
   .agent-option[data-selectable=true] .guidance { grid-column:2; }

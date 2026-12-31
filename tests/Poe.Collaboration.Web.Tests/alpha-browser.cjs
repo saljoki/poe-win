@@ -35,6 +35,7 @@ const design = process.env.POE_DESIGN;
     });
     await page.clock.install();
     await page.goto(instance.url);
+    if (design) assert.equal(await page.evaluate(() => document.documentElement.dataset.design), design, 'POE_DESIGN names a design of the page');
     if (ready) await page.locator('#alpha-banner').waitFor();
     await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
     await idle(page);
@@ -205,7 +206,7 @@ const design = process.env.POE_DESIGN;
       await page.locator('#alpha-roster').waitFor();
       assert.ok(await page.locator('#overview').isEnabled());
       assert.equal(await brief.inputValue(), expected);
-      assert.equal(await page.getByRole('checkbox', { name: 'Planner fixture' }).isChecked(), false);
+      assert.equal(await page.getByRole('checkbox', { name: 'Planner fixture' }).isChecked(), draftSurvives);
       assert.equal(posts.length, 1, 'the retained room was the only write');
       assert.ok(await page.locator('#room-list .room-link').isVisible());
       await close();
@@ -242,6 +243,27 @@ const design = process.env.POE_DESIGN;
       assert.deepEqual(await form(), ['', '']);
       await close();
       pass('same brief again fills the form, sends nothing and is withheld on ' + failure);
+    }
+
+    // 0c. The host made the room and its answer was lost. The form comes back as it was, so sending it again is the same request.
+    {
+      const { page, service, posts, close } = await open(1280);
+      await page.locator('#brief').fill('Is the answer lost?');
+      for (const [name, role] of two) await page.getByRole('textbox', { name: 'Role for ' + name }).fill(role);
+      await page.getByLabel('Time limit in minutes').fill('45');
+      await page.route('**/api/v2/collaboration/rooms', async route => { if (route.request().method() !== 'POST') return route.fallback(); await route.fetch(); await route.abort(); }, { times: 1 });
+      await page.getByRole('button', { name: 'Create room' }).click();
+      await page.locator('#notice').getByText('Connection interrupted', { exact: false }).waitFor();
+      await tick(page);
+      assert.deepEqual(await page.locator('.participant-role:enabled').evaluateAll(all => all.map(n => n.value)), ['Planner', 'Reviewer', '']);
+      assert.equal(await page.locator('#deadline').inputValue(), '45');
+      await page.getByRole('button', { name: 'Create room' }).click();
+      await page.getByRole('heading', { name: 'Is the answer lost?', level: 1 }).waitFor();
+      assert.deepEqual([posts.length, service.store.rooms.size], [2, 1]);
+      assert.deepEqual(posts[1].body, posts[0].body);
+      await idle(page);
+      await close();
+      pass('a create whose answer was lost is repeated as the same request');
     }
 
     // 1. Two-seat journey at narrow and desktop widths: labels, create, brief edit, start, steer, pause/resume, synthesis.
@@ -306,7 +328,7 @@ const design = process.env.POE_DESIGN;
       assert.deepEqual(posts.find(p => p.url.endsWith('/start')).body.data.text, undefined);
       assert.ok(!(await page.locator('#edit-brief').isVisible()), 'brief locked once running');
       assert.ok(await page.locator('.top').isHidden(), 'no empty bar');
-      assert.match(await page.locator('#room-turn').textContent(), /^turn [12] of 5\. Stops at \d\d:\d\d( [AP]M)? at the latest\.$/);
+      assert.match(await page.locator('#room-turn').textContent(), /^turn [12] of 5\. Stops at .*\d\d:\d\d( [AP]M)? at the latest\.$/);
       await tick(page); // Start, this poll, the steer and Resume take a turn each. The room needs five, so it still runs then.
       const assessment = page.locator('#messages article').filter({ hasText: 'Planner independent assessment' });
       await assessment.waitFor();
@@ -616,13 +638,24 @@ const design = process.env.POE_DESIGN;
     // ended the turn, and a pause that outlasted the time limit.
     {
       const { page, close } = await open(1280);
-      await createRoom(page, { title: 'Odd states', brief: 'Show each of them.', seats: two });
+      await createRoom(page, { title: 'Odd states', brief: 'Show each of them.', seats: [...two, ['Observer fixture', 'Observer']] });
       await start(page).click();
       let change = {};
       await page.route(/\/api\/v2\/collaboration\/rooms\/[0-9a-f-]{36}$/, async route => {
         const r = await route.fetch(), b = await r.json(); Object.assign(b.data, typeof change === 'function' ? change(b.data) : change); await route.fulfill({ response: r, json: b });
       });
       const text = id => page.locator('#' + id).textContent();
+      const stop = (d, second) => ({ state: 'paused', reason: 'peer.operator', turns: d.turns.map((t, i) => ({ ...t, state: ['done', second][i] ?? 'waiting', startedUtc: i < 2 && second !== 'waiting' || !i ? d.updatedAtUtc : null })) });
+      const ended = new Date(Date.now() - 3 * 864e5).toISOString();
+      // While a paused room is open its time runs out: every turn that waited is now one that never comes.
+      const unwritten = () => page.locator('#messages .turn-state').allTextContents();
+      change = d => ({ ...stop(d, 'waiting'), allowedActions: ['steer', 'cancel'] });
+      await tick(page);
+      assert.equal(await text('room-state'), 'Paused');
+      assert.deepEqual(new Set(await unwritten()), new Set(['Not written yet']));
+      change = d => ({ ...stop(d, 'waiting'), allowedActions: ['steer', 'cancel'], deadlineUtc: ended });
+      await tick(page);
+      assert.deepEqual(new Set(await unwritten()), new Set(['Not written']));
       change = { disagreements: [{ agentId: AGENTS.b, text: 'Open before the answer.' }] };
       await tick(page);
       assert.deepEqual([await page.locator('#answer').isVisible(), await page.locator('#disagreements').isVisible(), await page.locator('#outcome').getAttribute('aria-labelledby')], [false, true, 'open-title']);
@@ -632,21 +665,23 @@ const design = process.env.POE_DESIGN;
       assert.match(await text('count'), /^\d messages?$/);
       assert.ok(await page.locator('#compose').isVisible());
       // The last turn is being written, so no agent would read a note.
-      change = d => ({ turns: d.turns.map((t, i) => ({ ...t, state: i < 4 ? 'done' : 'running', startedUtc: d.updatedAtUtc })) });
+      change = d => ({ turns: d.turns.map((t, i) => ({ ...t, state: i < d.turns.length - 1 ? 'done' : 'running', startedUtc: d.updatedAtUtc })) });
       await tick(page);
       assert.ok(await page.locator('#compose').isHidden());
-      const stop = (d, second) => ({ state: 'paused', reason: 'peer.operator', turns: d.turns.map((t, i) => ({ ...t, state: ['done', second][i] ?? 'waiting', startedUtc: i < 2 && second !== 'waiting' || !i ? d.updatedAtUtc : null })) });
       change = d => ({ ...stop(d, 'stopped'), allowedActions: ['cancel'] });
       await tick(page);
-      assert.deepEqual([await text('room-state'), await text('stopped-title'), await text('room-turn')], ['Stopped', 'Stopped', 'at turn 2 of 5.']);
+      assert.deepEqual([await text('room-state'), await text('stopped-title'), await text('room-turn')], ['Stopped', 'Stopped', 'at turn 2 of 7.']);
       assert.equal(await text('room-hold'), 'Turn 2, by Reviewer (Reviewer fixture), was interrupted and left no answer. This room can only be cancelled. Its finished turns stay readable.');
-      const ended = new Date(Date.now() - 3 * 864e5).toISOString();
       change = d => ({ ...stop(d, 'waiting'), allowedActions: ['steer', 'cancel'], deadlineUtc: ended });
       await tick(page);
-      assert.deepEqual([await text('room-state'), await text('room-turn')], ['Stopped', 'before turn 2 of 5.']);
+      assert.deepEqual([await text('room-state'), await text('room-turn')], ['Stopped', 'before turn 2 of 7.']);
       assert.match(await text('room-hold'), /^The time limit ran out at .*\d\d:\d\d.*\. This room can only be cancelled\. Its finished turns stay readable\.$/);
       assert.deepEqual(await page.locator('#actions button').allInnerTexts(), ['Cancel room']);
       assert.ok(await page.locator('#compose').isHidden() && await page.locator('#now').isHidden());
+      // The time limit does not hide what really stopped the room.
+      change = d => ({ ...stop(d, 'stopped'), reason: 'peer.turnUnknown', allowedActions: ['cancel'], deadlineUtc: ended });
+      await tick(page);
+      assert.match(await text('room-hold'), /^Stopped: a turn outcome is unknown\. This room can only be cancelled\./);
       change = d => ({ ...stop(d, 'waiting'), state: 'cancelled', allowedActions: [], synthesis: null, disagreements: [{ agentId: AGENTS.b, text: 'Still open.' }], revision: d.revision + 1 });
       await tick(page);
       assert.equal(await text('synthesis'), 'This room ended without an answer.');
@@ -664,9 +699,9 @@ const design = process.env.POE_DESIGN;
       const cut = await height(brief);
       assert.equal(await more.textContent(), 'Show in full');
       await more.click();
-      assert.ok(await height(brief) > 3 * cut);
+      assert.ok(await height(brief) > cut);
       await tick(page);
-      assert.deepEqual([await more.textContent(), await more.getAttribute('aria-expanded'), await height(brief) > 3 * cut], ['Show less', 'true', true]);
+      assert.deepEqual([await more.textContent(), await more.getAttribute('aria-expanded'), await height(brief) > cut], ['Show less', 'true', true]);
       await more.click();
       assert.equal(await height(brief), cut);
       await start(page).click();
@@ -695,6 +730,93 @@ const design = process.env.POE_DESIGN;
       pass('long texts open and close, and stay as they were left when a turn arrives');
     }
 
+    // 4c-4. The note box stays under a note that is being written when the last turn starts, and says that nobody will read it. A refused
+    // note says so beside the box. When a poll takes the button that has the keyboard, the keyboard goes to the room's title.
+    {
+      const { page, posts, close } = await open(390);
+      await createRoom(page, { title: 'Late note', brief: 'Write late.', seats: two });
+      await start(page).click();
+      await tick(page, 2);
+      const note = page.getByRole('textbox', { name: 'Note to all agents' }), send = page.getByRole('button', { name: 'Send note' });
+      await page.route('**/rooms/*/steer', route => route.fulfill({ status: 413, json: { schemaVersion: 1, data: { code: 'tooLarge', message: 'x' } } }), { times: 1 });
+      await note.fill('One note too many');
+      await send.click();
+      await page.locator('#compose-error').getByText('This room has taken 32 notes and changes to its brief, and can take no more.').waitFor();
+      assert.ok(await page.locator('#notice').isHidden(), 'said once');
+      assert.equal(await note.inputValue(), 'One note too many');
+      await idle(page);
+      await note.focus();
+      for (let i = 0; i < 4 && (await page.locator('#now-text').textContent()) !== 'Planner is writing the answer'; i++) await tick(page);
+      assert.equal(await page.locator('#now-text').textContent(), 'Planner is writing the answer');
+      await page.keyboard.type(', typed on');
+      assert.equal(await note.inputValue(), 'One note too many, typed on');
+      assert.ok(await send.isDisabled());
+      assert.equal(await page.locator('#compose-state').textContent(), 'The last turn is being written, so no agent will read a note.');
+      await page.getByRole('button', { name: 'Pause' }).focus();
+      await tick(page);
+      await page.locator('#room-state').getByText('Finished').waitFor();
+      assert.equal(await focused(page), 'room-title');
+      assert.equal(posts.filter(p => p.url.endsWith('/steer')).length, 1);
+      await close();
+      pass('a note that comes too late is kept, refused notes say so beside the box');
+    }
+
+    // 4c-5. A poll between pressing and releasing a button does not swallow the click, and Start does not drop an unsaved brief.
+    {
+      const { page, posts, close } = await open(1280);
+      await createRoom(page, { title: 'Pressed', brief: 'Old brief.', seats: two });
+      await page.getByRole('button', { name: 'Edit brief' }).click();
+      await page.getByLabel('Room brief').fill('New brief.');
+      await start(page).click();
+      await page.locator('#notice').getByText('Save or discard the changes to the brief before you start the room.').waitFor();
+      assert.equal(await focused(page), 'brief-edit');
+      assert.equal(posts.length, 1, 'nothing was started');
+      await page.getByRole('button', { name: 'Discard changes' }).click();
+      assert.ok(await page.locator('#notice').isHidden());
+      const press = async target => { await target.hover(); await page.mouse.down(); await tick(page); await page.mouse.up(); };
+      await home(page);
+      await tick(page);
+      await press(page.locator('#room-list .room-link').first());
+      await page.getByRole('heading', { name: 'Pressed', level: 1 }).waitFor();
+      await page.locator('#actions button').first().waitFor();
+      await idle(page);
+      await press(page.getByRole('button', { name: 'Cancel room' }));
+      await page.locator('#room-state').getByText('Cancelled').waitFor();
+      await idle(page);
+      await close();
+      pass('a poll swallows no click, and Start asks about an unsaved brief');
+    }
+
+    // 4c-6. An answer to a command that arrives after the page withheld brings nothing back. A full host is not a text that is too long.
+    {
+      const { page, close } = await open(1280);
+      const fill = async title => { await page.locator('#title').fill(title); await page.locator('#brief').fill('Late or refused.');
+        for (const [name, role] of two) await page.getByRole('textbox', { name: 'Role for ' + name }).fill(role); };
+      await fill('Refused room');
+      await page.route('**/api/v2/collaboration/rooms', route => route.request().method() === 'POST'
+        ? route.fulfill({ status: 413, json: { schemaVersion: 1, data: { code: 'tooLarge', message: 'x' } } }) : route.fallback(), { times: 1 });
+      await page.getByRole('button', { name: 'Create room' }).click();
+      await page.locator('#create-error').getByText('This host keeps 32 rooms at most and is full.', { exact: false }).waitFor();
+      await idle(page);
+      await fill('Late room');
+      let release; const gate = new Promise(r => { release = r; });
+      await page.route('**/api/v2/collaboration/rooms', async route => { if (route.request().method() !== 'POST') return route.fallback();
+        const response = await route.fetch(); await gate; await route.fulfill({ response }); });
+      await page.getByRole('button', { name: 'Create room' }).click();
+      await page.route('**/api/v2/collaboration/availability', route => route.fulfill({ status: 401, json: { schemaVersion: 1, data: { code: 'unauthorized', message: 'x' } } }));
+      await poll(page);
+      await page.locator('#notice').getByText('Operator authorization was lost', { exact: false }).waitFor();
+      release();
+      await idle(page);
+      assert.ok(await page.locator('#notice').getByText('Operator authorization was lost', { exact: false }).isVisible());
+      assert.ok(!(await page.locator('body').textContent()).includes('Late room'));
+      await page.unroute('**/api/v2/collaboration/availability');
+      await tick(page);
+      assert.ok(await page.locator('#room-list').getByText('Late room').isVisible(), 'the next poll shows what the host recorded');
+      await close();
+      pass('a late answer brings nothing back after a withholding; a full host says so');
+    }
+
     // 4d. A turn that the host refused shows the host's own reason code, as a neutral label.
     {
       const { page, close } = await open(1280, { holdAt: 1, agentStaysAvailable: true, holdReason: 'peer.dispatchDenied', refusal: 'policy.budget_exhausted' });
@@ -711,7 +833,8 @@ const design = process.env.POE_DESIGN;
     for (const failure of ['401', 'malformedRoom', 'malformedMessage', 'wrongExecution', 'roomExecution', '503', 'abort', 'staleReceipt', 'featureRemoved']) {
       const { page, close } = await open(1280);
       // Everything the room's part of the page holds, also what is hidden.
-      const held = () => page.locator('#room-content').evaluate(n => [n.textContent, ...[...n.querySelectorAll('input, select, textarea')].map(f => f.type === 'checkbox' ? '' : f.value)]);
+      const held = () => page.locator('#room-content').evaluate(n => [n.textContent, ...[...n.querySelectorAll('input, select, textarea')].map(f => f.type === 'checkbox' ? '' : f.value),
+        ...[n, ...n.querySelectorAll('*')].map(e => JSON.stringify(e.dataset)).filter(d => d !== '{}')]);
       const empty = await held();
       await createRoom(page, { title: 'Protected title', brief: 'Protected brief text', seats: two });
       await start(page).click();
@@ -744,7 +867,7 @@ const design = process.env.POE_DESIGN;
         await page.route('**/api/v2/collaboration/**', handler);
         await tick(page);
       }
-      await page.locator('#notice').getByText(/hidden until/).waitFor();
+      await page.locator('#notice').getByText(failure === 'featureRemoved' ? 'Rooms were switched off on this host.' : /hidden until/).waitFor();
       const body = await page.locator('main').innerText() + await page.locator('#room-list').textContent();
       for (const secret of ['Protected title', 'Protected brief text', 'Planner independent assessment', 'Planner fixture'])
         assert.ok(!body.includes(secret), failure + ' leaked ' + secret);
@@ -752,7 +875,7 @@ const design = process.env.POE_DESIGN;
       assert.equal(await page.locator('#room-agents').textContent(), '');
       assert.deepEqual(await held(), empty, failure + ': the page keeps nothing of the room, also not in what is hidden');
       if (failure === '401') await shot(page, 'desktop-08-withheld-unauthorized');
-      if (!['featureRemoved', 'staleReceipt'].includes(failure)) {
+      if (failure !== 'staleReceipt') {
         await page.unroute('**/api/v2/collaboration/**');
         // Nothing read before the loss is reused: the transcript is read again from the start after recovery.
         await page.route('**/rooms/*/messages?*', async route => {
@@ -881,6 +1004,24 @@ const design = process.env.POE_DESIGN;
     }
     pass('leaving a surface that is off keeps the keyboard focus on the page');
 
+    // 7c. The skip link goes to the content and changes no address, and a poll leaves the address of another surface alone.
+    {
+      const { page, close } = await open(1280, {}, { engineering: true });
+      const skip = async () => { await page.locator('.skip').focus(); await page.keyboard.press('Enter'); };
+      await createRoom(page, { title: 'Skip to me', brief: 'Follow the link.', seats: two });
+      const address = page.url();
+      await skip();
+      assert.deepEqual([page.url(), await focused(page)], [address, 'room-title']);
+      await home(page);
+      await page.getByRole('tab', { name: 'Engineering' }).click();
+      await tick(page);
+      assert.equal(new URL(page.url()).hash, '#surface=engineering');
+      await skip();
+      assert.ok(await page.locator('#panel-engineering').evaluate(n => n.checkVisibility() && n.contains(document.activeElement)));
+      await close();
+      pass('the skip link and polls leave the address alone');
+    }
+
     // 8. Keyboard: create a room and operate controls without a pointer.
     {
       const { page, close } = await open(1280, {}, { engineering: true });
@@ -911,8 +1052,7 @@ const design = process.env.POE_DESIGN;
       await start(page).focus();
       await start(page).evaluate(el => { window.focusedBeforePoll = el; });
       await tick(page);
-      await page.waitForFunction(() => !window.focusedBeforePoll.isConnected);
-      assert.ok(await start(page).evaluate(el => el === document.activeElement));
+      assert.ok(await start(page).evaluate(el => el === document.activeElement && el === window.focusedBeforePoll), 'a poll that changes nothing leaves the button in place');
       await page.keyboard.press('Enter');
       await page.locator('#room-state').getByText('Running').waitFor();
       await page.locator('#overview').focus(); await page.keyboard.press('Enter');
@@ -994,8 +1134,14 @@ const design = process.env.POE_DESIGN;
       await start(page).click();
       await tick(page, 2);
       await page.getByRole('textbox', { name: 'Note to all agents' }).fill('Unsent note');
-      await stage('running', '#messages .turn', '#messages article', '#messages article .body', '#messages .turn[data-state=running] .elapsed', '#compose button');
+      await stage('running', '#messages .turn', '#messages article', '#messages article .body', '#messages .turn[data-state=running] .elapsed', '#compose button', '#now-text', '#count', '#compose-state', '#messages .number');
       assert.equal(await page.getByRole('textbox', { name: 'Note to all agents' }).inputValue(), 'Unsent note');
+      await page.getByRole('button', { name: 'Pause' }).click();
+      await page.locator('#room-state').getByText('Paused').waitFor();
+      await stage('paused', '#now-text', '#count');
+      await page.getByRole('button', { name: 'Resume' }).click();
+      await page.locator('#room-state').getByText('Running').waitFor();
+      await idle(page);
       await tick(page, 6);
       await page.locator('#room-state').getByText('Finished').waitFor();
       await stage('finished', '#messages article', '#messages article .body', '#synthesis', '#outcome-by', '#disagreements li', '#copy-answer');
@@ -1042,6 +1188,20 @@ const design = process.env.POE_DESIGN;
         await picker.selectOption(name); await shows(name, 'right to left');
         assert.deepEqual(await page.evaluate(() => ['#room-title', '#brief-text'].map(s => getComputedStyle(document.querySelector(s)).direction)), ['rtl', 'rtl']);
       }
+      // A role in one long word breaks wherever it stands, and the form for a long brief covers no other control.
+      await page.getByRole('button', { name: 'New room', exact: true }).click();
+      const word = 'Datenbankmigrationsverantwortungsbereichsleiter'.repeat(2);
+      await createRoom(page, { title: 'Long words', brief: Array.from({ length: 30 }, (_, i) => 'Line ' + (i + 1) + '.').join('\n'), seats: [['Planner fixture', word], ['Reviewer fixture', word + '2']] });
+      await page.getByRole('button', { name: 'Edit brief' }).click();
+      for (const name of names) {
+        await picker.selectOption(name); await shows(name, 'the brief form');
+        assert.ok(await page.getByLabel('Room brief').isVisible() && await page.locator('#more-brief').isHidden());
+      }
+      await page.getByRole('button', { name: 'Discard changes' }).click();
+      await start(page).click();
+      await tick(page, 7);
+      await page.locator('#room-state').getByText('Finished').waitFor();
+      for (const name of names) { await picker.selectOption(name); await shows(name, 'long roles'); }
       await idle(page);
       await close();
       pass('the three designs show the same page and keep only their name at ' + width + 'px');

@@ -4,10 +4,11 @@ The Alpha 0.1 room workflow runs inside the Rooms workspace (`/collaboration/`).
 form for a new room, then the rooms so far. Write the brief and give two or three agents a role, which also ticks them.
 Nothing is sent until **Create room**, and no agent runs until **Start room**. The room name is optional: without one, the
 room takes the first sentence of its brief. The form keeps its text while the page refreshes, and an agent that is not
-ready for a moment comes back with its tick and role. A brief and name that the operator typed also survive a network
-interruption or a temporary service outage, so that repeating the request cannot create a second room. The page clears
-them when authorization is lost, the host refuses the session, an unexpected response arrives, the room is created or the
-page reloads. Text that **Same brief again** took from an earlier room came from the host, and is cleared on every failure.
+ready for a moment comes back with its tick and role. A form that the operator typed also survives a network interruption
+or a temporary service outage, with its agents and time limit, so that sending it again repeats the same request and creates
+no second room. The page clears it when authorization is lost, the host refuses the session, an unexpected response arrives,
+the room is created or the page reloads. A form filled by **Same brief again** holds text that came from the host. It is
+cleared on every failure, with anything typed into it since.
 
 ## The three designs
 
@@ -16,7 +17,7 @@ page reloads. Text that **Same brief again** took from an earlier room came from
 | Design | Layout | On a phone |
 |---|---|---|
 | **Side by side** (the default) | A column per agent, a row per stage, so answers to the same question stand next to each other | One column, in the order the turns were written |
-| **Native** | Plain Windows look: the answer and controls beside the conversation, with a choice of whose turns to show | One column |
+| **Native** | Plain Windows look in two panes: the answer, the running turn and the note box above, the turns below with a column per agent, or one agent's turns only | One column |
 | **Ledger** | A numbered log, one line per turn until it is opened | One column |
 
 They share one document (`index.html`), one controller and every check in it. A design is one stylesheet,
@@ -24,7 +25,8 @@ They share one document (`index.html`), one controller and every check in it. A 
 but not what the page does. `design.js` applies the choice before the page is first drawn. The choice is per browser: the
 page keeps the design's name in `localStorage` under `poe.design` and stores nothing else, no room, brief or message. An
 unknown name counts as the default. To remove a design, delete its stylesheet, its `link` and `option` in `index.html`, its
-name in `design.js`, and its lines in `RoomsEndpoints.cs`, `demo.mjs` and the tests.
+name in `design.js`, and its lines in `RoomsEndpoints.cs`, `demo.mjs`, the tests and the `rooms-browser` job of
+`native-windows.yml`.
 
 ## When it is active
 
@@ -33,7 +35,7 @@ On load the page asks `GET /api/v2/collaboration/availability`. That is the A01 
 
 | Answer | Dashboard |
 |---|---|
-| 404 (feature off: route not mapped) | The v1 Rooms controller runs in the shared layout, with its rooms listed below and the final synthesis above the conversation. |
+| 404 (feature off: route not mapped) | The v1 Rooms controller runs in the shared layout, with its rooms listed on the left (below on a phone) and the final synthesis above the conversation. |
 | A valid availability answer | The alpha controller takes over the Collaborate panel. The v1 workspace summary, budget fields and activity list are hidden. |
 | 401, 403, 503, transport loss or a malformed answer | Nothing protected is shown. The page keeps asking every 3 s, and v1 controls are parked until the host answers. |
 
@@ -60,11 +62,13 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
    eligible, authorized and has quota available. This is checked again at submit against the latest catalog. The
    browser never sends an ineligible seat.
 3. **Draft.** The room shows its plan: every turn, in order, as **Not written yet**. The brief can be edited (`editBrief` → `/edit-brief`). Only the controls in `allowedActions` are
-   shown. Start is absent while another room is active, and the page names that room.
+   shown. Start is absent while another room is active, and the page names that room. Start with an unsaved change to the brief
+   asks for it to be saved or discarded first.
 4. **Running.** The turns stand under **First views**, **Replies** and the answer, in the order of the host's plan
    (`turns` in the room view). The page says which turn is being written, by whom and for how long; the text arrives when
    the turn ends. Each turn is attributed to role and seat name. The prompts the host writes to open each reply are left out of the count and
-   shown, marked "Poe", only on request. A note to all agents (`steer`) stands with the turns it came after.
+   shown, marked "Poe", only on request. A note to all agents (`steer`) stands with the turns it came after. Agents read it at the
+   start of a turn, so the note box closes when the last turn starts, unless a note is being written in it.
 5. **Pause / Resume / Cancel room** as allowed. A room that the host paused or ended shows the reason, for example "the host
    stopped; check the transcript before resuming". So does a room that ended at its deadline or budget, and one that
    finished without an answer because a turn failed. The operator's own pause or cancel needs no explanation. A paused room that
@@ -168,14 +172,17 @@ and sends the owner's release. The host decides what can be released and checks 
 - **Withhold on failure.** On 401, 403, 503, transport loss, a malformed answer, or a command receipt whose revision
   does not pass the revision it was sent against, the page clears and forgets every room title, brief, message,
   catalog entry and outcome it received from the host. It keeps the selected room id so a later valid answer reloads
-  that room from `after=0`. If the feature disappears under a running alpha page (404), the page withholds everything
-  and does not fall back to v1.
+  that room from `after=0`. If the feature disappears under a running alpha page (404), the page withholds everything,
+  does not fall back to v1, and shows the rooms again once the host offers them. The answer to a command that arrives after
+  the page withheld is not shown either.
 - **Idempotency.** A request's UUID key and its exact data stay together until a definite answer arrives. After an
   ambiguous outcome (transport loss, `unavailable`, malformed reply), a retry resends the same body. A changed command
   or a new revision gets a new key. A second submission while a request is pending is ignored.
 - **409.** On `staleVersion`, `conflict` or `invalidState`, the page refreshes and shows "The room changed. Review the
   refreshed room before acting again." It never retries on its own. `hostBusy`, `denied` (with the key/token hint for
-  title, brief and steer text) and `tooLarge` get fixed messages.
+  title, brief and steer text) and `tooLarge` get fixed messages. The page checks the length of a text itself, so `tooLarge` means
+  that a count is used up: 32 rooms on the host, 32 notes and brief changes in a room, or its pauses and resumes. What is wrong
+  with a note is said beside the note box.
 
 A running room's revision advances with every turn, so a command sent against the last 3-second view can meet 409
 while turns are quick. The operator then acts again on the refreshed view.

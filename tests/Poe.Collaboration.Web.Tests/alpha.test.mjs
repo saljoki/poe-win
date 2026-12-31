@@ -204,7 +204,9 @@ test('a room without a name takes the first sentence of its brief, cut at a word
     ['Move to Hibernate 6.6 now', 'Move to Hibernate 6.6 now'], ['word '.repeat(40), 'word '.repeat(15) + 'word…'], ['x'.repeat(200), 'x'.repeat(80) + '…'],
     ['x'.repeat(79) + '😀'.repeat(5), 'x'.repeat(79) + '…'],
     ['1. Compare Postgres and SQLite\n2. Choose one', 'Compare Postgres and SQLite'], ['- Compare both. Then choose.', 'Compare both'],
-    ['Dr. Smith asks for a plan. Write it.', 'Dr. Smith asks for a plan'], ['Approve e.g. option A or B', 'Approve e.g. option A or B'], ['We compared... what now', 'We compared... what now']]) assert.equal(titleFrom(brief), title);
+    ['Dr. Smith asks for a plan. Write it.', 'Dr. Smith asks for a plan'], ['Approve e.g. option A or B', 'Approve e.g. option A or B'], ['We compared... what now', 'We compared... what now'],
+    ['Compare Postgres vs. MySQL for the audit log. Then choose.', 'Compare Postgres vs. MySQL for the audit log'], ['Approve change request No. 5 before Friday?', 'Approve change request No. 5 before Friday?'],
+    ['We have approx. 140 queries. Move them?', 'We have approx. 140 queries']]) assert.equal(titleFrom(brief), title);
   assert.ok(new TextEncoder().encode(titleFrom('漢'.repeat(500))).length <= 256);
 });
 

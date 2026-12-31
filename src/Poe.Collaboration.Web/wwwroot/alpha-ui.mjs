@@ -67,8 +67,14 @@ const WITHHELD = {
   denied: 'The host refused this session. Rooms, briefs and messages are hidden until a fresh authorized response arrives.',
   invalidResponse: 'The host sent an unexpected response. Rooms, briefs and messages are hidden until a valid response arrives.',
   unavailable: 'The room service is unavailable. Rooms, briefs and messages are hidden until it responds again.',
-  transport: 'Connection interrupted. Rooms, briefs and messages are hidden until the host responds again.'
+  transport: 'Connection interrupted. Rooms, briefs and messages are hidden until the host responds again.',
+  gone: 'Rooms were switched off on this host. The page shows them again once the host offers them.'
 };
+const WAITING = 'Waiting for the room service to answer.';
+// The page checks the length of a text before it sends it, so the host refuses for a count that is used up.
+const full = (path, room) => !room ? 'This host keeps 32 rooms at most and is full. The room recovery guide says how to retire its history.'
+  : /\/(steer|edit-brief)$/.test(path) ? 'This room has taken 32 notes and changes to its brief, and can take no more.'
+  : /\/(pause|resume)$/.test(path) ? 'This room has been paused and resumed as often as it can be. It can still be cancelled.' : 'The host has no space for this.';
 
 export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval = 3000 }) {
   let status = null, rooms = [], selected = null, pending = false, busy = false, active = false, handedOff = false, timer = null;
@@ -85,11 +91,11 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   // Until the host answers, no v1 control may act: v1 handlers are parked and restored only if the feature is absent.
   const parked = [['new-room', 'onclick'], ['create', 'onsubmit'], ['compose', 'onsubmit'], ['more-rooms', 'onclick'], ['more-agents', 'onclick']]
     .map(([id, k]) => [el(id), k, el(id)[k]]);
-  for (const [target, k] of parked) target[k] = event => { event?.preventDefault?.(); notice('Waiting for the room service to answer.'); };
+  for (const [target, k] of parked) target[k] = event => { event?.preventDefault?.(); notice(WAITING); };
 
   function notice(message) { el('notice').textContent = message; el('notice').hidden = !message; }
   function fresh(id) { return { id, room: null, feed: new AlphaFeed(), rows: [], count: 0, prompts: 0, shown: null, points: null, only: null, open: new Set() }; }
-  let optionsShown = null;
+  let optionsShown = null, listShown = null;
   // The agents ticked for a new room, with the role typed for each, and whether its text came from an earlier room.
   const chosen = new Map();
   let borrowed = false;
@@ -123,12 +129,14 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   function withhold(reason) {
     generation++;
     status = null; rooms = [];
-    // An unsent brief and its name outlive a lost connection if the operator typed them. Nothing that came from the host does.
-    const [brief, title] = !borrowed && ['transport', 'unavailable'].includes(reason) ? [el('brief').value, el('title').value] : ['', ''];
-    clearForm(); el('brief').value = brief; el('title').value = title; el('seats-help').textContent = '';
+    // An unsent form outlives a lost connection whole, so that sending it again repeats the same request. A form that was filled from
+    // an earlier room holds the host's text, and nothing from the host stays.
+    const typed = !borrowed && ['transport', 'unavailable'].includes(reason) && [['brief', 'title', 'deadline'].map(id => [id, el(id).value]), [...chosen]];
+    clearForm(); el('seats-help').textContent = '';
+    if (typed) { for (const [id, value] of typed[0]) el(id).value = value; for (const [seat, role] of typed[1]) chosen.set(seat, role); }
     el('overview').disabled = true; el('new-room').disabled = true;
     if (selected) Object.assign(selected, fresh(selected.id));
-    el('room-list').replaceChildren(); el('more-rooms').hidden = true; el('rooms').hidden = true;
+    el('room-list').replaceChildren(); listShown = null; el('more-rooms').hidden = true; el('rooms').hidden = true;
     el('alpha-roster').hidden = true; el('alpha-banner').hidden = true;
     holds = null; holdsShown = null; holdForms.clear();
     el('hold-accounts').replaceChildren(); el('alpha-holds').hidden = true; el('holds-count').textContent = '';
@@ -146,12 +154,12 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('room-state').textContent = ''; delete el('room-state').dataset.state; el('compose-state').textContent = '';
     el('room-agents').hidden = true; el('room-agents').textContent = ''; delete el('room-agents').dataset.runtime;
     el('prompts-field').hidden = true; el('prompts-label').textContent = ''; delete el('compose').dataset.closed;
-    el('stopped').hidden = true; el('room-recovery').hidden = true; el('now').hidden = true; el('copy-answer').hidden = true;
+    el('stopped').hidden = true; el('room-recovery').hidden = true; el('now').hidden = true; delete el('now').dataset.state; el('copy-answer').hidden = true;
     el('more-brief').hidden = true; delete el('brief-text').dataset.open;
     el('open-all').hidden = true; el('open-all').textContent = 'Open all'; el('copy-answer').textContent = 'Copy answer';
     delete el('now-elapsed').dataset.started; delete el('messages').dataset.only;
     for (const id of ['messages', 'participants', 'budget', 'events', 'disagreements', 'seat-filter', 'synthesis', 'brief-text', 'room-hold']) el(id).replaceChildren();
-    for (const id of ['room-turn', 'stopped-title', 'outcome-by', 'now-text', 'now-elapsed', 'count', 'messages-note']) el(id).textContent = '';
+    for (const id of ['room-turn', 'stopped-title', 'outcome-by', 'now-text', 'now-elapsed', 'count', 'messages-note', 'compose-error']) el(id).textContent = '';
     el('outcome').hidden = true; el('brief-edit').value = '';
     el('brief-form').hidden = true; el('edit-brief').hidden = true;
     el('message').value = '';
@@ -333,26 +341,30 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   }
   function renderList() {
     // The detail read follows the history read. A room may finish between them.
-    const list = el('room-list');
-    const focusId = list.contains(document.activeElement) ? document.activeElement.dataset.roomId : null;
-    const current = selected?.room;
-    const sorted = rooms.map(r => current && same(r.id, current.id) && current.revision > r.revision ? current : r)
-      .sort((a, b) => Date.parse(b.updatedAtUtc) - Date.parse(a.updatedAtUtc));
+    const list = el('room-list'), current = selected?.room;
     // The host keeps its rooms when it changes from practice agents to real ones, or back.
     const bothKinds = status?.runtime === 'mixed' || rooms.some(room => room.execution !== status?.runtime);
-    const buttons = sorted.map(room => {
-      const button = node('button', '', 'room-link'); button.type = 'button';
-      button.dataset.roomId = room.id; button.dataset.state = isStopped(room) ? 'stopped' : room.state;
-      button.setAttribute('aria-current', same(selected?.id, room.id) ? 'page' : 'false');
-      const open = room.disagreements.length, answer = room.synthesis?.trim().split('\n')[0];
-      const parts = [said('strong', room.title, 'room-name'), node('small', stateText(room), 'room-result'),
-        open && node('small', open === 1 ? '1 open point' : open + ' open points', 'room-open'),
-        bothKinds && node('small', RUNTIME_TAG[room.execution] + ' agents', 'room-kind'),
-        answer && said('small', FIRST_SENTENCE.exec(answer)?.[0] ?? answer.slice(0, 140), 'room-answer'),
-        node('small', moment(room.updatedAtUtc), 'room-when')].filter(Boolean);
+    const items = rooms.map(r => current && same(r.id, current.id) && current.revision > r.revision ? current : r)
+      .sort((a, b) => Date.parse(b.updatedAtUtc) - Date.parse(a.updatedAtUtc))
+      .map(room => {
+        const open = room.disagreements.length, answer = room.synthesis?.trim().split('\n')[0];
+        return { id: room.id, state: isStopped(room) ? 'stopped' : room.state, parts: [['strong', room.title, 'room-name'], ['small', stateText(room), 'room-result'],
+          open && ['small', open === 1 ? '1 open point' : open + ' open points', 'room-open'],
+          bothKinds && ['small', RUNTIME_TAG[room.execution] + ' agents', 'room-kind'],
+          answer && ['small', FIRST_SENTENCE.exec(answer)?.[0] ?? answer.slice(0, 140), 'room-answer'],
+          ['small', moment(room.updatedAtUtc), 'room-when']].filter(Boolean) };
+      });
+    // Built again only when something in it changed: a click is lost if its button is replaced between press and release.
+    const shown = JSON.stringify([items, selected?.id]);
+    if (shown === listShown) return;
+    listShown = shown;
+    const focusId = list.contains(document.activeElement) ? document.activeElement.dataset.roomId : null;
+    const buttons = items.map(({ id, state, parts }) => {
+      const button = node('button', '', 'room-link'); button.type = 'button'; button.dataset.roomId = id; button.dataset.state = state;
+      button.setAttribute('aria-current', same(selected?.id, id) ? 'page' : 'false');
       // The spaces keep the parts apart where the button is read out.
-      button.append(...parts.flatMap(part => [part, ' ']));
-      button.onclick = () => select(room.id);
+      button.append(...parts.flatMap(([tag, text, css]) => [(css === 'room-name' || css === 'room-answer' ? said : node)(tag, text, css), ' ']));
+      button.onclick = () => select(id);
       return button;
     });
     list.replaceChildren(...buttons);
@@ -381,7 +393,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   function showRooms() { el('rooms').hidden = Boolean(selected); el('new-room').hidden = !selected; if (status) renderList(); }
   function showList() {
     selected = null; clearRoomView(); showBanner();
-    history.replaceState(null, '', location.pathname + location.search);
+    // The address of another surface that is on show stays.
+    if ((workspace?.getActiveSurface() ?? 'collaborate') === 'collaborate') history.replaceState(null, '', location.pathname + location.search);
     el('room-title').textContent = 'What should the agents work out?'; el('empty').hidden = true;
     el('overview').setAttribute('aria-current', 'page');
     showRooms();
@@ -424,7 +437,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     if (named) lines.push(seatName(room, at.agentId) + STOPPED_TEXT[room.reason]);
     // A pause or a stop of the host reached the turn too late to take it back.
     else if (stopped && at && !STUCK_REASONS.has(room.reason)) lines.push('Turn ' + at.number + ', by ' + seatName(room, at.agentId) + ', was interrupted and left no answer.');
-    else if (stopped && isExpired(room)) lines.push('The time limit ran out at ' + moment(room.deadlineUtc) + '.');
+    else if (stopped && !STUCK_REASONS.has(room.reason) && isExpired(room)) lines.push('The time limit ran out at ' + moment(room.deadlineUtc) + '.');
     // A normal finish shows its outcome, and the operator knows what they paused or cancelled. Any other end or pause has a reason to read.
     else if (room.reason && (closed || room.state === 'paused') && !['peer.quiescent', 'peer.operator'].includes(room.reason))
       lines.push(stateText(room) + ': ' + fixed(REASON_TEXT, room.reason) + '.');
@@ -496,7 +509,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   // Built again only when something in it changed, so a poll takes neither the operator's selection nor their place.
   function renderTurns(view) {
     const room = view.room, prompts = el('show-prompts').checked;
-    const shown = JSON.stringify([room.turns, room.state, room.reason, room.synthesis, room.participants, view.rows.at(-1)?.sequence, view.count, prompts,
+    const shown = JSON.stringify([room.turns, room.state, isStopped(room), room.synthesis, room.participants, view.rows.at(-1)?.sequence, view.count, prompts,
       status.runtime, status.agents.map(a => [a.id, a.displayName, a.modelId, a.mode, canSelect(a)])]);
     if (view.shown === shown) return;
     view.shown = shown;
@@ -561,14 +574,14 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   }
   function measureBrief() {
     const text = el('brief-text'), more = el('more-brief'), open = 'open' in text.dataset;
-    more.hidden = !open && text.scrollHeight <= text.clientHeight + 1;
+    more.hidden = !el('brief-form').hidden || !open && text.scrollHeight <= text.clientHeight + 1; // the form shows the whole text
     more.textContent = open ? 'Show less' : 'Show in full'; more.setAttribute('aria-expanded', String(open)); more.setAttribute('aria-label', more.textContent + ': brief');
   }
 
   function renderRoom(view) {
     const room = view.room;
     if (!room || view !== selected) return;
-    const closed = CLOSED.includes(room.state), actions = actionsOf(room);
+    const closed = CLOSED.includes(room.state), actions = actionsOf(room), held = document.activeElement;
     el('room-content').hidden = false; el('empty').hidden = true; el('alpha-roster').hidden = true;
     el('room-content').dataset.seats = room.participants.length; el('room-content').dataset.state = isStopped(room) ? 'stopped' : room.state;
     renderList();
@@ -582,20 +595,18 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     // A room stopped on a usage or sign-in hold links to its account's recovery when the host offers it (#199).
     el('room-recovery').hidden = !(room.state === 'paused' && SEAT_HOLD_REASONS.has(room.reason) && holdsSupported === true);
 
-    const controls = el('actions');
-    const focusAction = same(controls.dataset.roomId, room.id) && controls.contains(document.activeElement)
-      ? document.activeElement.dataset.action : null;
-    controls.dataset.roomId = room.id;
-    // Agents read a note at the start of a turn, so it needs one that still waits.
-    el('compose').dataset.closed = String(!actions.includes('steer') || room.turns.length > 0 && room.turns.every(t => t.state !== 'waiting'));
-    const buttons = [...['start', 'resume', 'pause', 'cancel'].filter(a => actions.includes(a)), closed && 'again'].filter(Boolean).map(action => {
+    // Like the list, built again only when it changed.
+    const controls = el('actions'), wanted = [...['start', 'resume', 'pause', 'cancel'].filter(a => actions.includes(a)), closed && 'again'].filter(Boolean);
+    if (controls.dataset.roomId !== room.id || [...controls.children].map(b => b.dataset.action).join() !== wanted.join()) controls.replaceChildren(...wanted.map(action => {
       const button = node('button', ACTION_TEXT[action]); button.type = 'button';
       button.dataset.action = action;
       if (action === 'start' || action === 'resume') button.className = 'primary';
-      button.onclick = () => { if (action === 'again') startAgain(room); else void change(commandPath(room.id, action), {}, room); };
+      button.onclick = () => act(action);
       return button;
-    });
-    controls.replaceChildren(...buttons);
+    }));
+    controls.dataset.roomId = room.id;
+    // The box closes once no turn is left to read a note, but not under one that is being written.
+    el('compose').dataset.closed = String(!actions.includes('steer') || !heard(room) && !el('message').value.trim() && !el('compose').contains(held));
 
     prose(el('brief-text'), room.brief || 'No brief yet.'); measureBrief();
     el('edit-brief').hidden = !actions.includes('editBrief') || !el('brief-form').hidden;
@@ -639,14 +650,25 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     const count = room.turns.length ? done + ' of ' + room.turns.length + ' written' : total === 1 ? '1 message' : total + ' messages';
     if (el('count').textContent !== count) el('count').textContent = count;
     el('messages-note').textContent = total > showing ? 'Showing the latest ' + showing + ' messages.' : '';
-    el('compose-state').textContent = 'The agents read it from the next turn on.';
+    el('compose-state').textContent = heard(room) ? 'The agents read it from the next turn on.' : 'The last turn is being written, so no agent will read a note.';
     toggle();
-    if (!pending) buttons.find(button => button.dataset.action === focusAction)?.focus({ preventScroll: true });
+    if (!pending) regain(held);
+  }
+  // Agents read a note at the start of a turn, so it needs one that still waits. A room without a readable plan may have one.
+  const heard = room => !room.turns.length || room.turns.some(t => t.state === 'waiting');
+  function act(action) {
+    const room = selected?.room, edit = el('brief-edit');
+    if (!room) return;
+    if (action === 'again') return startAgain(room);
+    if (action === 'start' && !el('brief-form').hidden && edit.value.trim() !== room.brief.trim()) {
+      notice('Save or discard the changes to the brief before you start the room.'); edit.focus(); return;
+    }
+    void change(commandPath(room.id, action), {}, room);
   }
   function toggle() {
     const room = selected?.room;
     const steer = !pending && Boolean(room && actionsOf(room).includes('steer'));
-    el('compose').querySelectorAll('button,textarea').forEach(n => { n.disabled = !steer; });
+    el('compose').querySelectorAll('button,textarea').forEach(n => { n.disabled = !steer || n.type === 'submit' && !heard(room); });
     el('actions').querySelectorAll('button').forEach(n => { n.disabled = pending; });
     el('brief-form').querySelectorAll('button,textarea').forEach(n => { n.disabled = pending; });
     el('create').querySelector('button[type=submit]').disabled = pending || !status;
@@ -690,6 +712,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       if (!active) activate();
       rooms = list;
       renderBanner(); renderRoster();
+      if (!view && selected) return; // a room was opened meanwhile, and is read next
       if (!view) {
         const fromUrl = location.hash.slice(1);
         if (validId(fromUrl)) select(fromUrl);
@@ -702,7 +725,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
         for (const m of transcript.rows) { view.count++; if (isPrompt(m)) view.prompts++; view.rows.push(m); if (view.rows.length > 200) view.rows.shift(); }
         renderRoom(view);
       }
-      if (Object.values(WITHHELD).includes(el('notice').textContent)) notice('');
+      if ([...Object.values(WITHHELD), WAITING].includes(el('notice').textContent)) notice('');
       el('connection').textContent = 'Connected'; el('connection').dataset.online = 'true';
     } catch (error) {
       withhold(failureReason(error));
@@ -714,7 +737,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
 
   async function change(path, fields, room, form = null) {
     if (pending || !status) return false;
-    const view = selected;
+    const view = selected, started = generation;
     const { signature, body } = attempts.body(path, fields, room?.revision);
     const used = document.activeElement;
     pending = true; toggle();
@@ -724,6 +747,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       if (room && updated.revision <= body.expectedRevision) throw new ApiError('invalidResponse');
       attempts.settle(signature);
       markHeld(updated);
+      // The page withheld meanwhile. The next poll shows what the host recorded.
+      if (generation !== started) return !room;
       notice(''); if (form) form.textContent = '';
       if (room) { if (view === selected && view?.room && updated.revision >= view.room.revision) { view.room = updated; renderRoom(view); } }
       else select(updated.id, updated.title);
@@ -735,18 +760,22 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
         withhold(failureReason(error));
         return false;
       }
-      const message = error.code === 'tooLarge' ? 'The text is too long. A brief or a note can use up to ' + LIMITS.briefBytes + ' UTF-8 bytes.'
+      if (generation !== started) return false;
+      const message = error.code === 'tooLarge' ? full(path, room)
         : ['staleVersion', 'conflict', 'invalidState'].includes(error.code) ? 'The room changed. Review the refreshed room before acting again.'
         : error.message;
-      notice(message); if (form) form.textContent = message;
+      if (form) { notice(''); form.textContent = message; } else notice(message);
       if (['staleVersion', 'conflict', 'invalidState', 'hostBusy'].includes(error.code)) void refresh();
       return false;
     } finally { pending = false; toggle(); regain(used); }
   }
-  // Sending disables the control that was used, and the answer may take it away. The keyboard goes on from it, or from the room's title.
+  // Sending disables the control that was used, and a redraw or the answer may take it away. The keyboard goes on from it, from the
+  // button that took its place, or from the room's title.
   function regain(used) {
-    if (document.activeElement !== document.body || !used || used === document.body) return;
-    (used.isConnected && !used.disabled && used.checkVisibility() ? used : el('room-title')).focus({ preventScroll: true });
+    if (!used || used === document.body || ![document.body, used].includes(document.activeElement)) return;
+    const now = used.isConnected ? used : [...el('actions').children].find(b => b.dataset.action === used.dataset.action);
+    const to = now && !now.disabled && now.checkVisibility() ? now : el('room-title');
+    if (to !== document.activeElement) to.focus({ preventScroll: true });
   }
 
   // The form for a new room.
@@ -858,7 +887,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('overview').onclick = () => {
       if (!status) return;
       workspace?.selectSurface('collaborate', false);
-      showList(); el('create-error').textContent = ''; el('room-title').focus();
+      showList(); notice(''); el('create-error').textContent = ''; el('room-title').focus();
       void refresh();
     };
     el('review-holds').onclick = () => {
@@ -872,39 +901,41 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('new-room').onclick = () => {
       if (!status) return;
       workspace?.selectSurface('collaborate', false);
-      showList(); el('create-error').textContent = ''; el('brief').focus();
+      showList(); notice(''); el('create-error').textContent = ''; el('brief').focus();
       void refresh();
     };
     el('create').onsubmit = submitCreate;
     el('more-rooms').onclick = null; el('more-rooms').hidden = true;
     el('more-agents').hidden = true;
+    el('message').oninput = () => { el('compose-error').textContent = ''; };
     el('compose').onsubmit = async event => {
       event.preventDefault();
       const view = selected, text = el('message').value;
       if (!view?.room || !text.trim()) return;
-      if (utf8Bytes(text) > LIMITS.briefBytes) { notice('A note can use up to ' + LIMITS.briefBytes + ' UTF-8 bytes.'); return; }
-      const ok = await change(commandPath(view.id, 'steer'), { text }, view.room);
+      // Said beside the box, because the top of the page may be out of view.
+      if (utf8Bytes(text) > LIMITS.briefBytes) { el('compose-error').textContent = 'A note can use up to ' + LIMITS.briefBytes + ' UTF-8 bytes.'; return; }
+      const ok = await change(commandPath(view.id, 'steer'), { text }, view.room, el('compose-error'));
       if (ok && selected === view && el('message').value === text) el('message').value = '';
     };
     el('edit-brief').onclick = () => {
       el('brief-edit').value = selected?.room?.brief ?? ''; el('brief-edit').maxLength = LIMITS.briefBytes;
-      el('brief-form').hidden = false; el('edit-brief').hidden = true; el('brief-edit').focus();
+      el('brief-form').hidden = false; el('edit-brief').hidden = true; measureBrief(); el('brief-edit').focus();
     };
-    el('brief-discard').onclick = () => { el('brief-form').hidden = true; el('edit-brief').hidden = false; el('edit-brief').focus(); };
+    el('brief-discard').onclick = () => { notice(''); el('brief-form').hidden = true; el('edit-brief').hidden = false; measureBrief(); el('edit-brief').focus(); };
     el('brief-form').onsubmit = async event => {
       event.preventDefault();
       const view = selected, text = el('brief-edit').value.trim();
       if (!view?.room || !status) return;
       if (!text || utf8Bytes(text) > LIMITS.briefBytes) { notice('The brief must be 1 to ' + LIMITS.briefBytes + ' UTF-8 bytes.'); return; }
       if (await change(commandPath(view.id, 'editBrief'), { text }, view.room) && selected === view) {
-        el('brief-form').hidden = true; el('edit-brief').hidden = !actionsOf(view.room).includes('editBrief'); el('edit-brief').focus();
+        el('brief-form').hidden = true; el('edit-brief').hidden = !actionsOf(view.room).includes('editBrief'); measureBrief(); el('edit-brief').focus();
       }
     };
     window.addEventListener('hashchange', () => { const id = location.hash.slice(1); if (validId(id)) select(id); else if (!id) showList(); });
   }
   function handOff() {
+    if (active) { withhold('gone'); return; } // The feature disappeared under a running dashboard: show nothing until it is back.
     handedOff = true; if (timer) clearInterval(timer);
-    if (active) { withhold('invalidResponse'); return; } // The feature disappeared under a running dashboard: show nothing.
     notice(''); el('new-room').disabled = false; el('rooms').hidden = false; el('empty').textContent = initialEmptyText;
     for (const [target, k, handler] of parked) target[k] = handler;
     startV1();

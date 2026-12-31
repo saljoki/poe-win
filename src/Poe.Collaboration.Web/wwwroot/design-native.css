@@ -30,11 +30,11 @@
   --row:minmax(0,1fr); --at:1;              /* a turn: its heading above its text, or beside it */
 }
 /* Segoe UI's x-height is half its size, so this changes nothing on Windows and brings a stand-in to the same size elsewhere. */
-body { font-size:14px; line-height:20px; font-size-adjust:.5; }
-h1 { font:600 20px/28px var(--large); }
-h2,h3,h4 { font-size:14px; line-height:20px; }
-small,.byline time,.connection,.design-field,.tab-badge,.pill { font-size:13px; }
-.prose { font-size:15px; line-height:22px; }
+body { font-size:.875rem; line-height:1.25rem; font-size-adjust:.5; }
+h1 { font:600 1.25rem/1.75rem var(--large); }
+h2,h3,h4 { font-size:.875rem; line-height:1.25rem; }
+small,.byline time,.connection,.design-field,.tab-badge,.pill { font-size:.8125rem; }
+.prose { font-size:.9375rem; line-height:1.375rem; }
 
 /* Controls: a faint outline, a firmer edge under what you type in. */
 button,select,summary { cursor:default; }
@@ -43,7 +43,7 @@ button:hover { background:light-dark(#f9f9f980,#ffffff17) padding-box; }
 button:active { color:var(--quiet); }
 button.primary { border-color:var(--action); background:var(--action); color:var(--on-action); }
 input,select,textarea { border-color:var(--stroke); border-bottom-color:var(--edge); background:var(--field) padding-box; }
-textarea { padding:.45rem .7rem; font-size:15px; line-height:22px; }
+textarea { padding:.45rem .7rem; font-size:.9375rem; line-height:1.375rem; }
 input:not([type=checkbox]):focus,textarea:focus { outline:2px solid transparent; border-color:var(--edge); border-bottom-color:var(--ink); box-shadow:inset 0 -1px var(--ink); background:light-dark(#fff,#1e1e1e); }
 input[type=checkbox] { appearance:none; display:inline-grid; place-items:center; width:1.25rem; height:1.25rem; border:1px solid var(--edge); }
 input[type=checkbox]:checked { border-color:var(--action); background:var(--action); }
@@ -78,14 +78,14 @@ dialog { border-radius:8px; }
 .room-agents[data-runtime=synthetic],.room-agents[data-runtime=mixed],.tag { padding:0 .5rem; border:1px solid transparent; border-radius:var(--radius); background:light-dark(#0000001a,#ffffff24); color:var(--ink); font-weight:600; }
 .alpha-banner { margin:0; padding:.25rem var(--side) 0; }
 .alpha-banner[data-runtime=synthetic],.alpha-banner[data-runtime=mixed] { margin:.25rem var(--side) .5rem; padding:.75rem 1rem; border:1px solid var(--stroke); border-radius:var(--radius); color:var(--ink); }
-#notice,#create-error,.release-error { border:1px solid var(--stroke); border-radius:var(--radius); font-weight:400; }
+#notice,#create-error,#compose-error,.release-error { border:1px solid var(--stroke); border-radius:var(--radius); font-weight:400; }
 #notice { margin:.25rem var(--side) .5rem; }
 #empty { padding:1.5rem var(--side); }
 .room-content>*,.focus>* { margin:0; }
 #brief-section { --back:var(--ground); padding:0 var(--side) 1rem; background:var(--back); }
 /* The upper pane has a line under it while there is more to scroll to. It stops short of the scrollbar. */
 .focus { background:linear-gradient(var(--back) 0 0) 0 100%/100% 1rem no-repeat local,linear-gradient(var(--edge) 0 0) 0 100%/calc(100% - 1rem) 1px no-repeat var(--back); }
-#brief-section h2 { color:var(--quiet); font-size:13px; font-weight:400; }
+#brief-section h2 { color:var(--quiet); font-size:.8125rem; font-weight:400; }
 #brief-text { max-width:54rem; }
 #brief-form { max-width:54rem; margin-top:.75rem; }
 #brief-form label { display:block; margin-bottom:.35rem; }
@@ -97,7 +97,7 @@ dialog { border-radius:8px; }
 .now,.stopped,#compose { grid-column:1/-2; }
 :is(.now,.stopped):not([hidden])~#compose { grid-column:-2/-1; }
 .stopped:has(~.now:not([hidden])) { grid-column:1/-1; }
-.now h2,#synthesis .lead { font:600 28px/36px var(--large); text-wrap:balance; }
+.now h2,#synthesis .lead { font:600 1.75rem/2.25rem var(--large); text-wrap:balance; }
 .now p { margin-top:.35rem; }
 .now-help { margin-left:.75rem; color:var(--quiet); }
 .outcome { display:grid; grid-column:1/-1; grid-template-columns:subgrid; row-gap:1.25rem; }
@@ -115,12 +115,12 @@ dialog { border-radius:8px; }
 #disagreements li { margin:.25rem 0 1.1rem; }
 #disagreements strong { font-weight:400; }
 #disagreements small { color:var(--quiet); }
-#disagreements .prose { font-size:17px; line-height:24px; }
+#disagreements .prose { font-size:1.0625rem; line-height:1.5rem; }
 .stopped { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem 1.5rem; padding:.9rem 1rem 1rem; border:1px solid var(--stroke); border-radius:var(--radius); }
 .stopped:not(:has(~#compose:not([data-closed=true]))) { grid-column:1/-1; }
 [data-state=stopped] .stopped,[data-state=failed] .stopped { background:var(--stop); }
 .room-hold { flex:1 1 24rem; }
-.stopped .lead { display:block; font:600 20px/28px var(--large); }
+.stopped .lead { display:block; font:600 1.25rem/1.75rem var(--large); }
 #room-recovery { margin:0; }
 
 /* The lower pane: a column for each agent. A note after the last turn of a stage has the whole row. */
@@ -148,7 +148,7 @@ dialog { border-radius:8px; }
 .byline .number { position:absolute; left:0; color:var(--quiet); }
 .byline .to,.byline:not(:has(.to)) .kind { margin-right:.25rem; }
 [data-seat] .kind { text-transform:lowercase; }
-.byline :is(.kind,.to) { color:inherit; font-size:14px; }
+.byline :is(.kind,.to) { color:inherit; font-size:.875rem; }
 .stage-turns :is(.body,.turn-state,.more) { grid-column:var(--at); margin:0; }
 .more { justify-self:start; overflow-anchor:none; }  /* the text opens below the reader's place */
 .more:hover { background:none; }
@@ -176,9 +176,9 @@ dialog { border-radius:8px; }
 #alpha-roster>* { margin:0; padding:1rem var(--side) 0; border-top:1px solid var(--line); background:var(--layer); }
 #alpha-roster>#create { padding-block:1.25rem 1.5rem; background:var(--sheet); }
 #alpha-roster #brief { min-height:12rem; }
-.guidance,.create-fields small { font-size:13px; line-height:18px; }
+.guidance,.create-fields small { font-size:.8125rem; line-height:1.125rem; }
 #hold-accounts { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(20rem,100%),1fr)); gap:0 var(--gutter); }
-.release-form input[type=datetime-local] { min-width:14rem; }
+.release-form input[type=datetime-local] { min-width:min(14rem,100%); }
 
 /* The rooms, one to a line. */
 .shell>#rooms { flex:1; padding:1.25rem var(--side) 2rem; background:var(--layer); }
@@ -223,6 +223,7 @@ dialog { border-radius:8px; }
   [data-seats="2"] { --n:2; }
   [data-seats] #messages:not([data-only]) { --row:minmax(0,1fr); --at:1; }
   .turns-head { position:sticky; top:0; z-index:1; }
+  html { scroll-padding-top:3.5rem; }
   #messages:not([data-only]) [data-kind=steer]:not([data-seat]~:has(~[data-seat])) { grid-template-columns:subgrid; --at:2/-1; }
   #create .create-fields { grid-template-columns:repeat(3,minmax(0,1fr)); gap:1.25rem var(--gutter); }
   #create #brief-field { display:flex; flex-direction:column; grid-column:1/-2; grid-row:1/span 6; }
@@ -235,6 +236,7 @@ dialog { border-radius:8px; }
   [data-alpha=on] .shell:has(#room-content:not([hidden])) { height:100dvh; }
   .shell:has(#room-content:not([hidden])) :is(main,#panel-collaborate:not([hidden]),#room-content) { display:flex; flex:1; flex-direction:column; min-height:0; }
   [data-alpha=on] #room-content>* { flex:none; }
+  [data-alpha=on] #brief-text[data-open] { max-height:12rem; overflow-y:auto; }  /* a long brief leaves room for the panes */
   [data-alpha=on] #room-content>:is(.focus,.conversation) { overflow-y:auto; scrollbar-gutter:stable; }
   [data-alpha=on] #room-content>.focus { flex:0 1 auto; }
   [data-alpha=on] #room-content>.conversation { flex:1 1 14rem; min-height:14rem; scroll-padding-top:3.5rem; }
@@ -244,7 +246,7 @@ dialog { border-radius:8px; }
 }
 @media(max-width:46rem) {
   :root { --side:1rem; --gutter:1.5rem; }
-  .now h2,#synthesis .lead { font-size:24px; line-height:32px; }
+  .now h2,#synthesis .lead { font-size:1.5rem; line-height:2rem; }
   .now-help { display:block; margin:.25rem 0 0; }
   #brief-text { --brief:3; }
   .design-field { margin-left:auto; }

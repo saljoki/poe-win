@@ -341,8 +341,8 @@ This step needs a build that includes A01 ([#184](https://github.com/saljoki/poe
    Run preflight. `rooms.config` must say `Shape accepted (Alpha Rooms profile ...)`. It refuses `AlphaRoom` alongside another switch that is on. Leave `Seats` out: preflight and the host accept one Claude and one Codex seat here, but the host does not let you use them (Part F).
 3. Start the host (C5) and open the dashboard. **No room is created automatically.** The workspace must say **Practice agents**, and so must every room you open. A missing dashboard or API is a failed check: stop and report it.
 4. Create a room: a title, a made-up brief (for example, "Compare a short walkthrough with a checklist for onboarding"), Roundtable, and two eligible agents with different roles. Start it. Check the independent assessments, the attributed peer replies and the synthesis. Repeat with three agents.
-5. In a running room, pause it, add a steer, then resume it. Cancel a second room while it runs. If the dashboard reports a conflict, refresh it and decide again.
-6. Stop the host, start it again and reopen both rooms. The room IDs, message order, your steer, the final states and the synthesis must be unchanged. There must be no duplicate turns. Repeat after you sign out and after a reboot.
+5. In a running room, pause it, send a note under **Note to all agents**, then resume it. Cancel a second room while it runs. If the dashboard reports a conflict, refresh it and decide again.
+6. Stop the host, start it again and reopen both rooms. The room IDs, message order, your note, the final states and the synthesis must be unchanged. There must be no duplicate turns. Repeat after you sign out and after a reboot.
 7. **Rollback of the profile.** Stop the host, restore the `pilot.json` from step 1 and start the host again. The earlier profile returns. Before you roll back the **program** (H2), cancel the active Alpha room and let it settle, or keep the stopped data folder for repair with an Alpha-capable build. Never delete the store to clear a stuck turn.
 
 ### D4. Record the evidence (Automatic)

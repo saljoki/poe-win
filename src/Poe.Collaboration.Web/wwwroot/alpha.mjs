@@ -419,8 +419,8 @@ export const stateText = room => isStopped(room) ? 'Stopped' : STATE_TEXT[room.s
 export const isPrompt = m => m.kind === 'peerRequest' && (m.agentId ?? null) === null;
 export const ACTION_TEXT = { start: 'Start room', pause: 'Pause', resume: 'Resume', cancel: 'Cancel room', again: 'Same brief again' };
 
-// A sentence ends before a capital, a figure or the end of the line, and is longer than "Dr." or "e.g.".
-export const FIRST_SENTENCE = /^.{11,139}?[.?!](?=\s+[^\p{Ll}\s]|\s*$)/u;
+// A sentence ends before a capital, a figure or the end of the line, but not at an abbreviation such as "vs." or "No.".
+export const FIRST_SENTENCE = /^.{11,139}?[.?!](?<!\b(?:vs|approx|ca|cf|incl|e\.g|i\.e|Dr|Mrs?|Ms|Prof|Fig|No|Nr|St)\.)(?=\s+[^\p{Ll}\s]|\s*$)/u;
 // What opens an item of a list: "1. ", "2) ", "- ".
 export const LIST_MARK = /^\s*(\d{1,2}[.)]|[-*•])\s+/;
 // A room without a name of its own takes the first sentence of its brief, cut at a word to what a list can show.

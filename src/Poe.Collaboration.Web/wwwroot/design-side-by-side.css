@@ -126,7 +126,9 @@ button:not(.primary):is(.surface-card *,dialog *) { background:var(--ground); }
 #compose { padding:.5rem var(--pad) .625rem; }
 [data-alpha=on] #compose:not([data-closed=true]) { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:.25rem .5rem; margin:0; }
 [data-alpha=on] .message-field,[data-alpha=on] #compose .submit-row { display:contents; }
-#message-label,#compose-state { grid-column:1/-1; }
+#message-label,#compose-state,#compose-error { grid-column:1/-1; }
+[data-alpha=on] #compose-error { margin:0; padding-block:.35rem; }
+#compose-state:has(~#compose-error:not(:empty)),.submit-row:has(+#compose-error:not(:empty)) #compose-state { display:none; }
 [data-alpha=on] #message-label { margin:0; }
 [data-alpha=on] #message { min-height:2.75rem; max-height:7.5rem; field-sizing:content; resize:none; }
 [data-alpha=on] #compose button { align-self:end; }
@@ -232,6 +234,7 @@ button:not(.primary):is(.surface-card *,dialog *) { background:var(--ground); }
     #compose .submit-row { display:flex; flex-wrap:nowrap; grid-column:-2/-1; align-items:center; margin:0; padding-right:var(--pad); }
     #compose button { flex:none; margin-left:.25rem; }
     #compose-state { line-height:1.0625rem; }
+    #compose-error { grid-column:2/-1; margin:0 var(--pad); }
   }
 }
 

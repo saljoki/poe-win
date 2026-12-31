@@ -253,6 +253,10 @@ el('create').onsubmit=async event=>{
     el('create-dialog').close(); el('create').reset();
   }
 };
+// The link is not an address: following it as one would leave the open room, or the surface on show.
+document.querySelector('.skip').addEventListener('click',event=>{event.preventDefault();
+  const surface=workspace?.getActiveSurface() ?? 'collaborate',title=surface==='collaborate' ? el('room-title') : el('panel-'+surface).querySelector('h1,h2,h3');
+  if (title) {title.tabIndex=-1;title.focus();}});
 window.addEventListener('hashchange',()=>{if (!v1Active) return;const id=location.hash.slice(1);if (validId(id)) select(id); else if (!id) showList();});
 // The v1 controller runs only when the host does not mount the alpha routes (GET /alpha/status is 404).
 function startV1() {
