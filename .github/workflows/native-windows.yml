@@ -84,6 +84,10 @@ jobs:
           tests/Poe.Collaboration.Web.Tests/alpha-browser.cjs
           tests/Poe.Collaboration.Web.Tests/workspace-browser.mjs
           tests/Poe.Collaboration.Web.Tests/Features/Memory/memory-browser.mjs
+      - name: Exercise the room page in its other two designs
+        if: ${{ !cancelled() }}
+        run: |
+          for design in native ledger; do POE_DESIGN=$design node tests/Poe.Collaboration.Web.Tests/alpha-browser.cjs; done
       - name: Exercise the Alpha dashboard against a real loopback host with synthetic agents
         if: ${{ !cancelled() }}
         run: dotnet run --project tests/Poe.Collaboration.Integration.Tests -c Release -- --alpha-serve tests/Poe.Collaboration.Web.Tests/alpha-host-browser.cjs

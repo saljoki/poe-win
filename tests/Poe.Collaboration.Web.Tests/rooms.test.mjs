@@ -59,7 +59,7 @@ test('cursor resumes after an interrupted request, accepts invisible events, rej
   assert.deepEqual(rows,[2,9]);assert.deepEqual(seen.map(p=>new URL(p,origin).searchParams.get('after')),['0','3','3','7','7','7']);
 });
 test('local assets have no network dependencies, HTML interpreters or inline handlers',async()=>{
-  for(const file of ['rooms.js','api.mjs','index.html','rooms.css']){
+  for(const file of ['rooms.js','api.mjs','index.html','rooms.css','design.js','design-side-by-side.css','design-native.css','design-ledger.css']){
     const source=await readFile(new URL('../../src/Poe.Collaboration.Web/wwwroot/'+file,import.meta.url),'utf8');
     assert.doesNotMatch(source,/https?:\/\/|\.innerHTML|insertAdjacentHTML|document\.write|\beval\s*\(|<[^>]+\son\w+=/i);
   }

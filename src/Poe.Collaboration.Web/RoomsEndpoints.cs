@@ -52,7 +52,9 @@ public static class RoomsEndpoints
             ("/collaboration/","index.html","text/html"),("/collaboration/rooms.js","rooms.js","text/javascript"),
             ("/collaboration/api.mjs","api.mjs","text/javascript"),("/collaboration/rooms.css","rooms.css","text/css"),
             ("/collaboration/workspace.mjs","workspace.mjs","text/javascript"),("/collaboration/surfaces.mjs","surfaces.mjs","text/javascript"),
-            ("/collaboration/alpha.mjs","alpha.mjs","text/javascript"),("/collaboration/alpha-ui.mjs","alpha-ui.mjs","text/javascript")];
+            ("/collaboration/alpha.mjs","alpha.mjs","text/javascript"),("/collaboration/alpha-ui.mjs","alpha-ui.mjs","text/javascript"),
+            ("/collaboration/design.js","design.js","text/javascript"),("/collaboration/design-side-by-side.css","design-side-by-side.css","text/css"),
+            ("/collaboration/design-native.css","design-native.css","text/css"),("/collaboration/design-ledger.css","design-ledger.css","text/css")];
         // Only a host that mounted the memory feature asks for this. Otherwise the page is served as it stands.
         if (memory)
             assets=[..assets,("/collaboration/features/memory/memory-ui.mjs","memory-ui.mjs","text/javascript"),

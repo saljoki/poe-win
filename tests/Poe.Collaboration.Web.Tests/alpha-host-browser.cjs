@@ -48,11 +48,11 @@ if (!host || !process.env.ALPHA_CLIENT_PFX || !stateFile) { console.error('Set A
     pass('real host: dashboard discovers /api/v2/collaboration and says that its agents are for practice');
 
     if (phase === 'journey') {
-      const selectable = await page.locator('#alpha-agents li').count();
+      const selectable = await page.locator('.agent-option[data-selectable=true]').count();
       assert.ok(selectable >= 3, 'three fixture agents listed');
       const rooms = [];
       for (const [title, seats] of [['Two-seat alpha room', 2], ['Three-seat alpha room', 3]]) {
-        await page.getByRole('button', { name: 'New room' }).click();
+        if (rooms.length) await page.getByRole('button', { name: 'New room' }).click(); // the first page has the form
         await page.getByLabel('Room name').fill(title);
         await page.getByLabel('Brief', { exact: true }).fill('Compare a short walkthrough with a checklist for onboarding.');
         const boxes = page.locator('#agent-options input[type=checkbox]:not([disabled])');
@@ -70,7 +70,10 @@ if (!host || !process.env.ALPHA_CLIENT_PFX || !stateFile) { console.error('Set A
           await page.getByRole('button', { name: 'Save brief' }).click();
           await page.locator('#brief-text').getByText('new operators', { exact: false }).waitFor();
         }
-        await page.getByRole('button', { name: 'Start', exact: true }).click();
+        const plan = await page.locator('#messages .turn').evaluateAll(all => all.map(t => t.dataset.kind + ' ' + t.dataset.seat + ' ' + t.dataset.state));
+        const each = kind => Array.from({ length: seats }, (_, i) => kind + ' ' + i + ' waiting');
+        assert.deepEqual(plan, [...each('assessment'), ...each('peerReply'), 'synthesis 0 waiting'], 'a draft shows the turns the host plans');
+        await page.getByRole('button', { name: 'Start room' }).click();
         // With ALPHA_CONTROLS=1 (a host whose turns take a few seconds) steering, pause and resume are required.
         if (process.env.ALPHA_CONTROLS === '1') {
           await page.getByRole('button', { name: 'Pause' }).waitFor();
@@ -83,17 +86,18 @@ if (!host || !process.env.ALPHA_CLIENT_PFX || !stateFile) { console.error('Set A
               await page.waitForTimeout(50);
             }
           }
-          await act(async () => { await page.getByRole('textbox', { name: 'Steering message' }).fill('Keep the comparison to three points.');
-            await page.getByRole('button', { name: 'Send steer' }).click(); },
+          await act(async () => { await page.getByRole('textbox', { name: 'Note to all agents' }).fill('Keep the comparison to three points.');
+            await page.getByRole('button', { name: 'Send note' }).click(); },
             () => page.locator('#messages article[data-kind=steer]').getByText('Keep the comparison to three points.').waitFor({ timeout: 90000 }));
           await act(() => page.getByRole('button', { name: 'Pause' }).click(), () => state('Paused'));
-          assert.match(await page.locator('#room-hold').innerText(), /^Paused: by the operator\./);
+          assert.ok(await page.locator('#stopped').isHidden(), 'the operator knows who paused it');
+          assert.equal(await page.locator('#messages .turn[data-state=running]').count(), 0);
           await shot('host-' + seats + '-seat-paused');
           await page.getByRole('button', { name: 'Resume' }).click();
           await state('Running');
           pass('real host: steer, pause and resume on the ' + seats + '-seat room');
         }
-        await state('Completed');
+        await state('Finished');
         await page.locator('#messages article[data-kind=assessment]').first().waitFor();
         assert.equal(await page.locator('#messages article[data-kind=assessment]').count(), seats);
         assert.equal(await page.locator('#room-agents').innerText(), 'Practice agents');
@@ -102,9 +106,11 @@ if (!host || !process.env.ALPHA_CLIENT_PFX || !stateFile) { console.error('Set A
         await page.locator('#show-prompts').check();
         assert.equal(await page.locator('#messages article[data-kind=peerRequest]').count(), seats);
         assert.ok((await page.locator('#synthesis').innerText()).length > 0);
-        assert.equal(await page.locator('#actions button').count(), 0);
-        rooms.push({ title, seats, messages: await page.locator('#messages article').allInnerTexts(), synthesis: await page.locator('#synthesis').innerText(),
-          brief: await page.locator('#brief-text').innerText() });
+        assert.equal(await page.locator('#messages .turn').count(), 0, 'every turn of the plan is written');
+        assert.equal(await page.locator('#count').innerText(), (2 * seats + 1) + ' of ' + (2 * seats + 1) + ' written');
+        assert.deepEqual(await page.locator('#actions button').allInnerTexts(), ['Same brief again']);
+        rooms.push({ title, seats, messages: await page.locator('#messages article').allTextContents(), synthesis: await page.locator('#synthesis').innerText(),
+          brief: await page.locator('#brief-text').textContent() });
         await page.locator('#show-prompts').uncheck();
         await shot('host-' + seats + '-seat-completed');
         pass('real host: ' + seats + '-seat room created, started and completed with assessments and synthesis');
@@ -116,30 +122,29 @@ if (!host || !process.env.ALPHA_CLIENT_PFX || !stateFile) { console.error('Set A
       for (let i = 0; i < 2; i++) { await boxes.nth(i).check(); await page.locator('#agent-options .participant-role:not([disabled])').nth(i).fill('R' + i); }
       await page.getByRole('button', { name: 'Create room' }).click();
       await state('Draft');
-      await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await page.getByRole('button', { name: 'Cancel room' }).click();
       await state('Cancelled');
       pass('real host: draft room cancelled');
       fs.writeFileSync(stateFile, JSON.stringify(rooms));
     } else {
       const rooms = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
       for (const r of rooms) {
-        // This phase runs at a phone's width, where an open room hides the list.
-        await page.getByRole('button', { name: 'Room overview' }).click();
+        await page.getByRole('button', { name: 'All rooms' }).click();
         await page.locator('#room-list button').filter({ hasText: r.title }).click();
         await page.getByRole('heading', { name: r.title, level: 1 }).waitFor();
-        await state('Completed');
+        await state('Finished');
         await page.locator('#room-facts > summary').click();
-        await page.locator('#transcript > summary').click();
         await page.locator('#show-prompts').check();
         await page.locator('#messages article').nth(r.messages.length - 1).waitFor();
         // The retained transcript is the same transcript, in the same order.
-        const texts = (await page.locator('#messages article').allInnerTexts()).map(t => t.replace(/\d{1,2}:\d{2}( [AP]M)?/g, ''));
+        const texts = (await page.locator('#messages article').allTextContents()).map(t => t.replace(/\d{1,2}:\d{2}( [AP]M)?/g, ''));
         assert.deepEqual(texts, r.messages.map(t => t.replace(/\d{1,2}:\d{2}( [AP]M)?/g, '')));
         assert.equal(await page.locator('#synthesis').innerText(), r.synthesis);
-        assert.equal(await page.locator('#brief-text').innerText(), r.brief);
+        assert.equal(await page.locator('#brief-text').textContent(), r.brief);
         await shot('host-reopen-' + r.seats + '-seat');
         pass('real host after restart: ' + r.title + ' reopened with identical transcript, brief and synthesis');
       }
+      await page.getByRole('button', { name: 'All rooms' }).click();
       assert.match(await page.locator('#room-list').textContent(), /Cancelled alpha room\s*Cancelled/);
     }
     assert.deepEqual(errors, []);

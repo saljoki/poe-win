@@ -23,7 +23,7 @@ const attempts=new Map();
 let alpha = null, v1Active = false;
 // Only a phone folds the room's facts. A wider window shows no control to open them again.
 const phone = window.matchMedia('(max-width:46rem)');
-phone.addEventListener('change',()=>{if (!phone.matches) el('room-facts').open=true;});
+phone.addEventListener('change',()=>{if (v1Active && !phone.matches) el('room-facts').open=true;});
 const workspace = initWorkspace({ getSelectedRoomId: () => alpha?.active ? alpha.selectedId : selected?.id ?? null });
 const closed = state => ['completed','cancelled','failed'].includes(state);
 const agent = id => agents.find(a => a.agentId === id);
@@ -56,8 +56,8 @@ function renderList() {
   if (signature === listStamp) return;
   listStamp = signature;
   const buttons = rooms.map(room => {
-    const button = text('button',room.title,'room-link'); button.type = 'button';
-    button.setAttribute('aria-current',selected?.id===room.roomId ? 'page' : 'false'); button.append(text('small',label(room.state)));
+    const button = text('button','','room-link'); button.type = 'button';
+    button.setAttribute('aria-current',selected?.id===room.roomId ? 'page' : 'false'); button.append(text('strong',room.title,'room-name'),' ',text('small',label(room.state),'room-result'));
     button.onclick = () => select(room.roomId); return button;
   });
   el('room-list').replaceChildren(...buttons);
@@ -129,7 +129,7 @@ function renderRoom(view) {
   const disagreements = turns.flatMap(t=>t.disagreements ?? []);
   el('outcome').hidden = !view.synthesis && !disagreements.length;
   el('synthesis').textContent = view.synthesis?.content ?? 'No synthesis recorded.';
-  el('disagreements').replaceChildren(...(disagreements.length ? disagreements : ['None recorded.']).map(d=>text('li',d)));
+  el('disagreements').replaceChildren(...(disagreements.length ? disagreements.map(d=>text('li',d)) : [text('li','None recorded.','none')]));
 }
 function toggle() {
   const disabled = pending || !selected?.room || closed(selected.room.state);
@@ -223,7 +223,7 @@ el('more-rooms').onclick=()=>{roomPages++;void refresh();};
 function showAgents() {
   const existing=new Set([...el('agent-options').querySelectorAll('input[type=checkbox]')].map(n=>n.value));
   el('agent-options').append(...agents.filter(a=>a.enabled && a.policyStatus==='permitted' && !existing.has(a.agentId)).map(a=>{
-    const wrap=text('div',''), choice=document.createElement('input'); choice.type='checkbox'; choice.value=a.agentId;
+    const wrap=text('div','','agent-option'), choice=document.createElement('input'); choice.type='checkbox'; choice.value=a.agentId;
     const name=text('label',''); name.append(choice,document.createTextNode(a.modelId));
     const role=document.createElement('input'); role.className='participant-role'; role.type='text'; role.maxLength=128;
     role.placeholder='Room role'; role.setAttribute('aria-label','Room role for '+a.modelId); role.disabled=true;

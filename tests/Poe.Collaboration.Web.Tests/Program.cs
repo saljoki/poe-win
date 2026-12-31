@@ -76,9 +76,10 @@ async Task<byte[]> Send(string path,int expected,byte[]? body=null,string? ident
 }
 void Check(bool value,string detail){if(!value)throw new Exception(detail);checks++;}
 foreach(var (url,asset) in new[]{
-    ("/collaboration/","Poe Rooms"),("/collaboration/rooms.js","refresh"),("/collaboration/api.mjs","ApiError"),
+    ("/collaboration/","<title>Poe</title>"),("/collaboration/rooms.js","refresh"),("/collaboration/api.mjs","ApiError"),
     ("/collaboration/rooms.css",":root"),("/collaboration/workspace.mjs","initWorkspace"),("/collaboration/surfaces.mjs","SURFACES"),
-    ("/collaboration/alpha.mjs","parseRoom"),("/collaboration/alpha-ui.mjs","bootAlpha")})
+    ("/collaboration/alpha.mjs","parseRoom"),("/collaboration/alpha-ui.mjs","bootAlpha"),("/collaboration/design.js","poe.design"),
+    ("/collaboration/design-side-by-side.css","--ground"),("/collaboration/design-native.css","--ground"),("/collaboration/design-ledger.css","--ground")})
 {
     await Send(url,401,identity:null);
     var bytes=await Send(url,200);

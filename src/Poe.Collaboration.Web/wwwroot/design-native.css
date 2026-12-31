@@ -1,0 +1,253 @@
+/* Native: a Windows 11 app. One window on Mica grey and two panes: the upper one holds what matters now, the lower one the
+   turns, a column for each agent. The neutrals are WinUI's own, light and dark, and follow Windows. There is no accent. */
+:root {
+  color-scheme:light dark;
+  --ground:light-dark(#f3f3f3,#202020);
+  --layer:light-dark(#f9f9f9,#272727);      /* the lower pane */
+  --sheet:light-dark(#fff,#2c2c2c);         /* the upper pane */
+  --field:light-dark(#ffffffb3,#ffffff0f);
+  --ink:light-dark(#1b1b1b,#fff);
+  --quiet:light-dark(#0000009c,#ffffffc9);
+  --line:light-dark(#00000017,#ffffff17);
+  --stroke:light-dark(#0000001a,#ffffff1c); /* round a control */
+  --edge:light-dark(#0000007a,#ffffff8b);   /* under a text field */
+  --action:light-dark(#1b1b1b,#fff);
+  --on-action:light-dark(#fff,#000);
+  --action-hover:light-dark(#333,#dcdcdc);
+  --hover:light-dark(#0000000a,#ffffff10);
+  --mark:light-dark(#fff4ce,#433519);
+  --on-mark:var(--ink);
+  --stop:light-dark(#fde7e9,#442726);
+  --stop-ink:light-dark(#b3261a,#ff99a4);
+  --focus:var(--ink);
+  --tool:"Segoe UI Variable Text","Segoe UI Variable","Open Sans","Segoe UI",system-ui,sans-serif;
+  --large:"Segoe UI Variable Display","Segoe UI Variable","Open Sans","Segoe UI",system-ui,sans-serif;
+  --radius:4px;
+  --gap:2rem;
+  --gutter:2.5rem;
+  --side:max(2rem,calc(50% - 57.5rem));     /* the panes run to the window's edge, their text stops at 1840 pixels */
+  --n:1;                                    /* columns */
+  --row:minmax(0,1fr); --at:1;              /* a turn: its heading above its text, or beside it */
+}
+/* Segoe UI's x-height is half its size, so this changes nothing on Windows and brings a stand-in to the same size elsewhere. */
+body { font-size:14px; line-height:20px; font-size-adjust:.5; }
+h1 { font:600 20px/28px var(--large); }
+h2,h3,h4 { font-size:14px; line-height:20px; }
+small,.byline time,.connection,.design-field,.tab-badge,.pill { font-size:13px; }
+.prose { font-size:15px; line-height:22px; }
+
+/* Controls: a faint outline, a firmer edge under what you type in. */
+button,select,summary { cursor:default; }
+button { padding:.3rem .75rem; border-color:var(--stroke); border-bottom-color:light-dark(#00000033,#ffffff12); background:var(--field) padding-box; font-weight:400; }
+button:hover { background:light-dark(#f9f9f980,#ffffff17) padding-box; }
+button:active { color:var(--quiet); }
+button.primary { border-color:var(--action); background:var(--action); color:var(--on-action); }
+input,select,textarea { border-color:var(--stroke); border-bottom-color:var(--edge); background:var(--field) padding-box; }
+textarea { padding:.45rem .7rem; font-size:15px; line-height:22px; }
+input:not([type=checkbox]):focus,textarea:focus { outline:2px solid transparent; border-color:var(--edge); border-bottom-color:var(--ink); box-shadow:inset 0 -1px var(--ink); background:light-dark(#fff,#1e1e1e); }
+input[type=checkbox] { appearance:none; display:inline-grid; place-items:center; width:1.25rem; height:1.25rem; border:1px solid var(--edge); }
+input[type=checkbox]:checked { border-color:var(--action); background:var(--action); }
+input[type=checkbox]:checked::before { content:""; width:.6rem; height:.35rem; margin-top:-.2rem; border:solid var(--on-action); border-width:0 0 2px 2px; rotate:-45deg; }
+input[type=checkbox]:disabled { opacity:.5; }
+label,legend { font-weight:400; }
+:focus-visible { outline-width:2px; outline-offset:1px; }
+.bar>button,.more,#copy-answer,#open-all { border-color:transparent; background:none; }
+:is(.bar>button,[data-alpha=on] .actions button:not(.primary),.room-link,#copy-answer,#open-all):hover { background:var(--hover); }
+dialog { border-radius:8px; }
+
+/* A pivot chooses a surface, or whose turns to show. The short bar marks the choice. */
+.seat-filter { display:flex; flex-wrap:wrap; min-width:0; }
+.surface-tabs { gap:0; margin-left:-.75rem; }
+.surface-tab,.seat-filter button { position:relative; padding:.3rem .75rem; border:1px solid transparent; background:none; color:var(--quiet); text-align:left; overflow-wrap:anywhere; }
+.surface-tab:hover,.seat-filter button:hover { background:none; color:var(--ink); }
+.surface-tab[aria-selected=true],.seat-filter [aria-pressed=true] { border-color:transparent; color:var(--ink); font-weight:400; }
+.surface-tab[aria-selected=true]::after,.seat-filter [aria-pressed=true]::after { content:""; position:absolute; left:calc(50% - .5rem); bottom:0; width:1rem; border-bottom:3px solid var(--ink); border-radius:2px; }
+
+/* The window: command bar, title and brief on grey. */
+.shell { display:flex; flex-direction:column; padding:0; }
+.bar { gap:.25rem .25rem; padding:.4rem var(--side) .15rem; }
+.brand { margin-right:.5rem; }
+.design-field { margin-left:1rem; }
+.top,.surface-panel { padding:0 var(--side); }
+.surface-panel { padding-block:.75rem 2rem; }
+.heading { padding:.25rem var(--side) .75rem; }
+.titles { display:flex; flex-wrap:wrap; align-items:center; gap:.15rem .75rem; }
+.room-mode,h1 { flex-basis:100%; }
+.status-line { margin:0; }
+.room-agents { color:var(--quiet); }
+.room-agents[data-runtime=synthetic],.room-agents[data-runtime=mixed],.tag { padding:0 .5rem; border:1px solid transparent; border-radius:var(--radius); background:light-dark(#0000001a,#ffffff24); color:var(--ink); font-weight:600; }
+.alpha-banner { margin:0; padding:.25rem var(--side) 0; }
+.alpha-banner[data-runtime=synthetic],.alpha-banner[data-runtime=mixed] { margin:.25rem var(--side) .5rem; padding:.75rem 1rem; border:1px solid var(--stroke); border-radius:var(--radius); color:var(--ink); }
+#notice,#create-error,.release-error { border:1px solid var(--stroke); border-radius:var(--radius); font-weight:400; }
+#notice { margin:.25rem var(--side) .5rem; }
+#empty { padding:1.5rem var(--side); }
+.room-content>*,.focus>* { margin:0; }
+#brief-section { --back:var(--ground); padding:0 var(--side) 1rem; background:var(--back); }
+/* The upper pane has a line under it while there is more to scroll to. It stops short of the scrollbar. */
+.focus { background:linear-gradient(var(--back) 0 0) 0 100%/100% 1rem no-repeat local,linear-gradient(var(--edge) 0 0) 0 100%/calc(100% - 1rem) 1px no-repeat var(--back); }
+#brief-section h2 { color:var(--quiet); font-size:13px; font-weight:400; }
+#brief-text { max-width:54rem; }
+#brief-form { max-width:54rem; margin-top:.75rem; }
+#brief-form label { display:block; margin-bottom:.35rem; }
+.room-content:not(:has(>.focus>:not([hidden],[data-closed=true]))) #brief-section { --back:var(--sheet); margin-top:0; padding-block:1.25rem 1.5rem; border-top:1px solid var(--line); }
+
+/* The upper pane: the answer with the open points beside it, or the running turn or the stop with the note box beside it. */
+.focus { --back:var(--sheet); display:grid; grid-template-columns:repeat(var(--n),minmax(0,1fr)); align-items:start; gap:1.25rem var(--gutter); padding:1.25rem var(--side) 1.5rem; border-top:1px solid var(--line); }
+.focus:not(:has(>:not([hidden],[data-closed=true]))) { display:none; }
+.now,.stopped,#compose { grid-column:1/-2; }
+:is(.now,.stopped):not([hidden])~#compose { grid-column:-2/-1; }
+.stopped:has(~.now:not([hidden])) { grid-column:1/-1; }
+.now h2,#synthesis .lead { font:600 28px/36px var(--large); text-wrap:balance; }
+.now p { margin-top:.35rem; }
+.now-help { margin-left:.75rem; color:var(--quiet); }
+.outcome { display:grid; grid-column:1/-1; grid-template-columns:subgrid; row-gap:1.25rem; }
+.answer { grid-column:1/-2; container-type:inline-size; }
+#synthesis { max-width:41rem; }
+#synthesis .lead { display:block; margin:0 min(0px,calc(41rem - 100cqi)) .25rem 0; }  /* the first sentence may run the pane's width */
+.line:has(>.lead) { white-space:normal; }
+.prose { --item:1.35em; }
+#synthesis .line[data-item]+.line[data-item] { margin-top:.35rem; }
+.answer-head { align-items:center; min-height:2rem; margin:0 0 .25rem; }
+#copy-answer { margin-left:auto; }
+#copy-answer,#open-all { margin-right:-.75rem; }
+.open-points { margin:0; }
+.open-points h3 { min-height:2rem; align-content:center; }
+#disagreements li { margin:.25rem 0 1.1rem; }
+#disagreements strong { font-weight:400; }
+#disagreements small { color:var(--quiet); }
+#disagreements .prose { font-size:17px; line-height:24px; }
+.stopped { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem 1.5rem; padding:.9rem 1rem 1rem; border:1px solid var(--stroke); border-radius:var(--radius); }
+.stopped:not(:has(~#compose:not([data-closed=true]))) { grid-column:1/-1; }
+[data-state=stopped] .stopped,[data-state=failed] .stopped { background:var(--stop); }
+.room-hold { flex:1 1 24rem; }
+.stopped .lead { display:block; font:600 20px/28px var(--large); }
+#room-recovery { margin:0; }
+
+/* The lower pane: a column for each agent. A note after the last turn of a stage has the whole row. */
+.conversation { padding:0 var(--side) 2rem; border-top:1px solid var(--line); background:var(--layer); }
+.turns-head { justify-content:flex-end; min-height:3rem; padding:.35rem 0 .6rem; background:var(--layer); }
+.turns-head #count { margin-right:auto; }
+.seat-filter { flex:auto; }
+#participants { margin:0 0 .75rem; }
+[data-alpha=on] .conversation:not(:has(#messages[data-only])) #participants { display:none; }  /* every turn names its agent */
+.stage { position:relative; }
+.stage>h3 { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+.stage+.stage { margin-top:1.75rem; }
+.stage-turns { display:grid; grid-template-columns:repeat(var(--n),minmax(0,1fr)); grid-auto-flow:row dense; gap:1.75rem var(--gutter); }
+#messages .stage-turns>* { display:grid; grid-template-columns:var(--row); align-content:start; gap:.35rem var(--gutter); padding:0; border:0; }
+.stage-turns [data-seat="0"] { grid-column:1; }
+.stage-turns [data-seat="1"] { grid-column:min(2,var(--n)); }
+.stage-turns [data-seat="2"] { grid-column:var(--n); }
+.stage-turns>:not([data-seat]) { grid-column:1/-1; }
+/* Between two turns, a note stands under the turn it follows and a prompt above the reply it asks for, in that agent's column. */
+.stage-turns>[data-kind=peerRequest]:not([data-seat]),[data-seat="0"]~[data-kind=steer]:has(~[data-seat]) { grid-column:1; }
+[data-seat="0"]~[data-kind=peerRequest]:not([data-seat]),[data-seat="1"]~[data-kind=steer]:has(~[data-seat]) { grid-column:min(2,var(--n)); }
+[data-seat="1"]~[data-kind=peerRequest]:not([data-seat]) { grid-column:var(--n); }
+.byline { align-content:start; gap:0 .25rem; min-width:0; }
+.byline:has(.number) { padding-left:1.1rem; }
+.byline .number { position:absolute; left:0; color:var(--quiet); }
+.byline .to,.byline:not(:has(.to)) .kind { margin-right:.25rem; }
+[data-seat] .kind { text-transform:lowercase; }
+.byline :is(.kind,.to) { color:inherit; font-size:14px; }
+.stage-turns :is(.body,.turn-state,.more) { grid-column:var(--at); margin:0; }
+.more { justify-self:start; overflow-anchor:none; }  /* the text opens below the reader's place */
+.more:hover { background:none; }
+.body { max-width:44rem; }
+#messages:not([data-only]) article:not([data-open]) .body { display:-webkit-box; overflow:hidden; -webkit-box-orient:vertical; -webkit-line-clamp:40; }  /* only a turn far longer than the others */
+.turn .byline strong { font-weight:400; }
+.turn[data-state=running] .byline strong,.turn[data-state=stopped] .byline strong { font-weight:600; }
+.turn[data-state=stopped] .turn-state { color:var(--stop-ink); }
+
+/* WinUI's progress ring, beside the time a turn has taken so far. */
+.now .elapsed::before,.turn[data-state=running] .turn-state::before { content:""; display:inline-block; box-sizing:border-box; width:1rem; height:1rem; margin-right:.5rem; border:2px solid; border-color:currentColor currentColor currentColor transparent; border-radius:50%; vertical-align:-.2rem; forced-color-adjust:preserve-parent-color; }
+@media(prefers-reduced-motion:no-preference) {
+  .now .elapsed::before,.turn[data-state=running] .turn-state::before { animation:ring 1.6s linear infinite; }
+  @keyframes ring { to { rotate:1turn; } }
+}
+
+/* The status bar. */
+#room-facts { padding:.35rem var(--side); border-top:1px solid var(--line); }
+#room-facts summary { width:fit-content; font-weight:400; }
+[data-alpha=on] #room-facts dl { display:flex; flex-wrap:wrap; gap:0 .5rem; margin:.35rem 0; }
+[data-alpha=on] #room-facts dd { margin-right:1.25rem; }
+#workspace-summary { margin-top:1rem; }
+
+/* The start page: the brief to the left, what goes with it to the right. The holds and the earlier rooms are the lower pane. */
+#alpha-roster>* { margin:0; padding:1rem var(--side) 0; border-top:1px solid var(--line); background:var(--layer); }
+#alpha-roster>#create { padding-block:1.25rem 1.5rem; background:var(--sheet); }
+#alpha-roster #brief { min-height:12rem; }
+.guidance,.create-fields small { font-size:13px; line-height:18px; }
+#hold-accounts { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(20rem,100%),1fr)); gap:0 var(--gutter); }
+.release-form input[type=datetime-local] { min-width:14rem; }
+
+/* The rooms, one to a line. */
+.shell>#rooms { flex:1; padding:1.25rem var(--side) 2rem; background:var(--layer); }
+.room-link { width:calc(100% + 1.5rem); margin:0 -.75rem; padding:.5rem .75rem; border:0; background:none; }
+.room-link .room-name { font-weight:400; }
+.room-link .room-open { padding:0; background:none; }
+
+/* The page before the alpha host: its rooms stand in a column of their own. */
+.room-link[aria-current=page] { position:relative; background:var(--hover); }
+.room-link[aria-current=page]::before { content:""; position:absolute; top:calc(50% - .5rem); left:0; height:1rem; border-left:3px solid var(--ink); border-radius:2px; }
+
+@media(min-width:46rem) {
+  h1 { flex-basis:auto; }
+  [data-alpha=on] .actions { margin:-3px -.75rem -3px 0; }
+  [data-alpha=on] .actions button:not(.primary) { border-color:transparent; background:none; }
+  [data-alpha=on] #brief-section { display:grid; grid-template-columns:auto minmax(0,1fr); align-items:baseline; column-gap:.75rem; margin-top:-.35rem; }
+  #brief-section>:not(h2) { grid-column:2; }
+  #messages { --row:16rem minmax(0,44rem); --at:2; }
+  [data-seats="2"] #messages:not([data-only]) { --n:2; --row:minmax(0,1fr); --at:1; }
+  [data-alpha=on] #room-list { display:grid; grid-template-columns:minmax(0,1.3fr) auto auto auto minmax(0,2fr) auto; column-gap:1.5rem; margin:0 -.75rem; }
+  [data-alpha=on] .room-link { display:grid; grid-column:1/-1; grid-template-columns:subgrid; width:auto; margin:0; }
+  [data-alpha=on] .room-link .room-name { grid-column:1; }
+  .room-link .room-result { grid-column:2; }
+  .room-link .room-open { grid-column:3; }
+  .room-link .room-kind { grid-column:4; }
+  .room-link .room-answer { grid-column:5; }
+  .room-link .room-when { grid-column:6; text-align:right; }
+  body:not([data-alpha=on]) .shell { display:grid; grid-template:auto 1fr/17rem minmax(0,1fr); }
+  body:not([data-alpha=on]) .bar { grid-column:1/-1; padding-inline:1.25rem; }
+  body:not([data-alpha=on]) #rooms { grid-area:2/1; padding:.75rem 1.25rem; border:0; background:none; }
+  body:not([data-alpha=on]) main { grid-area:2/2; border-left:1px solid var(--line); }
+}
+/* One agent at a time: its turns at a comfortable width, their headings beside them. The line above names it, and nothing is cut short. */
+#messages[data-only] { --n:1; }
+.conversation:has(#messages[data-only]) :is(.more,#open-all,[data-seat] .agent) { display:none; }
+.conversation:has(#messages[data-only="0"]) :is([data-seat]:not([data-seat="0"]),[data-to]:not([data-to="0"])),
+.conversation:has(#messages[data-only="1"]) :is([data-seat]:not([data-seat="1"]),[data-to]:not([data-to="1"])),
+.conversation:has(#messages[data-only="2"]) :is([data-seat]:not([data-seat="2"]),[data-to]:not([data-to="2"])) { display:none; }
+
+@media(min-width:64rem) {
+  :root { --n:3; }
+  [data-seats="2"] { --n:2; }
+  [data-seats] #messages:not([data-only]) { --row:minmax(0,1fr); --at:1; }
+  .turns-head { position:sticky; top:0; z-index:1; }
+  #messages:not([data-only]) [data-kind=steer]:not([data-seat]~:has(~[data-seat])) { grid-template-columns:subgrid; --at:2/-1; }
+  #create .create-fields { grid-template-columns:repeat(3,minmax(0,1fr)); gap:1.25rem var(--gutter); }
+  #create #brief-field { display:flex; flex-direction:column; grid-column:1/-2; grid-row:1/span 6; }
+  #create #brief-field[hidden]~* { grid-column:1/-1; }
+  #create #brief { flex:1; resize:none; }
+  #create .create-fields>* { grid-column:-2/-1; }
+}
+/* In a window of this size the panes scroll and the window does not, so the answer stays in view beside the turns. */
+@media(min-width:64rem) and (min-height:50rem) {
+  [data-alpha=on] .shell:has(#room-content:not([hidden])) { height:100dvh; }
+  .shell:has(#room-content:not([hidden])) :is(main,#panel-collaborate:not([hidden]),#room-content) { display:flex; flex:1; flex-direction:column; min-height:0; }
+  [data-alpha=on] #room-content>* { flex:none; }
+  [data-alpha=on] #room-content>:is(.focus,.conversation) { overflow-y:auto; scrollbar-gutter:stable; }
+  [data-alpha=on] #room-content>.focus { flex:0 1 auto; }
+  [data-alpha=on] #room-content>.conversation { flex:1 1 14rem; min-height:14rem; scroll-padding-top:3.5rem; }
+}
+@media(max-width:63.99rem) {
+  :root { --side:1.5rem; --gutter:2rem; }
+}
+@media(max-width:46rem) {
+  :root { --side:1rem; --gutter:1.5rem; }
+  .now h2,#synthesis .lead { font-size:24px; line-height:32px; }
+  .now-help { display:block; margin:.25rem 0 0; }
+  #brief-text { --brief:3; }
+  .design-field { margin-left:auto; }
+  .turns-head { justify-content:flex-start; }
+  .seat-filter,#open-all { margin-left:-.75rem; }
+}

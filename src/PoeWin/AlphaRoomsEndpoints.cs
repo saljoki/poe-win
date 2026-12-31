@@ -228,9 +228,40 @@ internal static class AlphaRoomsEndpoints
             synthesis = answers.SingleOrDefault(i => i.Item.Kind == PeerWorkKind.Synthesis)?.Answer,
             disagreements = answers.SelectMany(i => i.Disagreements.Select(d => new { agentId = i.Item.To, text = d }))
                 .Distinct().ToArray(),
+            turns = Turns(snapshot).ToArray(),
             updatedAtUtc = snapshot.Events[^1].AtUtc
         };
     }
+
+    // The room's plan with what its history says of each turn. Kind and agent name one turn of the plan. Stored work that
+    // is outside the plan is not listed.
+    static IEnumerable<RoomTurn> Turns(AlphaRoomSnapshot snapshot)
+    {
+        var items = snapshot.State.Items;
+        int number = 0;
+        foreach (var turn in AlphaRooms.Plan(snapshot.Room))
+        {
+            var work = items.LastOrDefault(i => i.Item.Kind == turn.Kind && i.Item.To == turn.To);
+            var state = work switch
+            {
+                { State: PeerItemState.Settled, Status: TurnStatus.Success } => "done",
+                { State: PeerItemState.Claimed } when snapshot.State.State == PeerRoomState.Running => "running",
+                { State: PeerItemState.Claimed or PeerItemState.Settled } => "stopped",
+                _ => "waiting"
+            };
+            // A confirmed stop returned a waiting turn to the queue, so its earlier claim no longer counts.
+            var claim = state == "waiting" ? null
+                : snapshot.Events.LastOrDefault(e => e.Kind == PeerEventKind.Claimed && e.ItemId == work!.Item.ItemId);
+            yield return new(++number, Kind(turn.Kind), turn.To, turn.Reviewed, state, claim?.AtUtc);
+        }
+    }
+
+    static string Kind(PeerWorkKind kind) => kind switch
+    {
+        PeerWorkKind.Assessment => "assessment",
+        PeerWorkKind.Synthesis => "synthesis",
+        _ => "peerReply"
+    };
 
     static IEnumerable<TranscriptMessage> Messages(AlphaRoomSnapshot snapshot)
     {
@@ -244,15 +275,9 @@ internal static class AlphaRoomsEndpoints
             if (e is not { Kind: PeerEventKind.Settled, Status: TurnStatus.Success, ItemId: { } id, Answer: { } answer } ||
                 !items.TryGetValue(id, out var work) || work.Item.Visibility != PeerVisibility.Room)
                 continue;
-            var kind = work.Item.Kind switch
-            {
-                PeerWorkKind.Assessment => "assessment",
-                PeerWorkKind.Synthesis => "synthesis",
-                _ => "peerReply"
-            };
             Guid? recipient = work.Item.Kind == PeerWorkKind.Question && work.Item.ParentId is { } parent && items.TryGetValue(parent, out var reviewed)
                 ? reviewed.Item.To : null;
-            yield return new(e.Sequence, kind, work.Item.To, recipient, answer, e.AtUtc);
+            yield return new(e.Sequence, Kind(work.Item.Kind), work.Item.To, recipient, answer, e.AtUtc);
         }
     }
 
@@ -264,5 +289,6 @@ internal static class AlphaRoomsEndpoints
     sealed record ReleaseRequest([property: JsonRequired] Guid IdempotencyKey, [property: JsonRequired] string AccountKey,
         [property: JsonRequired] Guid RoomId, [property: JsonRequired] long Sequence, [property: JsonRequired] string Reason,
         DateTimeOffset? LimitResetObservedUtc = null, bool? SignInConfirmed = null);
+    sealed record RoomTurn(int Number, string Kind, Guid AgentId, Guid? ToAgentId, string State, DateTimeOffset? StartedUtc);
     sealed record TranscriptMessage(long Sequence, string Kind, Guid? AgentId, Guid? ToAgentId, string Text, DateTimeOffset AtUtc);
 }

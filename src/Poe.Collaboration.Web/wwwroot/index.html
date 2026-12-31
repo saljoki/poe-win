@@ -1,88 +1,88 @@
 <!doctype html>
-<html lang="en">
+<html lang="en-GB">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>Poe Rooms</title>
+  <title>Poe</title>
   <link rel="stylesheet" href="./rooms.css">
+  <link rel="stylesheet" href="./design-side-by-side.css" data-design="side-by-side">
+  <link rel="stylesheet" href="./design-native.css" data-design="native" media="not all">
+  <link rel="stylesheet" href="./design-ledger.css" data-design="ledger" media="not all">
+  <script src="./design.js"></script>
   <script type="module" src="./rooms.js"></script>
 </head>
 <body>
-<a class="skip" href="#room-title">Skip to conversation</a>
+<a class="skip" href="#room-title">Skip to the content</a>
 <div class="shell">
-  <aside class="rail" aria-label="Room navigation">
-    <header class="brand"><span class="mark" aria-hidden="true"></span><span>Poe <b>Rooms</b></span></header>
-    <button id="new-room" class="primary new" type="button"><span aria-hidden="true">＋</span> New room</button>
-    <button id="overview" type="button" data-alpha-only>Room overview</button>
-    <nav aria-labelledby="rooms-label"><h2 id="rooms-label">History</h2><div id="room-list"></div><p class="no-history" data-alpha-only>Your saved conversations will appear here.</p><button id="more-rooms" type="button" hidden>More rooms</button></nav>
-    <div class="connection" id="connection" role="status">Connecting</div>
-  </aside>
+  <header class="bar">
+    <span class="brand">Poe</span>
+    <button id="overview" type="button" data-alpha-only>All rooms</button>
+    <button id="new-room" type="button">New room</button>
+    <span id="connection" class="connection" role="status">Connecting</span>
+    <span class="design-field"><label for="design">Design</label>
+      <select id="design" autocomplete="off"><option value="side-by-side">Side by side</option><option value="native">Native</option><option value="ledger">Ledger</option></select></span>
+  </header>
   <main>
-    <header class="top"><span id="surface-crumb" class="sr-only">Collaborate</span>
-      <div id="workspace-tabs" class="surface-tabs" role="tablist" aria-label="Workspace surfaces"></div></header>
+    <div class="top"><span id="surface-crumb" class="sr-only">Collaborate</span>
+      <div id="workspace-tabs" class="surface-tabs" role="tablist" aria-label="Workspace surfaces"></div></div>
     <p id="alpha-banner" class="alpha-banner" role="note" hidden></p>
     <div id="notice" role="alert" hidden></div>
     <div id="panel-collaborate" role="tabpanel" aria-labelledby="tab-collaborate">
       <div class="heading">
-        <div><p id="room-mode" class="eyebrow"></p>
-          <div class="title-row"><h1 id="room-title" tabindex="-1">Your workspace</h1><span id="room-state" class="pill" hidden></span></div>
-          <p id="room-agents" class="room-agents" data-alpha-only hidden></p></div>
+        <div class="titles">
+          <p id="room-mode" class="room-mode"></p>
+          <h1 id="room-title" tabindex="-1" dir="auto">Your workspace</h1>
+          <p class="status-line"><strong id="room-state" hidden></strong> <span id="room-turn"></span></p>
+          <p id="room-agents" class="room-agents" data-alpha-only hidden></p>
+        </div>
         <div id="actions" class="actions"></div>
       </div>
-      <p id="room-hold" class="room-hold" role="status" hidden></p>
-      <p id="room-recovery" hidden><button type="button" id="review-holds">Review account holds</button></p>
       <p id="empty" hidden>Select a room or create one to start a conversation.</p>
-      <div id="alpha-roster" hidden>
-        <form id="start-brief">
-          <label class="sr-only" for="prompt">Discussion brief</label>
-          <textarea id="prompt" rows="3" autocomplete="off" placeholder="Describe a decision, a proposed change or a question for the room…" required></textarea>
-          <div class="submit-row">
-            <span>Use non-sensitive text only</span>
-            <button class="primary" type="submit">Choose participants <span aria-hidden="true">→</span></button>
-          </div>
-        </form>
-        <div id="starters" role="group" aria-label="Brief starters">
-          <button type="button" data-topic="review"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="m6 5-5 5 5 5m8-10 5 5-5 5M12 2 8 18"/></svg>Review a change</button>
-          <button type="button" data-topic="compare"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 6h14l-4-4m4 12H3l4 4"/></svg>Compare options</button>
-          <button type="button" data-topic="risk"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 2 1 18h18ZM10 8v4m0 3v.2"/></svg>Find risks</button>
-        </div>
-        <section aria-labelledby="roster-title">
-          <div class="section-heading"><h2 id="roster-title">Agents on this host</h2><span id="ready-count"></span></div>
-          <ul id="alpha-agents" class="plain-list"></ul>
-        </section>
-        <section id="alpha-holds" aria-labelledby="holds-title" hidden>
-          <div class="section-heading"><h2 id="holds-title" tabindex="-1">Account holds</h2><span id="holds-count"></span></div>
+      <div id="alpha-roster" class="start" hidden>
+        <details id="alpha-holds" hidden>
+          <summary><h2 id="holds-title" tabindex="-1">Account holds</h2> <span id="holds-count"></span></summary>
           <p id="holds-intro" class="placeholder">A usage limit or sign-in failure holds that seat account in every room. Release a hold only after you have checked it yourself. Unknown outcomes are never released here.</p>
           <div id="hold-accounts"></div>
-        </section>
+        </details>
       </div>
       <div id="room-content" class="room-content" hidden>
-        <section id="outcome" aria-labelledby="outcome-title" hidden><h2 id="outcome-title">Final synthesis</h2><p id="synthesis"></p><h3>Unresolved disagreements</h3><ul id="disagreements"></ul></section>
-        <aside class="details" aria-label="Room details"><details id="room-facts" open><summary id="facts-label">Participants, budget and activity</summary>
-          <section id="brief-section" data-alpha-only><h2>Brief</h2><p id="brief-text"></p><button type="button" id="edit-brief" hidden>Edit brief</button>
-            <form id="brief-form" hidden><label for="brief-edit">Room brief</label><textarea id="brief-edit" rows="5" required></textarea>
-              <div class="submit-row"><button type="button" id="brief-discard">Discard changes</button><button type="submit" class="primary">Save brief</button></div></form></section>
-          <section><h2>Participants</h2><ul id="participants"></ul></section>
-          <section><h2 id="budget-title">Room budget</h2><dl id="budget"></dl></section>
-
-          <section data-v1-only><h2>Activity</h2><ol id="events"></ol></section>
-          <div id="workspace-summary"></div>
-        </details></aside>
-        <section class="conversation" aria-label="Conversation">
-          <details id="transcript" open>
-            <summary class="section-heading"><h2>Conversation</h2><span id="count" role="status" aria-live="polite"></span></summary>
-            <p id="messages-note" class="placeholder"></p>
-            <label id="prompts-field" class="prompts-field" data-alpha-only hidden><input type="checkbox" id="show-prompts"><span id="prompts-label"></span></label>
-            <div id="messages" role="list"></div>
-          </details>
+        <section id="brief-section" data-alpha-only><h2>Brief</h2><div id="brief-text" class="prose"></div>
+          <div class="brief-tools"><button type="button" id="more-brief" class="more" hidden>Show in full</button><button type="button" id="edit-brief" hidden>Edit brief</button></div>
+          <form id="brief-form" hidden><label for="brief-edit">Room brief</label><textarea id="brief-edit" rows="5" dir="auto" required></textarea>
+            <div class="submit-row"><button type="submit" class="primary">Save brief</button><button type="button" id="brief-discard">Discard changes</button></div></form></section>
+        <div id="focus" class="focus">
+          <div id="stopped" class="stopped" hidden><h2 id="stopped-title"></h2><p id="room-hold" class="room-hold" role="status"></p>
+            <p id="room-recovery" hidden><button type="button" id="review-holds">Review account holds</button></p></div>
+          <section id="outcome" class="outcome" aria-labelledby="outcome-title" hidden>
+            <div id="answer" class="answer"><div class="answer-head"><h2 id="outcome-title">Answer</h2><span id="outcome-by"></span><button type="button" id="copy-answer" hidden>Copy answer</button></div>
+              <div id="synthesis" class="prose"></div></div>
+            <div class="open-points"><h3 id="open-title">Still open</h3><ul id="disagreements" aria-labelledby="open-title"></ul></div>
+          </section>
+          <section id="now" class="now" data-alpha-only aria-labelledby="now-text" hidden><h2 id="now-text"></h2>
+            <p id="now-more"><span id="now-elapsed" class="elapsed"></span> <span class="now-help">You get the whole text when the turn ends.</span></p></section>
           <form id="compose">
             <div class="compose-top" id="recipient-field"><label for="recipient">Send to</label><select id="recipient"></select></div>
             <div id="message-kind-field"><label for="message-kind">Message type</label><select id="message-kind"><option value="question">Question</option><option value="proposal">Proposal</option><option value="challenge">Challenge</option><option value="evidence">Evidence</option><option value="review">Review</option></select></div>
-            <label for="message" id="message-label">Message</label><textarea id="message" rows="3" maxlength="16384" required placeholder="Write a message…"></textarea>
-            <div class="submit-row"><span id="compose-state"></span><button type="submit" class="primary">Send message</button></div>
+            <div class="message-field"><label for="message" id="message-label">Message</label><textarea id="message" rows="3" maxlength="16384" dir="auto" required placeholder="Write a message…"></textarea></div>
+            <div class="submit-row"><button type="submit" class="primary">Send message</button><span id="compose-state"></span></div>
           </form>
+        </div>
+        <section id="conversation" class="conversation" aria-labelledby="turns-title" tabindex="-1">
+          <div class="turns-head"><h2 id="turns-title">Conversation</h2><span id="count" role="status" aria-live="polite"></span>
+            <div id="seat-filter" class="seat-filter" role="group" aria-label="Whose turns to show" data-alpha-only></div>
+            <label id="prompts-field" class="prompts-field" data-alpha-only hidden><input type="checkbox" id="show-prompts"><span id="prompts-label"></span></label>
+            <button type="button" id="open-all" hidden>Open all</button></div>
+          <p id="messages-note" class="placeholder"></p>
+          <ul id="participants" aria-label="Agents in this room"></ul>
+          <div class="columns" aria-hidden="true" data-alpha-only><span>Time</span><span>Who</span><span>Stage</span><span>Answers</span><span>Text</span></div>
+          <div id="messages" role="list"></div>
         </section>
+        <details id="room-facts" class="details" open><summary id="facts-label">Budget and activity</summary>
+          <section><h2 id="budget-title" data-v1-only>Room budget</h2><dl id="budget"></dl></section>
+          <section data-v1-only><h2>Activity</h2><ol id="events"></ol></section>
+          <div id="workspace-summary"></div>
+        </details>
       </div>
     </div>
     <section id="panel-engineering" class="surface-panel" role="tabpanel" aria-labelledby="tab-engineering" hidden></section>
@@ -90,16 +90,20 @@
     <section id="panel-memory" class="surface-panel" role="tabpanel" aria-labelledby="tab-memory" hidden></section>
     <section id="panel-connect" class="surface-panel" role="tabpanel" aria-labelledby="tab-connect" hidden></section>
   </main>
+  <nav id="rooms" aria-labelledby="rooms-label"><h2 id="rooms-label">Rooms</h2><div id="room-list"></div>
+    <p class="no-history" data-alpha-only>No rooms yet.</p><button id="more-rooms" type="button" hidden>More rooms</button></nav>
 </div>
 <dialog id="create-dialog" aria-labelledby="create-title">
-  <form id="create"><header class="dialog-heading"><h2 id="create-title">New room</h2><button type="button" id="dismiss">Close</button></header>
+  <form id="create"><div class="dialog-heading" data-v1-only><h2 id="create-title">New room</h2><button type="button" id="dismiss">Close</button></div>
     <div class="create-fields">
-      <label for="title">Room name</label><input id="title" required maxlength="256" autocomplete="off">
-      <label for="mode">Mode</label><select id="mode"><option value="roundtable">Roundtable</option></select>
-      <p id="create-runtime" class="placeholder" hidden></p>
-      <div id="brief-field" hidden><label for="brief">Brief</label><textarea id="brief" rows="4" autocomplete="off" placeholder="What should the agents assess? Non-sensitive text only: no keys, tokens or client data."></textarea></div>
-      <fieldset><legend id="participants-legend">Participants</legend><div id="agent-options"></div><button type="button" id="more-agents" hidden>More agents</button></fieldset>
-      <div id="deadline-field" data-alpha-only><label for="deadline">Deadline (minutes after start)</label><input type="number" id="deadline" min="1" max="60" value="30"></div>
+      <div id="brief-field" hidden><label for="brief">Brief</label><textarea id="brief" rows="6" dir="auto" autocomplete="off" aria-describedby="brief-help" placeholder="Give the facts they can't look up: numbers, versions, what you have already ruled out."></textarea>
+        <small id="brief-help">Non-sensitive text only: no keys, tokens or client data.</small></div>
+      <fieldset id="seats-field"><legend id="participants-legend">Participants</legend><p id="seats-help" class="placeholder" tabindex="-1" data-alpha-only></p><div id="agent-options"></div><button type="button" id="more-agents" hidden>More agents</button></fieldset>
+      <div id="title-field"><label for="title">Room name</label><input id="title" required maxlength="256" dir="auto" autocomplete="off">
+        <small id="title-help" data-alpha-only>Taken from the brief unless you type one.</small></div>
+      <div id="mode-field"><label for="mode">Mode</label><select id="mode"><option value="roundtable">Roundtable</option></select></div>
+      <div id="deadline-field" data-alpha-only><label for="deadline">Time limit in minutes</label><input type="number" id="deadline" min="1" max="60" value="30" aria-describedby="deadline-help">
+        <small id="deadline-help">Counts from when you start the room.</small></div>
       <fieldset id="budget-fields" data-v1-only><legend>Room budget</legend><div class="form-grid">
         <label>Rounds<input type="number" id="rounds" min="1" max="3" value="3" required></label>
         <label>Total turns<input type="number" id="turns" min="2" max="7" value="7" required></label>
@@ -108,7 +112,8 @@
         <label>Context bytes<input type="number" id="context-bytes" min="32768" max="65536" value="65536" required></label>
       </div></fieldset>
     </div>
-    <p id="create-error" role="alert"></p><div class="submit-row"><span>Private · Non-sensitive</span><button type="submit" class="primary">Create room</button></div>
+    <p id="create-error" role="alert"></p>
+    <div class="submit-row"><button type="submit" class="primary">Create room</button><span id="create-note">Private. Non-sensitive text only.</span></div>
   </form>
 </dialog>
 </body>

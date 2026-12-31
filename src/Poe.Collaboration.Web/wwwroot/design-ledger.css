@@ -1,0 +1,292 @@
+/* Ledger: the room is a log. A closed line lies in the green ground, and what is open for reading or writing is white. One grid
+   carries the page: number, time, who, stage, whom it answers, text. Dark red means one thing: this waits for you. */
+:root {
+  --ground:#b7c2bb;
+  --sheet:#fafbfa;
+  --ink:#131a16;
+  --quiet:#3b4740;
+  --line:#8c9a92;
+  --edge:#131a16;
+  --action:#131a16;
+  --on-action:#fafbfa;
+  --action-hover:#36433b;
+  --hover:#ffffff59;
+  --mark:#fafbfa;
+  --on-mark:#96102f;
+  --focus:#131a16;
+  --due:#96102f;
+  --raised:#c6cfc9;       /* a line under the pointer */
+  --tool:Bahnschrift,"Barlow","DIN Alternate","Segoe UI",sans-serif;
+  --radius:3px;
+  --side:1rem;            /* the page's own margin */
+}
+body { line-height:1.4667; }
+input,select,textarea { border-color:#6b7871; }
+#design { border-color:var(--ink); }
+#create,.focus,#brief-section,dialog,.surface-card,[data-open],#alpha-holds[open] { --hover:#e4e9e5; }
+
+/* The bar and the title. */
+.shell { padding:0 0 3rem; }
+.bar { padding:.625rem var(--side); }
+.brand { font-size:1.0625rem; }
+.bar>button { padding-inline:0; border:0; font-weight:400; text-decoration:underline; text-underline-offset:3px; }
+.bar>button:hover { background:none; text-decoration-thickness:2px; }
+.bar>[aria-current=page] { font-weight:600; text-decoration:none; }
+.top,.surface-panel { padding-inline:var(--side); }
+.alpha-banner,#empty { margin:0; padding:.25rem var(--side) .5rem; }
+#notice { margin:.25rem var(--side) .75rem; color:var(--ink); }  /* good news as often as bad */
+.heading { padding:.125rem var(--side) .75rem; }
+.titles { display:flex; flex-wrap:wrap; align-items:baseline; gap:.125rem 1rem; }
+h1 { font-size:1.3125rem; line-height:1.75rem; }
+.status-line { margin:0; }
+.room-agents[data-runtime] { padding:0; background:none; color:inherit; font-weight:600; }
+.room-agents[data-runtime=native] { font-weight:400; }
+
+/* The white block: the brief, and beside it what matters now. */
+.room-content>*,.focus>* { margin-bottom:0; }
+#brief-section,.focus,#create { background:var(--sheet); }
+#brief-section,#create { border-top:1px solid transparent; }  /* seen only in high contrast */
+.focus,#create { border-bottom:1px solid transparent; }
+#brief-section { padding:1.1rem var(--side) 0; }
+#brief-section .prose { color:var(--quiet); }
+.focus { padding:0 var(--side) 1.25rem; }
+.focus>*,.answer { padding-top:1.1rem; }
+.outcome { padding:0; }
+.focus h2,.room-hold .lead,#synthesis .lead { font-size:1.5rem; line-height:1.2; text-wrap:pretty; }
+.answer-head h2,#brief-section h2 { font-size:inherit; line-height:inherit; }
+.stopped { padding:1.1rem 0 0; background:none; color:inherit; }
+.room-hold,#synthesis { font-size:1.0625rem; line-height:1.53; }
+.room-hold .lead,#synthesis .lead { display:block; margin-bottom:.35rem; font-weight:600; }
+.room-hold .lead { color:var(--due); }
+#synthesis .line { max-width:72ch; }
+#synthesis .line:first-child { white-space:normal; }
+.prose { --item:1.35em; }
+.prose .line[data-item] { margin-top:.25rem; }
+#synthesis .lead { width:max-content; max-width:min(36em,100cqw); }  /* wider than the text under it */
+.answer { container-type:inline-size; }
+.answer-head { align-items:center; margin-bottom:.35rem; }
+.answer-head button { margin-left:auto; }
+#now p { margin-top:.35rem; }
+.now .elapsed { margin-right:.5rem; font-weight:600; }
+.now-help { color:var(--quiet); }
+#compose,#brief-form { max-width:40rem; }
+#brief-section button { font-size:.9375rem; }
+#brief-form { margin-top:1rem; }
+#brief-form label { display:block; margin-bottom:.35rem; }
+.open-points { margin-top:0; padding-top:1.25rem; }
+.open-points:has(.prose) :is(h3,.prose) { color:var(--due); }
+#disagreements .prose { font-size:1.3125rem; line-height:1.3; font-weight:500; text-wrap:pretty; }
+#disagreements small { color:var(--quiet); }
+#messages>article { padding-inline:var(--side); }
+
+/* The log. A closed line is cut to one row, and its button covers it. An open one is a sheet. */
+.turns-head,#rooms h2 { padding:.35rem var(--side); border-bottom:1px solid var(--quiet); }
+.turns-head { min-height:2.4375rem; background:var(--ground); }
+.turns-head button { min-height:1.75rem; margin-left:auto; padding:.05rem .65rem; font-size:.8667rem; }
+.prompts-field { font-size:.8667rem; }
+#participants { margin:0; padding:.6rem var(--side) 0; color:var(--quiet); font-size:.8667rem; }
+#messages-note { padding-inline:var(--side); }
+#messages { padding-block:.625rem; }
+.stage+.stage { margin-top:.625rem; }
+.stage>h3 { position:absolute; width:1px; height:1px; margin:0; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+#messages [data-kind] { padding:.55rem var(--side); border:0; }
+#messages article:not([data-open]):has(.more:not([hidden])):hover { background:var(--raised); }
+#messages article[data-open] { background:var(--sheet); outline:1px solid transparent; outline-offset:-1px; }
+[data-open]+[data-open] { margin-top:.5rem; }
+/* Notes stand a little apart from the turns, and together. */
+#messages :is([data-kind=steer]+:not([data-kind=steer]),:not([data-kind=steer])+[data-kind=steer]) { margin-top:.625rem; }
+.byline :is(.number,time) { order:-1; margin:0; font-size:inherit; color:inherit; }
+.byline small { font-size:inherit; }
+.byline .to { order:1; }
+.byline :is(strong,.to),#disagreements strong { overflow-wrap:anywhere; }
+.byline .tag { order:2; padding:0; background:none; color:var(--ink); }
+.byline .agent { display:none; }  /* the line above the log says who is who */
+article[data-kind]:not([data-open]) .body { margin:0; overflow:hidden; color:var(--quiet); white-space:nowrap; text-overflow:ellipsis; }
+article:not([data-open]) .body .line { display:inline; padding:0; text-indent:0; }
+.body .lead { color:var(--ink); font-weight:600; }
+[data-kind=peerRequest] :is(strong,.lead) { font-weight:400; }  /* Poe's own prompts, shown on request */
+article[data-kind] .body:not(:has(.lead)) { color:var(--ink); }
+#messages .more::after { content:""; position:absolute; inset:0; }
+#messages article:not([data-open]) .more:focus-visible { outline:0; }
+#messages article:not([data-open]) .more:focus-visible::after { outline:3px solid var(--focus); outline-offset:-3px; }
+article:not([data-open]) .more { justify-self:end; padding:0; background:none; opacity:0; }
+article:not([data-open]):is(:hover,:has(:focus-visible)) .more { opacity:1; }
+article:not([data-open]):has(.more:not([hidden])):is(:hover,:has(:focus-visible)) .body { margin-right:6.25rem; }  /* the text ends before the label */
+#messages :is(article,.more) { scroll-margin-block:3rem 1.5rem; }  /* clear of the Turns bar, and the whole line in view */
+[data-open] .agent { display:inline; }
+[data-open] .body { font-size:1.0625rem; line-height:1.53; }
+[data-open] .body .line { max-width:72ch; }
+[data-open] .body .lead { font-weight:500; }
+[data-state=waiting] strong,[data-state=skipped] strong { font-weight:400; }
+.turn[data-state=running] .turn-state { font-weight:600; }
+.turn[data-state=stopped] .turn-state { color:var(--due); font-weight:600; }
+.details { padding:.75rem var(--side); }
+
+/* The rooms are the same log: when, name, result, open points, the first sentence of the answer. */
+#rooms { margin-top:.75rem; }
+#rooms h2 { margin-bottom:.4rem; }
+body:not([data-alpha=on]) .room-link[aria-current=page] { font-weight:600; }
+.no-history,#more-rooms { margin:.5rem var(--side); }
+.room-link { padding:.45rem var(--side); border:0; border-radius:0; font-weight:400; }
+.room-link:hover { background:var(--raised); }
+.room-link:focus-visible { outline-offset:-3px; }
+.room-link small { color:inherit; font-size:inherit; }
+.room-link .room-answer { color:var(--quiet); }
+.room-link .room-open { padding:0; background:none; font-weight:600; }
+[data-alpha=on] .room-link { display:grid; grid-template-columns:5.85rem max-content minmax(0,1fr); gap:0 var(--col,1rem); }
+.room-when { grid-area:1/1; }
+.room-name { grid-area:1/2/2/-1; }
+.room-result { grid-area:2/1; }
+.room-open { grid-area:2/2; }
+.room-kind { grid-area:2/3; }
+.room-answer { grid-area:3/1/4/-1; }
+
+/* A new room is written on the sheet, one line to a field. */
+#alpha-roster>*+* { margin-top:.625rem; }
+#create { padding:1.1rem var(--side) 1.25rem; }
+dialog #create { padding:0; }
+#brief,#brief-edit { font-size:1.0625rem; line-height:1.5; }
+#agent-options>div { display:grid; grid-template-columns:8.5rem minmax(0,1fr); align-items:center; gap:.2rem .75rem; padding:.25rem 0; }
+#agent-options label { display:flex; align-items:center; gap:.5rem; }
+#alpha-roster #create-error { padding-inline:0; }
+#alpha-holds { padding:.5rem var(--side); }
+#alpha-holds[open] { padding-block:.9rem 1.25rem; background:var(--sheet); }
+
+/* Narrow: a line is two, who and what, then the text. A turn that is not written yet stays one. */
+@media(width<54rem) {
+  article[data-kind]:not([data-open]) { display:grid; grid-template-columns:minmax(0,1fr); }
+  article:not([data-open]) .byline { grid-area:1/1; }
+  article:not([data-open]) .body { grid-area:2/1; }
+  article:not([data-open]) .more { display:flex; grid-area:1/1/3/2; align-items:end; }
+  [data-open] .more::after { bottom:auto; height:2.75rem; }
+  .turn { display:flex; flex-wrap:wrap; justify-content:space-between; gap:0 1rem; }
+  #disagreements small { margin-left:.35rem; }
+}
+@media(width>46rem) {
+  #agent-options>.agent-option { grid-template-columns:7.25rem minmax(0,1fr) 6.75rem; }
+  .agent-option .guidance { grid-column:3; }
+  #agent-options>[data-selectable=false] { align-items:baseline; }
+  .agent-option[data-selectable=false] .guidance { grid-column:2/-1; }
+  #alpha-roster :is(#title-field,#mode-field:has(option+option),#deadline-field) { display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:0 .75rem; }
+  #alpha-roster :is(#title-field,#mode-field,#deadline-field) small { grid-column:2; }
+  #alpha-roster :is(#title-field,#mode-field,#deadline-field) label { margin:0; }
+}
+
+/* From here the log has its columns. The page is one grid and every part takes its lines, so the times of an older room, which
+   carry a date, move all the text together. */
+@media(width>=54rem) {
+  :root { --side:1.25rem; --who:5.75rem; --what:4.25rem; --whom:6.75rem; --time:2.75rem; --col:.75rem; --lead:1.75rem; --right:23.75rem;
+    --left:calc(5.85rem + var(--who) + var(--what) + var(--whom) + 4*var(--col)); }
+  .shell { display:grid; align-content:start; column-gap:var(--col);
+    grid-template-columns:[all-start] calc(var(--side) - var(--col)) [num] minmax(.6rem,max-content) [time] minmax(var(--time),max-content)
+      [who] var(--who) [stage] var(--what) [to] var(--whom) [text] minmax(0,1fr) [end] calc(var(--side) - var(--col)) [all-end]; }
+  .shell:has(#alpha-roster:not([hidden])) { --time:calc(5.25rem - var(--col)); }
+  .bar,[data-alpha=on] :is(main,#panel-collaborate,.room-content,.conversation,.turns-head,#messages,.stage,.stage-turns,[data-kind],.open-points,#disagreements li) {
+    display:grid; grid-column:all; grid-template-columns:subgrid; column-gap:var(--col); padding-inline:0; }
+  .bar { min-height:3.375rem; }
+  .brand { grid-column:num/who; }
+  #overview,#new-room { justify-self:start; }
+  #overview { grid-column:who; }
+  #new-room { grid-column:stage/text; }
+  .connection,.design-field { grid-column:text; grid-row:1; margin:0; justify-self:start; }
+  .design-field { justify-self:end; }
+  .top,.surface-panel { grid-column:num/end; padding-inline:0; }
+  .alpha-banner,#notice,.heading,#empty { grid-column:text/end; margin-inline:0; padding-inline:0; }
+  #notice { padding-inline:.8rem; }
+
+  /* The brief stands beside the rest, and the open points run across both. */
+  [data-alpha=on] :is(.focus,.outcome,#disagreements) { display:contents; }
+  .room-content { grid-template-rows:auto auto auto 1fr; }
+  [data-alpha=on] .room-content::before { content:""; grid-area:1/all-start/6/all-end; background:var(--sheet); border-block:1px solid transparent; }
+  [data-alpha=on] #brief-section { grid-area:1/who/5/text; padding:1.1rem 0; border:0; background:none; }
+  .stopped,.answer,.now,#compose { grid-column:text/end; padding-block:1.1rem; }
+  .stopped { grid-row:1; }
+  .answer { grid-row:2; padding-top:.725rem; }  /* level with the brief, for all its button */
+  .now { grid-row:3; }
+  .stopped:not([hidden])+.outcome .answer { padding-top:0; }
+  #compose { grid-row:4; }
+  .now:not([hidden])+#compose { padding-top:0; }
+  .open-points { grid-row:5; padding-block:0 1.1rem; }
+  .conversation { grid-row:6; }
+  #room-facts { grid-area:7/num/8/end; padding-inline:0; }
+  .focus h2,.room-hold .lead,#synthesis .lead { font-size:var(--lead); }
+  .answer-head h2 { font-size:inherit; }
+  .open-points h3 { grid-column:text; }
+  #disagreements li { align-items:baseline; margin-top:.5rem; }
+  #disagreements strong { grid-column:who; }
+  #disagreements small { grid-column:stage/text; }
+  #disagreements .prose,.none { grid-column:text; }
+  /* With nothing beside it the brief takes the text's own column, at the size of the text. */
+  .room-content:not(:has(.stopped:not([hidden]),.outcome:not([hidden]),.now:not([hidden]),#compose:not([data-closed=true]))) #brief-section {
+    display:grid; grid-column:all; grid-template-columns:subgrid; align-items:baseline; --quiet:var(--ink); font-size:1.0625rem; line-height:1.53; }
+  #brief-section>h2 { grid-column:who/text; }
+  #brief-section>:not(h2) { grid-column:text; justify-self:start; }
+  #brief-section>.prose { max-width:72ch; }
+  #brief-section>form { width:100%; }
+
+  .turns-head { position:sticky; top:0; z-index:2; }
+  .turns-head h2 { grid-column:num/who; }
+  #count { grid-column:who/text; }
+  .prompts-field,.turns-head button { grid-area:1/text; justify-self:start; }
+  .turns-head button { justify-self:end; }
+  #participants,#messages-note { grid-column:who/end; padding-inline:0; }
+  [data-alpha=on] .columns { display:grid; grid-column:all; grid-template-columns:subgrid; padding-top:.6rem; color:var(--quiet); font-size:.8667rem; }
+  .columns>:first-child { grid-column:time; }
+  [data-kind] .byline { display:contents; }
+  #messages [data-kind] { align-items:baseline; padding:.3125rem 0; }
+  [data-kind]>*,[data-kind]>.byline>* { grid-row:1; }
+  .number { grid-column:num; }
+  .byline time { grid-column:time; }
+  .byline strong { grid-column:who; }
+  .byline .kind { grid-column:stage; }
+  .byline .to { grid-column:to; }
+  .byline .tag { grid-area:2/who; }
+  [data-kind]>:is(.body,.turn-state,.more) { grid-column:text; }
+  #messages [data-kind]:not([data-open]) :is(strong,.to) { display:-webkit-box; overflow:hidden; -webkit-box-orient:vertical; -webkit-line-clamp:2; }
+  #messages article[data-open] { grid-template-rows:auto auto 1fr; padding-block:.875rem 1.25rem; }
+  [data-open] .body { grid-row:1/4; margin:0; }
+  [data-open] .byline .to { grid-row:1/4; }
+  [data-open] .agent { grid-area:2/who; }
+  [data-open] .byline .tag { grid-area:2/stage; }
+  [data-open] .more { grid-area:3/who/4/text; place-self:start; }
+  [data-open] .more::after { grid-column:all-start/text; bottom:0; height:auto; }
+
+  #rooms { grid-column:all; }
+  /* The brief and its name to the left, the agents and the time limit to the right. */
+  #alpha-roster { grid-column:all; }
+  .shell:has(#alpha-roster:not([hidden])) :is(.alpha-banner,.heading) { grid-column:num/end; }
+  #alpha-roster .create-fields { grid-template-columns:minmax(0,1fr) var(--right); gap:1rem 2rem; align-items:start; }
+  #alpha-roster #brief-field { display:grid; grid-template-rows:auto 1fr auto; align-self:stretch; }
+  .hold-account { display:grid; grid-template-columns:var(--left) minmax(0,1fr); gap:.35rem 0; align-items:baseline; }
+  .hold-account>* { grid-column:2; margin:0; }
+  .hold-account>:is(h3,h4) { grid-column:1; }
+  .hold-account>h4~* { margin-top:.35rem; }
+  #room-list { display:grid; grid-template-columns:minmax(5.85rem,max-content) calc(var(--who) + var(--what) + var(--whom) + 2*var(--col)) max-content max-content var(--kind,) minmax(0,1fr); column-gap:var(--col); padding-inline:var(--side); }
+  #room-list:has(.room-kind) { --kind:max-content; }
+  [data-alpha=on] .room-link { grid-column:1/-1; grid-template-columns:subgrid; width:auto; margin-inline:calc(-1*var(--side)); padding:.375rem var(--side); }
+  .room-name { grid-area:1/2; }
+  .room-result { grid-area:1/3; }
+  .room-open { grid-area:1/4; }
+  .room-kind { grid-area:1/5; }
+  .room-answer { grid-area:1/-2; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+
+  /* The v1 page: its rooms to the left, the open room in the text's column. */
+  body:not([data-alpha=on]) main { grid-column:text/end; }
+  body:not([data-alpha=on]) #new-room { grid-column:who/text; }
+  body:not([data-alpha=on]) #rooms { grid-area:2/num/3/text; margin:0; }
+  body:not([data-alpha=on]) :is(#rooms h2,.room-link,.turns-head,#participants,.heading,article,.details) { padding-inline:0; }
+  body:not([data-alpha=on]) .focus { padding-inline:1.25rem; }
+  body:not([data-alpha=on]) #room-list { display:block; padding:0; }
+  body:not([data-alpha=on]) .room-link small { margin-left:auto; }
+}
+@media(width>=72rem) { :root { --side:2rem; --who:6.5rem; --what:4.75rem; --whom:7.25rem; --col:1rem; --right:26rem; } }
+@media(width<=46rem) {
+  #agent-options label,#messages .more,.turns-head button { min-height:44px; }
+  .bar { display:grid; grid-template-columns:auto auto 1fr auto; gap:0 1rem; padding-block:.375rem; }
+  .bar>button { justify-self:start; }
+  .design-field { grid-area:1/4; }
+  .connection { grid-row:2; grid-column:1/-1; }
+  .prompts-field { flex:1 1 calc(100% - 7rem); }  /* beside Open all */
+  #outcome-by { flex:1 1 0; }
+  .agent-option[data-selectable=true] .guidance { grid-column:2; }
+}

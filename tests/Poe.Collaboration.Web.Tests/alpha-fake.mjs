@@ -36,6 +36,8 @@ export function seatAccount(provider, sid, agentIds, seat = {}) {
     seat: { availability: 'ready', code: null, usageHold: 'clear', ...seat } };
 }
 const HOLD_KEY = /^(claude|codex|antigravity|grok)-S-1-5-21-(?:[1-9][0-9]{0,9}-){3}[1-9][0-9]{0,9}$/;
+const HELD_AT = new Set(['peer.usageLimited', 'peer.authRequired', 'peer.turnUnknown', 'engine.recoveredUnknown', 'provider.failure', 'engine.invalidOutcome',
+  'engine.policyDenied', 'peer.dispatchDenied']);
 const HOLD_OF = { 'peer.usageLimited': 'usageLimited', 'peer.authRequired': 'authRequired', 'peer.turnUnknown': 'unknown' };
 void randomUUID;
 
@@ -69,17 +71,30 @@ export function alphaService(options = {}) {
     if (r.state === 'draft' && active(r)) return controls;
     return [...controls, r.state === 'draft' ? 'start' : 'resume'];
   }
+  // The room's plan, as the host sends it: the running turn is the one after those already written.
+  function turnsOf(r) {
+    const stopped = r.state === 'paused' && HELD_AT.has(r.reason);
+    return r.plan.map(([kind, i, j], at) => ({ number: at + 1, kind, agentId: r.participants[i].agentId, toAgentId: j === undefined ? null : r.participants[j].agentId,
+      state: at < r.at ? 'done' : at > r.at ? 'waiting' : r.state === 'running' ? 'running' : stopped ? 'stopped' : 'waiting',
+      startedUtc: at < r.at || (at === r.at && (r.state === 'running' || stopped)) ? r.started[at] ?? r.updatedAtUtc : null }));
+  }
   function view(r) {
     return { id: r.id, title: r.title, mode: 'roundtable', execution: r.execution, state: r.state, reason: r.reason, refusal: r.refusal ?? null,
       allowedActions: allowed(r), brief: r.brief,
       deadlineUtc: r.deadlineUtc, revision: r.revision, participants: r.participants.map(p => ({ ...p })), synthesis: r.synthesis,
-      disagreements: r.disagreements.map(d => ({ ...d })), updatedAtUtc: r.updatedAtUtc };
+      disagreements: r.disagreements.map(d => ({ ...d })), turns: turnsOf(r), updatedAtUtc: r.updatedAtUtc };
   }
   function post(r, kind, agentId, toAgentId, text) {
     r.revision++; r.updatedAtUtc = now();
     r.messages.push({ sequence: r.revision, kind, agentId, toAgentId, text, atUtc: r.updatedAtUtc });
   }
-  // One engine step per room read while running: assessments, a peer exchange, then synthesis.
+  // The host writes the question that opens a reply when it queues that turn, so it has no author seat.
+  function queue(r) {
+    r.started[r.at] = now();
+    const [kind, i, j] = r.plan[r.at] ?? [];
+    if (kind === 'peerReply') post(r, 'peerRequest', null, r.participants[i].agentId, 'Respond to the assessment of ' + r.participants[j].role + '.');
+  }
+  // One turn per room read while running, in the host's order: every first view, every reply, then the answer.
   function step(r) {
     if (r.state !== 'running' || r.at >= r.plan.length) return;
     const [kind, i, j] = r.plan[r.at];
@@ -103,14 +118,14 @@ export function alphaService(options = {}) {
       return;
     }
     r.at++;
-    if (kind === 'assessment') post(r, 'assessment', seat.agentId, null, seat.role + ' independent assessment of the brief.');
-    // The real host writes this question itself, so it has no author seat.
-    if (kind === 'peerRequest') post(r, 'peerRequest', options.hostPrompts ? null : seat.agentId, r.participants[j].agentId, seat.role + ' asks ' + r.participants[j].role + ' to justify the plan.');
-    if (kind === 'peerReply') post(r, 'peerReply', seat.agentId, r.participants[j].agentId, seat.role + ' replies with evidence.');
-    if (kind === 'synthesis') {
-      post(r, 'synthesis', seat.agentId, null, 'Synthesis: ' + r.participants.map(p => p.role).join(', ') + ' agree to record decisions with evidence.');
+    const said = options.script?.(kind, i);
+    if (kind === 'assessment') post(r, 'assessment', seat.agentId, null, said ?? seat.role + ' independent assessment of the brief.');
+    if (kind === 'peerReply') post(r, 'peerReply', seat.agentId, r.participants[j].agentId, said ?? seat.role + ' replies with evidence.');
+    if (kind !== 'synthesis') queue(r);
+    else {
+      post(r, 'synthesis', seat.agentId, null, said ?? 'Synthesis: ' + r.participants.map(p => p.role).join(', ') + ' agree to record decisions with evidence.');
       r.synthesis = r.messages.at(-1).text;
-      r.disagreements = [{ agentId: r.participants[1].agentId, text: 'Whether superseded sources are kept <b>in full</b>.' }];
+      r.disagreements = (options.open ?? [[1, 'Whether superseded sources are kept <b>in full</b>.']]).map(([n, text]) => ({ agentId: r.participants[n].agentId, text }));
       r.state = 'completed'; r.reason = 'peer.quiescent'; r.revision++;
     }
   }
@@ -248,8 +263,9 @@ export function alphaService(options = {}) {
       const id = data.idempotencyKey;
       target = { id, execution, title: data.title, brief: data.brief, participants: data.participants.map(p => ({ agentId: p.agentId, role: p.role })),
         deadlineMinutes: data.deadlineMinutes, deadlineUtc: null, state: 'draft', reason: null, revision: 1, updatedAtUtc: now(), messages: [],
-        synthesis: null, disagreements: [], at: 0,
-        plan: [...data.participants.map((_, i) => ['assessment', i]), ['peerRequest', 1, 0], ['peerReply', 0, 1], ['synthesis', 0]] };
+        synthesis: null, disagreements: [], at: 0, started: [],
+        plan: [...data.participants.map((_, i) => ['assessment', i]),
+          ...data.participants.map((_, i) => ['peerReply', i, (i + data.participants.length - 1) % data.participants.length]), ['synthesis', 0]] };
       store.rooms.set(id, target); code = 201;
     } else {
       const action = parts[2];
@@ -264,8 +280,8 @@ export function alphaService(options = {}) {
       if (!allowed(record).includes(name)) return fail(409, active(record) && name === 'start' ? 'hostBusy' : 'invalidState');
       if (action === 'edit-brief') { record.brief = data.text; record.revision++; }
       if (action === 'steer') post(record, 'steer', null, null, data.text);
-      if (action === 'start') { record.state = 'running'; record.reason = null; record.deadlineUtc = new Date(Date.now() + record.deadlineMinutes * 60000).toISOString(); record.revision++; }
-      if (action === 'resume') { record.state = 'running'; record.reason = null; record.revision++; }
+      if (action === 'start') { record.state = 'running'; record.reason = null; record.deadlineUtc = new Date(clock() + record.deadlineMinutes * 60000).toISOString(); record.revision++; record.started[0] = now(); }
+      if (action === 'resume') { record.state = 'running'; record.reason = null; record.revision++; record.started[record.at] = now(); }
       if (action === 'pause') pause(record, 'peer.operator');
       if (action === 'cancel') { record.state = 'cancelled'; record.reason = 'peer.operator'; record.revision++; }
       record.updatedAtUtc = now();

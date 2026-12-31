@@ -7,7 +7,9 @@ import {fakeRoomService} from './fake.mjs';
 const assets=new Map([['/collaboration/',['index.html','text/html']],['/collaboration/rooms.css',['rooms.css','text/css']],
   ['/collaboration/rooms.js',['rooms.js','text/javascript']],['/collaboration/api.mjs',['api.mjs','text/javascript']],
   ['/collaboration/workspace.mjs',['workspace.mjs','text/javascript']],['/collaboration/surfaces.mjs',['surfaces.mjs','text/javascript']],
-  ['/collaboration/alpha.mjs',['alpha.mjs','text/javascript']],['/collaboration/alpha-ui.mjs',['alpha-ui.mjs','text/javascript']]]);
+  ['/collaboration/alpha.mjs',['alpha.mjs','text/javascript']],['/collaboration/alpha-ui.mjs',['alpha-ui.mjs','text/javascript']],
+  ['/collaboration/design.js',['design.js','text/javascript']],
+  ...['side-by-side','native','ledger'].map(name=>['/collaboration/design-'+name+'.css',['design-'+name+'.css','text/css']])]);
 export async function demo(options={}) {
   const session=randomUUID(); let login=randomUUID(), origin, handle;
   const server=createServer(async (req,res)=>{

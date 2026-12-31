@@ -65,9 +65,29 @@ export const STUCK_REASONS = new Set(['peer.turnUnknown', 'engine.recoveredUnkno
 // Settlements that say something about the seats themselves: the seats stay unselectable in this session even if
 // the catalog still reports them available.
 export const SEAT_HOLD_REASONS = new Set(['peer.usageLimited', 'peer.authRequired']);
-export function actionsOf(room) {
-  if (room.state === 'paused' && STUCK_REASONS.has(room.reason)) return room.allowedActions.filter(a => a === 'cancel');
-  return room.allowedActions;
+// A paused room whose time ran out. The host takes a note for it, but no turn can follow.
+export const isExpired = room => room.state === 'paused' && !room.allowedActions.includes('resume') && room.deadlineUtc !== null &&
+  Date.parse(room.deadlineUtc) <= Date.now();
+// A paused room that can only be cancelled. The host offers nothing else once a turn ended without an answer.
+export const isStopped = room => room.state === 'paused' &&
+  (STUCK_REASONS.has(room.reason) || room.allowedActions.every(a => a === 'cancel') || isExpired(room));
+export const actionsOf = room => isStopped(room) ? room.allowedActions.filter(a => a === 'cancel') : room.allowedActions;
+
+// The room's whole plan in order, written or not. A seat takes one turn of each kind at most, so kind and seat name a turn.
+const TURN_KINDS = new Set(['assessment', 'peerReply', 'synthesis']);
+const TURN_STATES = new Set(['waiting', 'running', 'done', 'stopped']);
+export const turnKey = t => t.kind + ':' + key(t.agentId);
+function parseTurns(turns, seats) {
+  need(Array.isArray(turns) && turns.length <= 16);
+  const seen = new Set();
+  turns.forEach((t, i) => {
+    need(isObject(t) && t.number === i + 1 && TURN_KINDS.has(t.kind) && TURN_STATES.has(t.state) && validId(t.agentId) && seats.has(key(t.agentId)) &&
+      (t.startedUtc === null || utc(t.startedUtc)) && !seen.has(turnKey(t)));
+    need(t.kind === 'peerReply' ? validId(t.toAgentId) && seats.has(key(t.toAgentId)) && key(t.toAgentId) !== key(t.agentId) : t.toAgentId === null);
+    need(t.state !== 'running' || t.startedUtc !== null);
+    seen.add(turnKey(t));
+  });
+  need(turns.filter(t => t.state === 'running').length <= 1);
 }
 
 export function parseRoom(r, expectedId = null, agents = []) {
@@ -84,6 +104,7 @@ export function parseRoom(r, expectedId = null, agents = []) {
     const agent = agents.find(a => key(a.id) === key(p.agentId));
     if (agent) need(r.execution === 'mixed' || agent.mode === r.execution);
   }
+  parseTurns(r.turns, seats);
   need(Array.isArray(r.allowedActions) && r.allowedActions.every(a => ACTIONS.includes(a)) && new Set(r.allowedActions).size === r.allowedActions.length);
   // A closed room offers no controls whatever the server says.
   if (CLOSED.includes(r.state)) need(r.allowedActions.length === 0);
@@ -391,10 +412,26 @@ export const REASON_TEXT = {
   stuck: 'A turn did not settle successfully, so this room can only be cancelled.',
   seatHeld: 'A recent room paused on this seat with a usage limit or sign-in problem. It is offered again once the host lists the owner\'s release of that hold.'
 };
-export const KIND_TEXT = { assessment: 'Independent assessment', peerRequest: 'Peer question', peerReply: 'Peer reply', synthesis: 'Synthesis', steer: 'Steer' };
+export const KIND_TEXT = { assessment: 'First view', peerRequest: 'Question', peerReply: 'Reply', synthesis: 'Answer', steer: 'Note' };
+const STATE_TEXT = { draft: 'Draft', running: 'Running', paused: 'Paused', completed: 'Finished', cancelled: 'Cancelled', failed: 'Failed' };
+export const stateText = room => isStopped(room) ? 'Stopped' : STATE_TEXT[room.state];
 // A question with no author seat is the text the host sent an agent to open a reply. The page folds these away.
 export const isPrompt = m => m.kind === 'peerRequest' && (m.agentId ?? null) === null;
-export const ACTION_TEXT = { start: 'Start', pause: 'Pause', resume: 'Resume', cancel: 'Cancel' };
+export const ACTION_TEXT = { start: 'Start room', pause: 'Pause', resume: 'Resume', cancel: 'Cancel room', again: 'Same brief again' };
+
+// A sentence ends before a capital, a figure or the end of the line, and is longer than "Dr." or "e.g.".
+export const FIRST_SENTENCE = /^.{11,139}?[.?!](?=\s+[^\p{Ll}\s]|\s*$)/u;
+// What opens an item of a list: "1. ", "2) ", "- ".
+export const LIST_MARK = /^\s*(\d{1,2}[.)]|[-*•])\s+/;
+// A room without a name of its own takes the first sentence of its brief, cut at a word to what a list can show.
+export function titleFrom(brief, max = 80) {
+  const line = brief.trim().split(/\r?\n/)[0].replace(LIST_MARK, '').trim();
+  const sentence = (FIRST_SENTENCE.exec(line)?.[0] ?? line).replace(/(?<!\.)\.$/, '');
+  if (sentence.length <= max) return sentence;
+  const cut = sentence.slice(0, max), space = cut.lastIndexOf(' ');
+  // Never half of a surrogate pair.
+  return cut.slice(0, space > max / 2 ? space : max).replace(/[\uD800-\uDBFF]$/, '') + '…';
+}
 
 export const humanize = value => typeof value === 'string' && value
   ? value.replace(/([a-z0-9])([A-Z])/g, (_, a, b) => a + ' ' + b.toLowerCase()).replace(/[._-]+/g, ' ').replace(/^./, c => c.toUpperCase())
