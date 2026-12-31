@@ -28,6 +28,7 @@ internal static partial class DesktopRoundtableChecks
         await InterruptedAsync(TurnStatus.Unknown);
         await EarlyTimerAsync(roomEnds: false);
         await EarlyTimerAsync(roomEnds: true);
+        await SeatTimerAsync();
         await PauseInFlightAsync();
         await RecoveredClaimAsync();
         await SingleReviewerAsync();
@@ -207,6 +208,21 @@ internal static partial class DesktopRoundtableChecks
             !await host.StepAsync(Owner, draft.Room.RoomId, default) && fixture.Turns.Count == 1,
             "a review whose turn failed is paused and does not go on to the next reviewer");
         await Refused(() => Command(host, room, AlphaRoomCommand.Resume), ErrorCode.Denied, "a review whose turn failed cannot be resumed");
+    }
+
+    // A native seat has a timer of its own for the turn's limit, and it reports that time-out without a code.
+    static async Task SeatTimerAsync()
+    {
+        using var fixture = new Fixture();
+        using var host = await fixture.OpenAsync();
+        var draft = await Create(host, await fixture.PreviewAsync(host));
+        await Command(host, draft, AlphaRoomCommand.Start);
+        fixture.Claude.Run = (_, _) => Task.FromResult(new TurnResult(TurnStatus.TimedOut, null, null, null, []));
+        await host.StepAsync(Owner, draft.Room.RoomId, default);
+        var room = await host.GetAsync(Owner, draft.Room.RoomId, default);
+        var end = room.Events.Last(e => e.Kind == PeerEventKind.Settled);
+        Check(end is { Status: TurnStatus.TimedOut, Reason: "turn.timed_out" } && room.State is { State: PeerRoomState.Paused, StateReason: PeerReasons.TimedOut },
+            $"desktop a time-out from the seat's own timer has the same code and pauses the review ({end.Status}, {end.Reason}, {room.State.State}, {room.State.StateReason})");
     }
 
     // As in the Alpha host: a timer can fire a little before the clock reaches its time.
