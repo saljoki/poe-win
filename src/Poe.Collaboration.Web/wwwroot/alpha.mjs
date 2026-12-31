@@ -363,19 +363,20 @@ export const RELEASE_ERROR_TEXT = {
 };
 
 // Fixed operator text. Codes from the host select text here; an unknown code is shown only as a neutral label.
+// The host's codes stay "synthetic" and "native"; people read "practice" and "real".
 export const RUNTIME_TEXT = {
-  synthetic: 'Synthetic exercise: built-in fixture agents, no model calls and no subscription usage.',
-  native: 'Native agents: real subscription-signed-in providers on this PC.',
-  mixed: 'Mixed host: some agents are native providers and some are synthetic fixtures.'
+  synthetic: 'Practice agents: built into Poe for testing. No model is called and no subscription is used.',
+  native: 'Real agents: signed in to your own subscriptions on this PC.',
+  mixed: 'Some agents here are real and use your subscriptions. The others are practice agents. Every agent and room says which.'
 };
-export const RUNTIME_TAG = { synthetic: 'Synthetic', native: 'Native', mixed: 'Native + synthetic' };
-export const NATIVE_TEXT = { disabled: 'Native providers are off on this host', enabled: 'Native providers are on' };
+export const RUNTIME_TAG = { synthetic: 'Practice', native: 'Real', mixed: 'Practice and real' };
+export const NATIVE_TEXT = { disabled: 'Real agents are off on this host', enabled: 'Real agents are on' };
 export const ENROLLMENT_TEXT = { enrolled: 'Enrolled', eligible: 'Eligible, not enrolled', disabled: 'Disabled' };
 export const ELIGIBILITY_TEXT = { eligible: 'Eligible', blocked: 'Not eligible now' };
 export const AUTHORIZATION_TEXT = { permitted: 'Authorized', denied: 'Not authorized', unverified: 'Authorization unverified' };
 export const QUOTA_TEXT = { available: 'Quota available', held: 'Usage hold', unverified: 'Quota unverified' };
 export const REASON_TEXT = {
-  runtimeNotEnabled: 'the native runtime is not enabled; no provider is contacted.',
+  runtimeNotEnabled: 'they have not been switched on, so no provider is contacted.',
   authRequired: 'Sign in to this provider in its own app on this PC, then refresh. Poe never asks for or shows credentials here.',
   usageHeld: 'On a usage hold until the owner confirms the provider quota has reset. Poe does not fall back to paid usage.',
   disabled: 'Disabled by the owner. Enrolment and enabling happen in the host setup steps, not in the browser.',
@@ -391,6 +392,8 @@ export const REASON_TEXT = {
   seatHeld: 'A recent room paused on this seat with a usage limit or sign-in problem. It is offered again once the host lists the owner\'s release of that hold.'
 };
 export const KIND_TEXT = { assessment: 'Independent assessment', peerRequest: 'Peer question', peerReply: 'Peer reply', synthesis: 'Synthesis', steer: 'Steer' };
+// A question with no author seat is the text the host sent an agent to open a reply. The page folds these away.
+export const isPrompt = m => m.kind === 'peerRequest' && (m.agentId ?? null) === null;
 export const ACTION_TEXT = { start: 'Start', pause: 'Pause', resume: 'Resume', cancel: 'Cancel' };
 
 export const humanize = value => typeof value === 'string' && value

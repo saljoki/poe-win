@@ -32,9 +32,9 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
 
 ## Operator workflow
 
-1. **Agents on this host.** Each agent is listed with model, `Synthetic` or `Native`, enrolment (`Enrolled`,
-   `Eligible, not enrolled`, `Disabled`), eligibility, authorization and quota. If it cannot take a seat, fixed
-   guidance text is shown, chosen by the host's reason code. Enrolment and sign-in happen outside the browser (see the
+1. **Agents on this host.** Each agent is listed with its model and **Ready** or **Unavailable**. If it cannot take a
+   seat, fixed guidance text says why, chosen by the host's reason code. Without a reason code, the signals that block it
+   are listed (enrolment, eligibility, authorization, quota). Enrolment and sign-in happen outside the browser (see the
    alpha onboarding guide). The page has no credential field and shows no token.
 2. **New room.** Name, mode (only the modes the host reports), brief, 2–3 participants with roles, and a deadline of
    1–60 minutes after start. A seat can be ticked only if the host reports it `selectable` **and** it is enrolled,
@@ -43,8 +43,8 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
 3. **Draft.** The brief can be edited (`editBrief` → `/edit-brief`). Only the controls in `allowedActions` are
    shown. Start is absent while another room is active.
 4. **Running.** Independent assessments, peer questions and replies, and the synthesis appear in sequence order. Each
-   is attributed to role, seat name and a `Synthetic`/`Native` tag; engine prompts are marked "Room engine". The
-   operator steers with a message to the room.
+   is attributed to role and seat name. The prompts the host writes to open each reply are left out of the count and
+   shown, marked "Poe", only on request. The operator steers with a message to the room.
 5. **Pause / Resume / Cancel** as allowed. A paused, failed or cancelled room shows its reason, for example "the host
    stopped; check the transcript before resuming". So does a room that ended at its deadline or budget. A seat on a usage hold is named. Resume is not offered while a seat
    is not ready, and there is no paid fallback.
@@ -54,16 +54,29 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
    If a turn was refused, a second line gives the host's reason code as a neutral label.
    After `peer.usageLimited` or `peer.authRequired`, that room's seats stay unselectable for the rest of the page
    session, even if `/agents` still reports them available. Any agent `reason` code also blocks selection.
-6. **Outcome.** The synthesis and any disagreements appear above the conversation. Each disagreement names
-   the participant who raised it. Finished rooms hide the steering box.
+6. **Outcome.** The synthesis and any disagreements appear above the conversation, once: the synthesis turn in the
+   conversation points to them. Each disagreement names the participant who raised it. A room with a synthesis opens with
+   its conversation folded. One that ended without a synthesis opens with its conversation showing. A closed room hides
+   the steering box.
 7. **History.** The rail lists retained rooms, most recently updated first. After a host restart, a running room comes
    back paused, or completed if it was over. Selecting it reopens its brief, transcript and outcome.
 
 8. **Account holds.** Below the agents, the overview lists each enrolled native seat account and lets the owner release
    a verified usage or sign-in hold. See [Account holds](#account-holds).
 
-The banner always states the host runtime (synthetic, native or mixed). When native providers are off, it gives the
-host's reason.
+**Practice or real.** The page calls the host's `synthetic` agents *practice agents* and its `native` agents *real agents*.
+The overview states which the host has and, when real agents are off, the host's reason. An open room says it once, beside
+its title: `Practice agents`, `Real agents` or `Practice and real agents`. A `mixed` host also names the kind on every
+agent and in the room list, and a room that seats both kinds names it on every agent's message. The list names it as well
+when the host has kept rooms from before it changed from one kind to the other.
+
+**Tabs.** Engineering, Live, Memory and Connect have a tab only when the host has switched them on. With Collaborate
+alone there is no tab bar. A `#surface=` link to one that is off still opens it and says why it is off.
+
+**On a phone** (up to 46rem wide) an open room starts with its title. The room list is one step back, under **Room
+overview**. The brief, agents and time limit are folded once the discussion has started. Controls are at least 44 pixels
+high. A room opened from the list by keyboard takes the focus to its title. The older v1 page folds its participants,
+budget and activity the same way.
 
 ## Account holds
 
@@ -75,8 +88,8 @@ and sends the owner's release. The host decides what can be released and checks 
   `peer.authRequired` shows **Review account holds**, which opens the overview with focus on that room's account.
   The list is read in the same validate-then-render cycle as the rest of the overview. It is also read while such a
   stopped room is open.
-- **Per account.** The provider and account key (`codex-S-1-5-21-…`), the seat's availability and its A02 seat record,
-  and the agents on the account. Each current hold shows its reason, its room and event, the seat and when it began.
+- **Per account.** The provider, the seat's availability and its A02 seat record, and the agents on the account. The
+  account key, which holds the Windows account's SID (`codex-S-1-5-21-…`), is folded under **Account ID**. Each current hold shows its reason, its room and event, the seat and when it began.
   Release history lists every earlier release, newest first, with the attestation and the host's evidence: when the
   seat hold was cleared, or when the seat was seen Ready.
 - **Release.** Only a hold the host marks `releasable` gets a form. The mark must agree with the seat listed beside it,

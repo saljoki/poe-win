@@ -95,7 +95,7 @@ internal sealed class AlphaRooms : IWorkspaceProvider, IDisposable
                 var (agentId, providerId) = FixtureIds[i];
                 IProviderAdapter builtin = new FixtureAdapter(agentId, providerId);
                 var pin = await builtin.DiscoverAsync(ct);
-                seats.Add(agentId, new($"Synthetic agent {i + 1}", new(pin, hooks?.Decorate?.Invoke(builtin) ?? builtin)));
+                seats.Add(agentId, new($"Agent {i + 1}", new(pin, hooks?.Decorate?.Invoke(builtin) ?? builtin)));
             }
         }
         var known = Inventory().ToDictionary(a => a.AgentId);

@@ -6,6 +6,8 @@ C24 extends the local loopback Rooms UI in `src/Poe.Collaboration.Web/**` into a
 
 ## Surfaces & independent mount boundaries
 
+The host decides which surfaces are on (`surfaces[].enabled` in the overview). Only those have a tab, and with Collaborate alone there is no tab bar. A `#surface=<id>` link to a surface that is off still opens its page, which says why it is off, and shows its tab for as long as it is open. While the overview cannot be read, the tabs already on the page stay.
+
 | Surface | Default state | Purpose & boundaries |
 |---|---|---|
 | **Collaborate** | Enabled (v1 default) | Full local Rooms UI (dynamic agents, rooms, messages, synthesis, unresolved disagreements, activity, budget/usage). The v1 room creation dialog stays strictly Roundtable-only (`POST /api/v1/collaboration/rooms`) until a separately negotiated v2 create endpoint exists, while the summary card displays advertised host strategies read-only. |
@@ -22,7 +24,7 @@ C24 extends the local loopback Rooms UI in `src/Poe.Collaboration.Web/**` into a
 - **Idempotent decision retries & live reconciliation:** `DecisionAttemptTracker` blocks concurrent double-clicks, retains the exact `idempotencyKey` across dropped/503/invalid responses until reconciled, and drops keys once periodic overview refreshes report a settled decision.
 - **XSS-free rendering & strict CSP:** All assets (`index.html`, `rooms.css`, `rooms.js`, `api.mjs`, `workspace.mjs`, `surfaces.mjs`) use `createElement` + `textContent` exclusively with zero `.innerHTML`, zero `eval`, zero external URLs, and zero inline event handlers, served under `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
 - **Unknown usage clarity:** `UsageStates.Unknown` always renders as `Unknown` (never `0`), distinct from `Partial (incomplete)` (`N reported · partial`) and `Measured` (`N`).
-- **Accessibility, deep-link routing & responsiveness:** Five-surface navigation implements WAI-ARIA `tablist` / `tab` / `tabpanel` with `ArrowLeft`/`ArrowRight`/`Home`/`End` keyboard navigation, visible focus outlines, durable `#surface=<id>` deep-links across reloads and inventory refreshes alongside v1 `#<room-uuid>` links, and zero horizontal overflow at both `390px` and `1280px` viewports.
+- **Accessibility, deep-link routing & responsiveness:** Five-surface navigation implements WAI-ARIA `tablist` / `tab` / `tabpanel` with `ArrowLeft`/`ArrowRight`/`Home`/`End` keyboard navigation between the tabs on show, visible focus outlines, durable `#surface=<id>` deep-links across reloads and inventory refreshes alongside v1 `#<room-uuid>` links, and zero horizontal overflow at both `390px` and `1280px` viewports.
 
 ## Verification
 

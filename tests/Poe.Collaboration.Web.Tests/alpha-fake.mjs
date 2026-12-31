@@ -70,7 +70,7 @@ export function alphaService(options = {}) {
     return [...controls, r.state === 'draft' ? 'start' : 'resume'];
   }
   function view(r) {
-    return { id: r.id, title: r.title, mode: 'roundtable', execution, state: r.state, reason: r.reason, refusal: r.refusal ?? null,
+    return { id: r.id, title: r.title, mode: 'roundtable', execution: r.execution, state: r.state, reason: r.reason, refusal: r.refusal ?? null,
       allowedActions: allowed(r), brief: r.brief,
       deadlineUtc: r.deadlineUtc, revision: r.revision, participants: r.participants.map(p => ({ ...p })), synthesis: r.synthesis,
       disagreements: r.disagreements.map(d => ({ ...d })), updatedAtUtc: r.updatedAtUtc };
@@ -104,7 +104,8 @@ export function alphaService(options = {}) {
     }
     r.at++;
     if (kind === 'assessment') post(r, 'assessment', seat.agentId, null, seat.role + ' independent assessment of the brief.');
-    if (kind === 'peerRequest') post(r, 'peerRequest', seat.agentId, r.participants[j].agentId, seat.role + ' asks ' + r.participants[j].role + ' to justify the plan.');
+    // The real host writes this question itself, so it has no author seat.
+    if (kind === 'peerRequest') post(r, 'peerRequest', options.hostPrompts ? null : seat.agentId, r.participants[j].agentId, seat.role + ' asks ' + r.participants[j].role + ' to justify the plan.');
     if (kind === 'peerReply') post(r, 'peerReply', seat.agentId, r.participants[j].agentId, seat.role + ' replies with evidence.');
     if (kind === 'synthesis') {
       post(r, 'synthesis', seat.agentId, null, 'Synthesis: ' + r.participants.map(p => p.role).join(', ') + ' agree to record decisions with evidence.');
@@ -245,7 +246,7 @@ export function alphaService(options = {}) {
       // Disabled, unknown or held seats are refused before any provider is contacted.
       if (data.participants.some(p => { const a = catalogue(p.agentId); return !a || a.enrollment !== 'enrolled' || a.quota === 'held'; })) return fail(403, 'denied');
       const id = data.idempotencyKey;
-      target = { id, title: data.title, brief: data.brief, participants: data.participants.map(p => ({ agentId: p.agentId, role: p.role })),
+      target = { id, execution, title: data.title, brief: data.brief, participants: data.participants.map(p => ({ agentId: p.agentId, role: p.role })),
         deadlineMinutes: data.deadlineMinutes, deadlineUtc: null, state: 'draft', reason: null, revision: 1, updatedAtUtc: now(), messages: [],
         synthesis: null, disagreements: [], at: 0,
         plan: [...data.participants.map((_, i) => ['assessment', i]), ['peerRequest', 1, 0], ['peerReply', 0, 1], ['synthesis', 0]] };

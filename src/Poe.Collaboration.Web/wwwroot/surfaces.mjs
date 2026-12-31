@@ -4,9 +4,9 @@
 
 export const SURFACES = [
   { id: 'collaborate', label: 'Collaborate', defaultEnabled: true, defaultReason: 'Local loopback Rooms surface active.' },
-  { id: 'engineering', label: 'Engineering', defaultEnabled: false, defaultReason: 'Engineering workflow surface is disabled until C23/C27 integration is enabled.' },
-  { id: 'live', label: 'Live', defaultEnabled: false, defaultReason: 'Interactive provider sessions are disabled until C25 and operator enrollment are enabled.' },
-  { id: 'memory', label: 'Memory', defaultEnabled: false, defaultReason: 'Personal and project memory UI (C29) is not mounted on this host.' },
+  { id: 'engineering', label: 'Engineering', defaultEnabled: false, defaultReason: 'Engineering reports and decisions are off on this host.' },
+  { id: 'live', label: 'Live', defaultEnabled: false, defaultReason: 'Live sessions are off on this host. They need an enrolled agent.' },
+  { id: 'memory', label: 'Memory', defaultEnabled: false, defaultReason: 'Personal and project notes are off on this host.' },
   { id: 'connect', label: 'Connect', defaultEnabled: false, defaultReason: 'Remote access and external connectors are disabled by default; local loopback only.' }
 ];
 
@@ -94,7 +94,7 @@ export function defaultOverview() {
       requiredGates: [
         'Explicit operator opt-in and Windows-specific authorization design',
         'Mutual authentication and non-public listener verification',
-        'C28 capability policy verification for external connectors'
+        'Permission checks for every external connector'
       ],
       configuredConnectors: []
     }
@@ -110,6 +110,7 @@ export function unavailableOverview(reason = 'Workspace overview is unavailable;
       id: s.id,
       label: s.label,
       enabled: s.id === 'collaborate',
+      unread: true,
       reason,
       consoleLink: null
     })),
@@ -149,6 +150,8 @@ export function unavailableOverview(reason = 'Workspace overview is unavailable;
   };
 }
 
+// A tab is offered only for a surface the host has switched on. A link can still open one that is off: it then shows its tab
+// and why it is off. While the overview cannot be read, the tabs already on the page stay. With one tab there is no choice to show.
 export function renderSurfaceTabs(container, overview, activeId, onSelect) {
   const surfaceList = Array.isArray(overview?.surfaces) ? overview.surfaces : [];
   const descriptors = new Map(surfaceList.filter(s => s && typeof s === 'object').map(s => [s.id, s]));
@@ -170,20 +173,23 @@ export function renderSurfaceTabs(container, overview, activeId, onSelect) {
       btn.append(makeNode('span', meta.label));
       btn.addEventListener('click', () => onSelect(meta.id));
       btn.addEventListener('keydown', event => {
-        const currentIdx = SURFACES.findIndex(s => s.id === meta.id);
+        const shown = SURFACES.filter(s => container.querySelector(`#tab-${s.id}`)?.hidden === false);
+        const currentIdx = shown.findIndex(s => s.id === meta.id);
         let next = -1;
-        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (currentIdx + 1) % SURFACES.length;
-        else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (currentIdx - 1 + SURFACES.length) % SURFACES.length;
+        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (currentIdx + 1) % shown.length;
+        else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (currentIdx - 1 + shown.length) % shown.length;
         else if (event.key === 'Home') next = 0;
-        else if (event.key === 'End') next = SURFACES.length - 1;
+        else if (event.key === 'End') next = shown.length - 1;
         if (next >= 0) {
           event.preventDefault();
-          const nextId = SURFACES[next].id;
+          const nextId = shown[next].id;
           onSelect(nextId);
           container.querySelector(`#tab-${nextId}`)?.focus();
         }
       });
     }
+    const hidden = !(enabled || selected || meta.id === 'collaborate' || (info?.unread && reuse && !btn.hidden));
+    if (btn.hidden !== hidden) btn.hidden = hidden;
     const selStr = String(selected);
     if (btn.getAttribute?.('aria-selected') !== selStr) btn.setAttribute('aria-selected', selStr);
     const desiredTabIndex = selected ? 0 : -1;
@@ -196,6 +202,7 @@ export function renderSurfaceTabs(container, overview, activeId, onSelect) {
     return btn;
   });
   if (!reuse) container.replaceChildren(...buttons);
+  container.hidden = buttons.filter(b => !b.hidden).length < 2;
 }
 
 function renderDisabledBanner(title, reason, extraLines = []) {
@@ -379,7 +386,7 @@ export function renderLivePanel(container, overview) {
       live?.disabledReason || SURFACES[2].defaultReason,
       [
         `Session usage telemetry: ${usage.stateLabel} (input: ${usage.inputLabel}, output: ${usage.outputLabel})`,
-        'Live provider sessions remain disabled until explicit enrollment and C25 integration.'
+        'Live sessions stay off until the owner enrols an agent for them.'
       ]
     ));
     return;
@@ -451,7 +458,7 @@ export function syncMemoryPanel(container, overview, lifecycle) {
   bannerHost.replaceChildren(renderDisabledBanner(
     'Personal & project memory',
     mem?.disabledReason || SURFACES[3].defaultReason,
-    ['Reserved independent mount slot for C29 (Features/Memory/**). No memory writes are available while unmounted.']
+    ['No note is read or saved while this is off.']
   ));
 }
 
