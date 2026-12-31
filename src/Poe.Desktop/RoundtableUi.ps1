@@ -166,6 +166,28 @@ function Set-PoeEnrollmentOptions {
     }
 }
 
+function Add-PoeSignInConfirmation {
+    param($Agent)
+
+    $hold = $Agent.signIn
+    $row = [Windows.Controls.DockPanel]::new()
+    $row.Margin = [Windows.Thickness]::new(0,12,0,0)
+    $confirm = [Windows.Controls.Button]::new()
+    $confirm.Style = $window.FindResource('Action')
+    # The host releases only the hold shown here, for this reviewer.
+    $confirm.Tag = @{ op = 'confirmSignIn'; agents = @([string]$Agent.id); id = [string]$hold.id; version = [long]$hold.version }
+    $confirm.Content = 'I have signed in to ' + [string]$Agent.provider
+    $confirm.Margin = [Windows.Thickness]::new(14,0,0,0)
+    [Windows.Controls.DockPanel]::SetDock($confirm, 'Right')
+    $confirm.add_Click({ Send-PoeRoundtableRequest $this.Tag 'Saving your confirmation…' })
+    [void]$row.Children.Add($confirm)
+    $label = [Windows.Controls.TextBlock]::new()
+    $label.TextWrapping = 'Wrap'
+    $label.Text = [string]$Agent.provider + ' · Confirm after you have signed in outside Poe. Poe checks the sign-in before it sends a turn.'
+    [void]$row.Children.Add($label)
+    [void]$controls.EnrollmentOptions.Children.Add($row)
+}
+
 function Set-PoeRoundtableStatus {
     param($Response)
 
@@ -201,6 +223,7 @@ function Set-PoeRoundtableStatus {
         $option.add_Checked({ Reset-PoeRoundtableSelection })
         $option.add_Unchecked({ Reset-PoeRoundtableSelection })
         [void]$controls.Participants.Children.Add($option)
+        if ($agent.held -eq $true -and $agent.signIn) { Add-PoeSignInConfirmation $agent }
     }
     $ready = @($Response.agents | Where-Object ready -EQ $true).Count
     $held = @($Response.agents | Where-Object held -EQ $true).Count
@@ -408,12 +431,18 @@ function Complete-PoeRoundtableRequest {
                     Set-PoeRoundtableStatus $response
                     $roundtable.Status = 'Path saved. Reopen Poe to check availability. No sign-in or billing check was run.'
                 }
+                'confirmSignIn' {
+                    Set-PoeRoundtableStatus $response
+                    $roundtable.Status = 'Your confirmation is saved. Poe has not checked the sign-in yet. It checks before the next turn.'
+                }
                 'preview' { Set-PoeRoundtablePreview $response.preview $request }
                 default { Set-PoeRoundtableRoom $response.room $request.Op }
             }
         } else {
             $roundtable.Active = $false
-            $roundtable.Status = [string]$response.error
+            $roundtable.Status = if ($request.Op -eq 'confirmSignIn') {
+                'The reviewer is still held. Choose Check availability to see what to do.'
+            } else { [string]$response.error }
             if ($request.Op -in 'preview','start') { Clear-PoeRoundtableApproval }
             if ($request.Op -in 'status','get') { $roundtable.HistoryStatus = $roundtable.Status }
         }

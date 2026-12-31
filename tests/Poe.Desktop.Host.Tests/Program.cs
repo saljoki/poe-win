@@ -79,13 +79,23 @@ sealed class Fixture(NativeSeatProvider provider, string mode, string parent) : 
         true, Entitlement.Permitted), new string('b', 64));
     public Task<AgentRegistration> DiscoverAsync(CancellationToken ct) => Task.FromResult(Enrollment.Approved);
     public Task<ProviderHealth> HealthAsync(CancellationToken ct) => throw new InvalidOperationException();
-    public Task<NativeSeatStatus> StatusAsync(CancellationToken ct) => Task.FromResult(new NativeSeatStatus(AgentId, Provider,
-        mode switch { "auth" => NativeSeatAvailability.AuthRequired, "quota" => NativeSeatAvailability.UsageHeld,
-            _ => NativeSeatAvailability.Ready }, null));
+    // As the real seat: after a signed-out turn it reports AuthRequired until the host restarts.
+    bool signedOut;
+    public Task<NativeSeatStatus> StatusAsync(CancellationToken ct) => Task.FromResult(signedOut
+        ? new NativeSeatStatus(AgentId, Provider, NativeSeatAvailability.AuthRequired, "seat.auth_required")
+        : new NativeSeatStatus(AgentId, Provider,
+            mode switch { "auth" => NativeSeatAvailability.AuthRequired, "quota" => NativeSeatAvailability.UsageHeld,
+                "expired" => NativeSeatAvailability.Denied, "unended" => NativeSeatAvailability.Unknown, _ => NativeSeatAvailability.Ready },
+            mode switch { "expired" => AttendedSeats.AuthorizationStaleCode, "unended" => "seat.unended_launch", _ => null }));
 
     public async Task<TurnResult> InvokeAsync(TurnRequest request, CancellationToken ct)
     {
         if (request.AgentId != AgentId) throw new InvalidDataException();
+        if (mode == "signedout")
+        {
+            signedOut = true;
+            return new(TurnStatus.AuthRequired, null, null, "seat.auth_required", []);
+        }
         if (mode == "unknown") return new(TurnStatus.Unknown, null, null, "runtime.cleanup_unverified", []);
         var info = new ProcessStartInfo(Environment.ProcessPath!)
         {

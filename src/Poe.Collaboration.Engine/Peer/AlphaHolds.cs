@@ -14,7 +14,7 @@ public enum AlphaHoldReason { UsageLimited = 2, AuthRequired = 3, Unknown = 4 }
 public sealed record AlphaAccountHold(Guid AccountId, Guid AgentId, Guid RoomId, long Sequence, AlphaHoldReason Reason,
     DateTimeOffset HeldUtc);
 
-// What the owner attests on the operator-certificate route. Only this is idempotency-checked.
+// What the owner attests, on the operator-certificate route or in the desktop window. Only this is idempotency-checked.
 public sealed record AlphaHoldReleaseRequest(string AccountKey, Guid RoomId, long Sequence, AlphaHoldReason Reason,
     DateTimeOffset? LimitResetObservedUtc = null, bool SignInConfirmed = false);
 
@@ -45,5 +45,12 @@ public static class AlphaAccounts
         bytes[6] = (byte)((bytes[6] & 0x0F) | 0x80);
         bytes[8] = (byte)((bytes[8] & 0x3F) | 0x80);
         return new Guid(bytes, bigEndian: true);
+    }
+
+    // The desktop roundtable's own namespace (#192), in its own store. Saved holds use this exact derivation, so it never changes.
+    public static Guid FromDesktopHoldKey(string id)
+    {
+        if (!IsHoldKey(id)) throw new Poe.Contracts.ContractException(Poe.Contracts.ErrorCode.InvalidInput);
+        return new Guid(SHA256.HashData(Encoding.UTF8.GetBytes("desktop-seat:" + id)).AsSpan(0, 16));
     }
 }

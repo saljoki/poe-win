@@ -27,6 +27,14 @@ The combined drill creates a disposable repository and stages an inclusive upper
 - Closing the window during a turn keeps it open with "Finishing the current turn before closing". Nothing new is sent. Once the turn settles, the window ends the host's input. The host pauses a running review, or completes it if no other turn would follow, and exits. Then the window closes. Closing again detaches straight away.
 - Only one host can use a private history at a time. A second host exits with code 5 before reading any request. The window sends the same request again once a second for up to two minutes, then asks you to close the other window.
 - If the host is stopped by force during a turn (Task Manager, a crash or a restart), the result of that turn is unknown. On reopening, the review is paused and only cancel is available. That reviewer is shown as held, with a plain explanation. Poe never sends the uncertain turn again, and this version has no way to release the hold.
+- If a turn stops because the reviewer is signed out, or its sign-in is about to end, that review stays stopped and the reviewer is held. A failed sign-in must not remove an account permanently (owner decision on [#176](https://github.com/saljoki/poe-win/issues/176)). To use the reviewer again:
+  1. Cancel the stopped review.
+  2. Sign in to the client outside Poe.
+  3. Close and reopen Poe.
+  4. On the Roundtable tab, choose **I have signed in to Claude** (or Codex).
+
+  This releases only the hold shown. It appends a release record and never edits history. Poe has not checked the sign-in at that point. It checks before the next turn, before anything is sent. If the sign-in still fails, the reviewer is held again and you can repeat the steps. The button appears only when the reviewer's other checks pass. Otherwise its note says what to resolve first.
+- A hold for a usage limit or an unknown result has no release in the desktop app.
 - The window shows plain sentences instead of internal reason codes. The follow-up panel says that every reviewer in the session receives a follow-up word for word.
 
 ## A review with one participant

@@ -20,6 +20,9 @@ internal static partial class DesktopRoundtableChecks
         await DispatchBoundaryAsync();
         await AttendedApprovalAsync();
         await AttendedRecoveryAsync();
+        await SignInHoldAsync();
+        await OtherHoldsStayAsync(TurnStatus.UsageLimited, NativeSeatAvailability.UsageHeld);
+        await OtherHoldsStayAsync(TurnStatus.Unknown, NativeSeatAvailability.Unknown);
         await SensitiveReplyAsync();
         await InterruptedAsync(TurnStatus.Cancelled);
         await InterruptedAsync(TurnStatus.Unknown);

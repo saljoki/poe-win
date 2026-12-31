@@ -40,6 +40,8 @@ internal sealed record DesktopReview(Guid RoomId, Guid OwnerId, string Title, st
     internal string ConsentDigest => Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this)));
 }
 
-// The diagnostic is consumed only by the desktop session’s allow-listed status messages.
+// The diagnostic is consumed only by the desktop session’s allow-listed status messages. SignInHold is the one hold the
+// owner may release now by confirming a new sign-in.
 internal sealed record DesktopSeatView(Guid AgentId, Guid ProviderId, string ModelId, NativeSeatProvider Provider,
-    long Revision, NativeSeatAvailability Availability, bool Held = false, string? Diagnostic = null, bool ChecksSignIn = false);
+    long Revision, NativeSeatAvailability Availability, bool Held = false, string? Diagnostic = null, bool ChecksSignIn = false,
+    AlphaAccountHold? SignInHold = null);

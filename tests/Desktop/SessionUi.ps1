@@ -66,9 +66,9 @@ function New-SessionFixtureRoom {
     } }
 }
 function New-SessionFixtureAgent {
-    param([string]$Id, [string]$Provider, [bool]$Ready = $true, [bool]$Held = $false, [string]$Note = '')
+    param([string]$Id, [string]$Provider, [bool]$Ready = $true, [bool]$Held = $false, [string]$Note = '', $SignIn = $null)
     [pscustomobject]@{ id = $Id; provider = $Provider; model = 'Fixture'; ready = $Ready
-        reason = $(if ($Ready) { 'Ready' } else { 'Unknown' }); held = $Held; note = $Note }
+        reason = $(if ($Ready) { 'Ready' } else { 'Unknown' }); held = $Held; note = $Note; signIn = $SignIn }
 }
 
 $controls.ScopePicker.SelectedIndex = 0
@@ -131,7 +131,37 @@ $heldOption = $controls.Participants.Children[0]
 Assert-SessionFixture (!$heldOption.IsEnabled -and $heldOption.Content.Text -ceq "Claude Code · Fixture`n$heldNote" -and
     [Windows.Automation.AutomationProperties]::GetName($heldOption) -ceq $heldOption.Content.Text -and
     $controls.Participants.Children[1].Content.Text -ceq 'Codex · Fixture' -and
+    $controls.EnrollmentOptions.Children.Count -eq 0 -and
     $controls.ParticipantStatus.Text -like 'A reviewer is held*' -and !$controls.PreviewSession.IsEnabled) 'A held participant was selectable or shown without its explanation.'
+
+# A sign-in hold offers one confirmation. It names only the reviewer and the hold that was shown.
+$signInNote = 'Held: a turn stopped because sign-in was needed. Sign in outside Poe, then confirm it below.'
+$heldRoom = '5d2f9c1e-0b77-4c53-9a6e-3f1f0b6a7d10'
+Stage-SessionReply status ([pscustomobject]@{ ok = $true; history = @(); agents = @(
+    New-SessionFixtureAgent claude Claude -Ready $false -Held $true -Note $signInNote -SignIn ([pscustomobject]@{ id = $heldRoom; version = 7 })
+    New-SessionFixtureAgent codex Codex
+) })
+Click-SessionFixture $controls.RefreshParticipants
+Complete-PoeRoundtableRequest
+$rows = $controls.EnrollmentOptions.Children
+Assert-SessionFixture ($controls.Participants.Children.Count -eq 2 -and $rows.Count -eq 1 -and $controls.EnrollmentOptions.IsEnabled -and
+    $rows[0].Children[0].Content -ceq 'I have signed in to Claude' -and $rows[0].Children[1].Text -like 'Claude · Confirm after you have signed in outside Poe.*') 'A sign-in hold was shown without its confirmation.'
+Stage-SessionReply confirmSignIn ([pscustomobject]@{ ok = $false; error = 'The request was refused.' })
+Click-SessionFixture $rows[0].Children[0]
+Complete-PoeRoundtableRequest
+Assert-SessionFixture ($controls.SessionStatus.Text -like 'The reviewer is still held. Choose Check availability*' -and
+    !$controls.Participants.Children[0].IsEnabled) 'A refused confirmation gave no next step or freed the reviewer.'
+Stage-SessionReply confirmSignIn ([pscustomobject]@{ ok = $true; history = @(); agents = @(
+    New-SessionFixtureAgent claude Claude
+    New-SessionFixtureAgent codex Codex
+) })
+Click-SessionFixture $rows[0].Children[0]
+$confirmed = $sessionFixture.Requests[-1]
+Assert-SessionFixture ($confirmed.Count -eq 4 -and $confirmed.op -ceq 'confirmSignIn' -and ($confirmed.agents -join ',') -ceq 'claude' -and
+    $confirmed.id -ceq $heldRoom -and $confirmed.version -eq 7 -and !$controls.EnrollmentOptions.IsEnabled) 'The confirmation sent extra fields or could be repeated.'
+Complete-PoeRoundtableRequest
+Assert-SessionFixture ($controls.EnrollmentOptions.Children.Count -eq 0 -and $controls.Participants.Children[0].IsEnabled -and
+    $controls.SessionStatus.Text -like 'Your confirmation is saved. Poe has not checked the sign-in yet*') 'A confirmed sign-in still showed the hold or implied that Poe had checked it.'
 
 $agents = @(
     New-SessionFixtureAgent claude 'Claude Code'

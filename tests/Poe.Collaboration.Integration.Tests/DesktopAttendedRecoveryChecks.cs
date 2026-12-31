@@ -16,12 +16,13 @@ internal static partial class DesktopRoundtableChecks
         public string? Digest(string path) => FirstHash;
         internal int Probes, Turns;
         internal Action? DuringProbe;
-        internal bool BadLogin;
+        internal bool BadLogin, SignedOut;
 
         public Task<AttendedProbeOutput> ProbeAsync(AttendedLaunch launch, CancellationToken cancellation)
         {
             Probes++;
             DuringProbe?.Invoke();
+            if (SignedOut) return Task.FromResult(new AttendedProbeOutput(null, 1, [], "Not logged in\n"u8.ToArray(), false));
             return Task.FromResult(new AttendedProbeOutput(null, 0, [],
                 BadLogin ? "unverified"u8.ToArray() : "Logged in using ChatGPT\n"u8.ToArray(), false));
         }

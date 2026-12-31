@@ -17,7 +17,7 @@ internal sealed partial class DesktopRoundtable : IDisposable
     internal sealed class SlowCaptureException : TimeoutException;
     // Public attended approval contract. Keep the full snapshot recheck at each launch boundary.
     static readonly TimeSpan ApprovalBudget = TimeSpan.FromSeconds(5);
-    internal const string EnrollmentChanged = "desktop.enrollment_changed";
+    internal const string EnrollmentChanged = "desktop.enrollment_changed", ClockBehind = "desktop.clock_behind";
     readonly Caller owner;
     readonly SqliteRoomStore store;
     readonly SqliteConnection registryDatabase;
@@ -44,7 +44,7 @@ internal sealed partial class DesktopRoundtable : IDisposable
             id => seats.TryGetValue(id, out var binding) ? new(binding.Approved, binding) : null, SecretScan.Matches,
             minParticipants: 1);
         service = new AlphaRoomService(store, new DesktopPolicy(), BindAgents, SecretScan.Matches, clock,
-            Schedule, AuthorizeStartAsync, HasUnsuccessfulSettlement);
+            Schedule, AuthorizeStartAsync, HasUnsuccessfulSettlement, AlphaAccounts.FromDesktopHoldKey);
     }
 
     internal static async Task<DesktopRoundtable> OpenAsync(string privateDirectory, Caller owner,
@@ -109,17 +109,42 @@ internal sealed partial class DesktopRoundtable : IDisposable
                 _ => Availability(status)
             };
             NativeSeatStatus? native = null;
-            if (hold is null && availability != NativeSeatAvailability.Ready)
+            bool signIn = hold == TurnStatus.AuthRequired;
+            if (signIn || hold is null && availability != NativeSeatAvailability.Ready)
             {
                 try { native = await seat.StatusAsync(ct); }
                 catch (Exception error) when (error is not OutOfMemoryException && !ct.IsCancellationRequested) { }
             }
-            string? diagnostic = native is { Availability: var observed } && observed == availability ? native.Code : null;
+            string? diagnostic = native is { Availability: var observed } && (signIn || observed == availability) ? native.Code : null;
             bool held = hold is not null || diagnostic is NativeSeats.HoldCode or NativeSeats.HoldUnreadableCode or NativeSeats.UnendedCode;
+            AlphaAccountHold? releasable = null;
+            if (signIn && native?.Availability == NativeSeatAvailability.Ready &&
+                await service.GetAccountHoldsAsync(owner, seat.AccountId, ct) is [{ Reason: AlphaHoldReason.AuthRequired } only])
+            {
+                // The store refuses a release dated before its hold, so do not offer one.
+                if (only.HeldUtc <= clock.GetUtcNow()) releasable = only;
+                else diagnostic = ClockBehind;
+            }
             result.Add(new(seat.Seat.AgentId, seat.Approved.ProviderId, seat.Approved.ModelId, seat.Seat.Provider,
-                status?.Entry.Revision ?? 0, availability, held, diagnostic, seat.VerifyEnrollment is not null));
+                status?.Entry.Revision ?? 0, availability, held, diagnostic, seat.VerifyEnrollment is not null, releasable));
         }
         return result.ToImmutable();
+    }
+
+    // #176 owner decision: a failed sign-in must not remove an account permanently. The owner confirms a new sign-in and that
+    // one hold is released. The seat reports Ready again only after a restart, and no status starts a client, so the
+    // sign-in itself is checked before the next turn. Usage limits and unknown results are not released here.
+    internal async Task ConfirmSignInAsync(Caller caller, Guid agentId, Guid roomId, long sequence, CancellationToken ct)
+    {
+        RequireOwner(caller);
+        if (!seats.TryGetValue(agentId, out var seat)) throw new ContractException(ErrorCode.Denied);
+        var request = new AlphaHoldReleaseRequest(seat.Seat.HoldKey.Id, roomId, sequence, AlphaHoldReason.AuthRequired, SignInConfirmed: true);
+        NativeSeatStatus status;
+        try { status = await seat.StatusAsync(ct); }
+        catch (Exception error) when (error is not OutOfMemoryException && !ct.IsCancellationRequested)
+        { throw new ContractException(ErrorCode.Unavailable); }
+        if (status.Availability != NativeSeatAvailability.Ready) throw new ContractException(ErrorCode.InvalidState);
+        await service.ReleaseHoldAsync(owner, Guid.NewGuid(), request, new(ReadyObservedUtc: clock.GetUtcNow()), ct);
     }
 
     static NativeSeatAvailability Availability(AgentStatus? status) => status?.Health switch
@@ -349,8 +374,7 @@ internal sealed partial class DesktopRoundtable : IDisposable
             approved.Capabilities is not [Capability.StructuredResponse] || !IsFingerprint(fingerprint) || seat.HoldKey != key)
             throw new ContractException(ErrorCode.Denied);
         // The existing durable quarantine index accepts GUIDs. Derive its key from the seat's provider/account identity.
-        var accountId = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes("desktop-seat:" + key.Id)).AsSpan(0, 16));
-        return new(seat, approved, fingerprint, accountId, verifyEnrollment);
+        return new(seat, approved, fingerprint, AlphaAccounts.FromDesktopHoldKey(key.Id), verifyEnrollment);
     }
 
     public void Dispose()

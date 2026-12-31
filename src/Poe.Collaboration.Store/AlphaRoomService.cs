@@ -16,6 +16,7 @@ public sealed class AlphaRoomService : IAlphaRoomService
     readonly Func<AlphaRoomCreate, PeerState, PeerSchedule?> schedule;
     readonly Func<Caller, AlphaRoomCreate, CancellationToken, Task>? authorizeStart;
     readonly Func<PeerState, bool>? cancelOnly;
+    readonly Func<string, Guid> accountOf;
     readonly SemaphoreSlim operations = new(1, 1);
     bool attached;
     bool recovered;
@@ -23,7 +24,8 @@ public sealed class AlphaRoomService : IAlphaRoomService
 
     public AlphaRoomService(SqliteRoomStore store, IPeerPolicy policy, Func<Caller, AlphaRoomCreate, IEnumerable<IPeerAgent>> bindAgents,
         Func<string, bool> containsCredential, TimeProvider? clock = null, Func<AlphaRoomCreate, PeerState, PeerSchedule?>? schedule = null,
-        Func<Caller, AlphaRoomCreate, CancellationToken, Task>? authorizeStart = null, Func<PeerState, bool>? cancelOnly = null)
+        Func<Caller, AlphaRoomCreate, CancellationToken, Task>? authorizeStart = null, Func<PeerState, bool>? cancelOnly = null,
+        Func<string, Guid>? accountOf = null)
     {
         this.store = store ?? throw new ArgumentNullException(nameof(store));
         this.policy = policy ?? throw new ArgumentNullException(nameof(policy));
@@ -33,6 +35,8 @@ public sealed class AlphaRoomService : IAlphaRoomService
         this.schedule = schedule ?? Roundtable;
         this.authorizeStart = authorizeStart;
         this.cancelOnly = cancelOnly;
+        // How this host turns a SeatHoldKey.Id into the account its rooms record.
+        this.accountOf = accountOf ?? AlphaAccounts.FromHoldKey;
     }
 
     public async Task RecoverAsync(CancellationToken ct)
@@ -124,7 +128,7 @@ public sealed class AlphaRoomService : IAlphaRoomService
         var actor = Owner(owner);
         Require(request is not null);
         await RecoverAsync(ct);
-        return await store.AlphaCheckReleaseAsync(actor, request!, clock.GetUtcNow(), ct);
+        return await store.AlphaCheckReleaseAsync(actor, request!, accountOf, clock.GetUtcNow(), ct);
     }
 
     /// <summary>Appends the owner's release of exactly one usage or sign-in hold (#176). The host must already have
@@ -136,7 +140,7 @@ public sealed class AlphaRoomService : IAlphaRoomService
         var actor = Owner(owner);
         Require(idempotencyKey != Guid.Empty && request is not null && evidence is not null);
         await RecoverAsync(ct);
-        return await store.AlphaReleaseAsync(actor, idempotencyKey, request!, evidence!, clock.GetUtcNow(), ct);
+        return await store.AlphaReleaseAsync(actor, idempotencyKey, request!, evidence!, accountOf, clock.GetUtcNow(), ct);
     }
 
     public async Task<AlphaRoomSnapshot> CommandAsync(Caller owner, Guid roomId, long expectedVersion, Guid idempotencyKey,
