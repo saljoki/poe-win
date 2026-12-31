@@ -135,7 +135,8 @@ internal static partial class DesktopRoundtableChecks
         draft = await Create(second, await failed.PreviewAsync(second));
         await Command(second, draft, AlphaRoomCommand.Start);
         while (await second.StepAsync(Owner, draft.Room.RoomId, default)) { }
-        Check(failed.Turns.Count == 1, "a failed assessment is never followed by a final review");
+        Check(failed.Turns.Count == 1 && (await second.GetAsync(Owner, draft.Room.RoomId, default)).State is
+            { State: PeerRoomState.Paused, StateReason: PeerReasons.TurnFailed }, "a failed assessment pauses the review and is never followed by a final review");
     }
 
     // Both clients are enrolled in these cases, so any fallback or peer dispatch would reach Codex.

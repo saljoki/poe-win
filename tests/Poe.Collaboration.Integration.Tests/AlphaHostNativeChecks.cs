@@ -466,7 +466,8 @@ internal static partial class AlphaHostNativeChecks
             switch (interrupt)
             {
                 case null:
-                    Check(settled is { Status: TurnStatus.TimedOut, Reason: "turn.timed_out" }, "native clean deadline settles TimedOut once");
+                    Check(settled is { Status: TurnStatus.TimedOut, Reason: "turn.timed_out" } &&
+                        stopped.State is { State: PeerRoomState.Paused, StateReason: PeerReasons.TimedOut }, "native clean deadline settles TimedOut once and pauses the room");
                     break;
                 case AlphaRoomCommand.Pause:
                     Check(stopped.State.State == PeerRoomState.Paused &&

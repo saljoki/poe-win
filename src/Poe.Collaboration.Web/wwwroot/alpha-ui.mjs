@@ -430,7 +430,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     if (room.state === 'paused') return say(all && 'before ' + turn + '.', until);
     return moment(room.updatedAtUtc) + (all ? ', after ' + (done === all ? all : done + ' of ' + all) + ' turns.' : '');
   }
-  const STOPPED_TEXT = { 'peer.usageLimited': ' hit its usage limit.', 'peer.authRequired': ' lost its sign-in.' };
+  const STOPPED_TEXT = { 'peer.usageLimited': ' hit its usage limit.', 'peer.authRequired': ' lost its sign-in.',
+    'peer.turnFailed': ' failed to write its turn.', 'peer.timedOut': ' did not finish its turn in time.' };
   function trouble(room) {
     const lines = [], closed = CLOSED.includes(room.state), stopped = isStopped(room), at = room.turns.find(t => t.state === 'stopped');
     const named = stopped && at && Object.hasOwn(STOPPED_TEXT, room.reason);
@@ -441,11 +442,13 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     // A normal finish shows its outcome, and the operator knows what they paused or cancelled. Any other end or pause has a reason to read.
     else if (room.reason && (closed || room.state === 'paused') && !['peer.quiescent', 'peer.operator'].includes(room.reason))
       lines.push(stateText(room) + ': ' + fixed(REASON_TEXT, room.reason) + '.');
-    // The host also closes a room normally when a turn failed and nothing is left to do.
+    // An earlier host closed a room normally when a turn failed and nothing was left to do.
     else if (room.state === 'completed' && room.synthesis === null && at) lines.push('Finished without an answer: ' + seatName(room, at.agentId) + ' did not write turn ' + at.number + '.');
     if (stopped) {
       if (room.refusal) lines.push('Refused because: ' + fixed(REASON_TEXT, room.refusal) + '.');
+      if (room.failure && room.reason === 'peer.turnFailed') lines.push('Failed because: ' + fixed(REASON_TEXT, room.failure) + '.');
       lines.push('This room can only be cancelled. Its finished turns stay readable.');
+      if (['peer.turnFailed', 'peer.timedOut'].includes(room.reason)) lines.push('To try again, cancel it and choose Same brief again.');
       if (room.reason === 'peer.usageLimited') lines.push('Poe never switches to paid usage.');
     }
     // The host runs one room at a time.
@@ -454,7 +457,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     if (other) lines.push('This room can start once “' + other.title + '” has finished or been cancelled.');
     if (!closed) for (const p of room.participants) {
       const a = agentOf(p.agentId);
-      if (named && same(at.agentId, p.agentId)) continue;
+      // Already said above. A turn that failed says nothing of a hold.
+      if (named && SEAT_HOLD_REASONS.has(room.reason) && same(at.agentId, p.agentId)) continue;
       if (a?.quota === 'held') {
         const label = 'Usage hold on ' + seatName(room, p.agentId) + '.';
         lines.push(stopped ? label : label + ' The room cannot resume until the owner clears it; there is no paid fallback.');

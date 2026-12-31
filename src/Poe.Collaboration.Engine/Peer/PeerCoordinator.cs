@@ -450,18 +450,17 @@ public sealed class PeerCoordinator
                     try { Plan(state, item, outcome.Intents, events); } catch { unsettled = null; throw; }
                 }
             }
-            else
-            {
-                string? pause = outcome.Status switch
+            // A scheduled room needs every turn of its plan, so it cannot go on without this one. It is paused in the same write
+            // and never finishes as if the discussion were complete.
+            else if (outcome.Status != TurnStatus.Success && state.State == PeerRoomState.Running)
+                events.Add(New(PeerEventKind.Paused) with { Reason = outcome.Status switch
                 {
                     TurnStatus.AuthRequired => PeerReasons.AuthRequired,
                     TurnStatus.UsageLimited => PeerReasons.UsageLimited,
                     TurnStatus.Denied => PeerReasons.DispatchDenied,
-                    _ => null
-                };
-                if (pause is not null && state.State == PeerRoomState.Running)
-                    events.Add(New(PeerEventKind.Paused) with { Reason = pause });
-            }
+                    TurnStatus.TimedOut => PeerReasons.TimedOut,
+                    _ => PeerReasons.TurnFailed
+                } });
         }
         await log.AppendAsync(roomId, state.Version, events.ToImmutable(), CancellationToken.None);
         return true;

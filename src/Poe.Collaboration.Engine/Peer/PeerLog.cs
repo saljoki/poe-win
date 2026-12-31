@@ -28,7 +28,7 @@ public static class PeerReasons
         DelegationDenied = "delegation.denied", Duplicate = "duplicate", ContentSensitive = "content.sensitive",
         InterruptedLate = "peer.interruptedLate", LateSettlement = "peer.lateSettlement", ProviderDiagnostic = "provider.diagnostic",
         HostStopped = "peer.hostStopped", AuthRequired = "peer.authRequired", UsageLimited = "peer.usageLimited",
-        DispatchDenied = "peer.dispatchDenied";
+        DispatchDenied = "peer.dispatchDenied", TurnFailed = "peer.turnFailed", TimedOut = "peer.timedOut";
 }
 
 public enum PeerItemState { Queued, Claimed, Settled, Cancelled }

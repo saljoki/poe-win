@@ -309,7 +309,9 @@ internal static partial class AlphaHostChecks
             }
             var draft = await Create(host, owner);
             await app.StartAsync();
-            Check((await View(draft.Room.RoomId)).GetProperty("refusal").ValueKind == JsonValueKind.Null, "alpha a room with no refused turn gives no reason");
+            var fresh = await View(draft.Room.RoomId);
+            Check(fresh.GetProperty("refusal").ValueKind == JsonValueKind.Null && fresh.GetProperty("failure").ValueKind == JsonValueKind.Null,
+                "alpha a room with no refused or failed turn gives no reason");
             await app.Services.GetRequiredService<AlphaRoomsPump>().StopAsync(default);
             var room = await Command(host, owner, draft, AlphaRoomCommand.Start);
             await host.Rooms.StepAsync(owner, room.Room.RoomId, default);
@@ -507,8 +509,9 @@ internal static partial class AlphaHostChecks
             var stopped = await host.Rooms.GetAsync(owner, id, default);
             var usage = ledger!.Totals(id, BudgetDimension.Room, id);
             Check(turnLimit == TimeSpan.FromSeconds(45) && clock.GetUtcNow() < active.Room.Budget.DeadlineUtc &&
-                stopped.Events.Single(e => e.Kind == PeerEventKind.Settled) is { Status: TurnStatus.TimedOut, Answer: null },
-                "alpha fixture retains its 45-second turn deadline and withholds the late result");
+                stopped.Events.Single(e => e.Kind == PeerEventKind.Settled) is { Status: TurnStatus.TimedOut, Answer: null } &&
+                stopped.State is { State: PeerRoomState.Paused, StateReason: PeerReasons.TimedOut },
+                "alpha fixture retains its 45-second turn deadline, withholds the late result and pauses the room");
             Check(usage is { OpenReservations: 0, UnavailableTurns: 0 } && usage.ReportedTokens == 5,
                 "alpha closes the claim's reservation with reported usage even when the answer is withheld");
         }

@@ -219,6 +219,23 @@ try {
         }
         Stop-SessionFixture
     }
+    # A failed turn stops the review, says who failed and why, and keeps the finished turns. It holds no reviewer, so once the
+    # review is cancelled another one can start.
+    foreach ($case in @(
+        @{ Mode = 'failed'; Reason = "Codex's turn failed, so this review stopped. Its client gave an error or no readable answer, which can mean a usage limit. Finished turns are saved. Only cancel is available." }
+        @{ Mode = 'tool'; Reason = "Codex's turn failed, so this review stopped. It tried to use a tool, which a review does not allow. Finished turns are saved. Only cancel is available." }
+        @{ Mode = 'timeout'; Reason = 'Codex did not finish in time, so this review stopped. Finished turns are saved. Only cancel is available.' }
+    )) {
+        $client = Start-SessionFixture $case.Mode $root.CreateSubdirectory($case.Mode).FullName
+        $room = Send-Room step (Send-Room step (Send-Request @{op='start';digest=(Send-Request $request).preview.digest}).room)
+        Assert-Review ($room.state -eq 'Paused' -and ($room.actions -join ',') -eq 'cancel' -and $room.messages.Count -eq 1 -and
+            $room.reason -ceq $case.Reason -and !@((Send-Request @{op='status'}).agents | Where-Object held).Count) "a turn that ended $($case.Mode) stops the review and says who and why"
+        foreach ($op in 'resume','step') { Send-Request @{op=$op;id=$room.id;version=$room.version} -Refuse }
+        $null = Send-Room cancel $room
+        $again = (Send-Request @{op='start';digest=(Send-Request $request).preview.digest}).room
+        Assert-Review ($again.state -eq 'Running') "another review can start after a turn that ended $($case.Mode)"
+        Stop-SessionFixture
+    }
     # A failed sign-in stops the review and holds only that reviewer. After signing in and reopening Poe, the owner
     # confirms it and the reviewer can take a new review. Nothing sends the stopped turn again.
     $signin = $root.CreateSubdirectory('signin').FullName

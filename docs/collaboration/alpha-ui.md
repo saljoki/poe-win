@@ -70,15 +70,17 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
    shown, marked "Poe", only on request. A note to all agents (`steer`) stands with the turns it came after. Agents read it at the
    start of a turn, so the note box closes when the last turn starts, unless a note is being written in it.
 5. **Pause / Resume / Cancel room** as allowed. A room that the host paused or ended shows the reason, for example "the host
-   stopped; check the transcript before resuming". So does a room that ended at its deadline or budget, and one that
-   finished without an answer because a turn failed. The operator's own pause or cancel needs no explanation. A paused room that
+   stopped; check the transcript before resuming". So does a room that ended at its deadline or budget. A turn that
+   failed or ran out of time stops the room: the page says which agent it was, why it failed if the host has a reason, and that
+   the same brief can be tried again after a cancel. The operator's own pause or cancel needs no explanation. A paused room that
    can only be cancelled is **Stopped**, not Paused: one whose turn ended without an answer, which includes a pause that reached
    the turn too late, and one whose time limit ran out. The page says which, and takes no note for it. A seat on a usage hold is named. Resume is not offered while a seat
    is not ready, and there is no paid fallback.
    After a non-success turn settlement (`peer.turnUnknown`, `engine.recoveredUnknown`, `peer.usageLimited`,
-   `peer.authRequired`, `provider.failure`, and the other policy or outcome refusals), the dashboard offers **only
+   `peer.authRequired`, `peer.turnFailed`, `peer.timedOut`, and the other policy or outcome refusals), the dashboard offers **only
    Cancel** and no steering. It does this even if the host still lists resume, because the next claim would be refused.
-   If a turn was refused, a second line gives the host's reason code as a neutral label.
+   If a turn was refused or failed, a second line gives the host's reason (`refusal` or `failure`), in words for the common
+   codes and as a neutral label otherwise.
    After `peer.usageLimited` or `peer.authRequired`, that room's seats stay unselectable for the rest of the page
    session, even if `/agents` still reports them available. Any agent `reason` code also blocks selection.
 6. **Outcome.** The answer and the points still open appear above the conversation, once, with **Copy answer**. Each open

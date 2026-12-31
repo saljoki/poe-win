@@ -201,6 +201,10 @@ internal static partial class DesktopRoundtableChecks
         Check(room.State.Items.Any(i => i.Status == TurnStatus.Failed) &&
             room.Events.All(e => e.Answer is null) && fixture.Turns.Count == 1,
             "a credential-like provider response stays out of retained history and peer turns");
+        Check(room.State is { State: PeerRoomState.Paused, StateReason: PeerReasons.TurnFailed } && room.Events[^2].Reason == PeerReasons.Sensitive &&
+            !await host.StepAsync(Owner, draft.Room.RoomId, default) && fixture.Turns.Count == 1,
+            "a review whose turn failed is paused and does not go on to the next reviewer");
+        await Refused(() => Command(host, room, AlphaRoomCommand.Resume), ErrorCode.Denied, "a review whose turn failed cannot be resumed");
     }
 
     static async Task InterruptedAsync(TurnStatus outcome)

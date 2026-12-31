@@ -61,7 +61,7 @@ export function canSelect(agent) {
 // A room paused by a non-success turn settlement cannot advance: the host may still list resume (or steer), but the
 // next claim is refused. Only cancel is offered for it, whatever allowedActions says.
 export const STUCK_REASONS = new Set(['peer.turnUnknown', 'engine.recoveredUnknown', 'peer.usageLimited', 'peer.authRequired',
-  'provider.failure', 'engine.invalidOutcome', 'engine.policyDenied', 'peer.dispatchDenied']);
+  'peer.turnFailed', 'peer.timedOut', 'provider.failure', 'engine.invalidOutcome', 'engine.policyDenied', 'peer.dispatchDenied']);
 // Settlements that say something about the seats themselves: the seats stay unselectable in this session even if
 // the catalog still reports them available.
 export const SEAT_HOLD_REASONS = new Set(['peer.usageLimited', 'peer.authRequired']);
@@ -92,7 +92,7 @@ function parseTurns(turns, seats) {
 
 export function parseRoom(r, expectedId = null, agents = []) {
   need(isObject(r) && validId(r.id) && text(r.title, LIMITS.titleBytes) && code(r.mode) && HOST_RUNTIMES.has(r.execution) && STATES.has(r.state) &&
-    optCode(r.reason ?? null) && optCode(r.refusal ?? null) && text(r.brief, LIMITS.briefBytes, true) && (r.deadlineUtc === null || utc(r.deadlineUtc)) &&
+    optCode(r.reason ?? null) && optCode(r.refusal ?? null) && optCode(r.failure ?? null) && text(r.brief, LIMITS.briefBytes, true) && (r.deadlineUtc === null || utc(r.deadlineUtc)) &&
     int(r.revision, 1, Number.MAX_SAFE_INTEGER) && utc(r.updatedAtUtc));
   if (expectedId !== null) need(key(r.id) === key(expectedId));
   need(Array.isArray(r.participants) && r.participants.length >= LIMITS.seatsMin && r.participants.length <= LIMITS.seatsMax);
@@ -406,9 +406,15 @@ export const REASON_TEXT = {
   'peer.operator': 'by the operator', 'peer.hostStopped': 'the host stopped; check the transcript before resuming',
   'peer.turnUnknown': 'a turn outcome is unknown', 'engine.recoveredUnknown': 'a turn outcome is unknown',
   'peer.deadline': 'the room deadline was reached', 'peer.budget': 'the room budget is used up', 'budget.exhausted': 'the room budget is used up',
-  'peer.quiescent': 'the discussion finished', 'engine.policyDenied': 'policy refused a turn', 'provider.failure': 'a provider turn failed',
+  'peer.quiescent': 'the discussion finished', 'engine.policyDenied': 'policy refused a turn', 'peer.turnFailed': 'a turn failed', 'peer.timedOut': 'a turn ran out of time',
   'peer.authRequired': 'a seat lost provider authorization', 'peer.usageLimited': 'a provider usage limit was reached; there is no paid fallback',
   'peer.dispatchDenied': 'the host refused to dispatch a turn',
+  // Why a turn failed. A client's usage limit can look like any other error to the host.
+  'provider.failure': 'the provider gave an error or no readable answer, which can mean a usage limit',
+  'provider.tool_call': 'it tried to use a tool, which this room does not allow',
+  'provider.client_unverified': 'the host could not verify its client or how it signed in',
+  'reply.sensitive': 'its answer held what looks like a credential, so the host did not keep it',
+  'engine.invalidOutcome': 'its answer did not have a form that the host accepts',
   stuck: 'A turn did not settle successfully, so this room can only be cancelled.',
   seatHeld: 'A recent room paused on this seat with a usage limit or sign-in problem. It is offered again once the host lists the owner\'s release of that hold.'
 };

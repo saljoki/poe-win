@@ -136,6 +136,7 @@ internal static partial class AlphaHostChecks
             Expect(view, check, states);
         }
 
+        internal Task<JsonElement> ViewAsync() => SendAsync(path);
         internal async Task<string> StateAsync() => Text(await SendAsync(path), "state");
         internal async Task<JsonElement> TurnsAsync() => (await SendAsync(path)).GetProperty("turns");
         internal void Execute(string sql) => PolicyDecisionChecks.Execute(Path.Combine(data, "rooms.sqlite"), sql);
@@ -182,9 +183,31 @@ internal static partial class AlphaHostChecks
         await bench.RunAsync(0, TurnStatus.Success);
         await bench.RunAsync(1, status);
         await bench.ExpectAsync($"a turn that ended {status} is stopped and the rest wait", "done", "stopped");
+        // The room waits for the operator, who reads which turn stopped it and why. It neither goes on nor finishes without an answer.
+        string reason = status switch
+        {
+            TurnStatus.UsageLimited => "peer.usageLimited", TurnStatus.AuthRequired => "peer.authRequired", TurnStatus.Unknown => "peer.turnUnknown",
+            TurnStatus.Denied => "peer.dispatchDenied", TurnStatus.TimedOut => "peer.timedOut", _ => "peer.turnFailed"
+        };
+        string? refusal = status == TurnStatus.Denied ? "fixture.stop" : null, failure = status is TurnStatus.Failed or TurnStatus.TimedOut ? "fixture.stop" : null;
+        async Task StoppedAsync(string when)
+        {
+            var view = await bench.ViewAsync();
+            Check(Text(view, "state") == "paused" && Text(view, "reason") == reason && view.GetProperty("refusal").GetString() == refusal &&
+                view.GetProperty("failure").GetString() == failure && view.GetProperty("allowedActions").Deserialize<string[]>()!.SequenceEqual(["cancel"]),
+                $"alpha turns: {when} a turn that ended {status}, the room is paused with {reason}, says why and can only be cancelled ({view.GetProperty("state")}, {view.GetProperty("reason")}, {view.GetProperty("failure")})");
+        }
+        await StoppedAsync("after");
+        Check(!await bench.StepAsync(), $"alpha turns: no turn follows one that ended {status}");
+        await bench.OpenAsync();
+        await StoppedAsync("after a host restart that follows");
         bench.Expect(await bench.CommandAsync("cancel"), $"Cancel after {status} changes no turn", "done", "stopped");
         await bench.OpenAsync();
         await bench.ExpectAsync($"a turn that ended {status} is still stopped after a host restart", "done", "stopped");
+        // A limit, a sign-in failure and an unknown outcome hold the agent's account. The others hold nothing.
+        if (status is TurnStatus.UsageLimited or TurnStatus.AuthRequired or TurnStatus.Unknown) return;
+        await bench.CreateAsync();
+        Check(Text(await bench.CommandAsync("start"), "state") == "running", $"alpha turns: once a room whose turn ended {status} is cancelled, the same agents can start another");
     }
 
     static async Task CheckReturnedTurnAsync(X509Certificate2 server, X509Certificate2 peer)

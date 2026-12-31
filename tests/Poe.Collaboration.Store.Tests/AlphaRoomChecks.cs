@@ -16,6 +16,7 @@ internal static partial class Program
         await AlphaLateAndConfirmedStops();
         await AlphaRefusedSettlements();
         await AlphaStopsOfFinishedRooms();
+        await AlphaUnsuccessfulTurns();
         await AlphaCommandBoundaries();
         await VerifyAlphaGuards();
     }
@@ -458,9 +459,11 @@ internal static partial class Program
             PeerRoomState.Completed, PeerReasons.Deadline);
         await Ends("unfinished room past its deadline", async (service, room) => { await Finish(service, room, 1); clock.Advance(TimeSpan.FromHours(1)); },
             PeerRoomState.Completed, PeerReasons.Deadline);
-        // The last turn failed. The next step would end the room, because no work is left.
-        await Ends("room whose last turn failed", (service, room) => Finish(service, room), PeerRoomState.Completed, PeerReasons.Quiescent,
+        // A turn that failed paused the room when it was written. A host stop or a start leaves that as it is.
+        await Ends("room whose last turn failed", (service, room) => Finish(service, room), PeerRoomState.Paused, PeerReasons.TurnFailed, adds: 0,
             run: (work, _) => Task.FromResult(work.Item.Kind == PeerWorkKind.Synthesis ? new(TurnStatus.Failed, null, [], [], "provider.stop") : Reply(work)));
+        await Ends("room whose first turn ran out of time", (service, room) => Finish(service, room, 1), PeerRoomState.Paused, PeerReasons.TimedOut, adds: 0,
+            run: (_, _) => Task.FromResult(new PeerOutcome(TurnStatus.TimedOut, null, [], [], "turn.timed_out")));
 
         // Every attempt that the budget allows was stopped, and its item is queued again.
         CancellationTokenSource? host = null;
@@ -553,6 +556,58 @@ internal static partial class Program
             foreach (var command in new[] { AlphaRoomCommand.Pause, AlphaRoomCommand.Cancel })
                 Refuses(() => AlphaDo(service, seen, command).GetAwaiter().GetResult(), ErrorCode.StaleVersion, $"an operator {command} that comes just after the stop of a finished room is refused");
             Check((await service.GetAsync(Operator, input.RoomId, None)).State is { State: PeerRoomState.Completed, StateReason: PeerReasons.Quiescent }, "that room stays completed");
+        }
+        finally { folder.Delete(true); }
+    }
+
+    // A turn that ends without an answer pauses its room in the same write, wherever it stands in the plan. The room must not go
+    // on to a turn that the host would refuse, and must not finish as if the discussion were complete.
+    static async Task AlphaUnsuccessfulTurns()
+    {
+        foreach (var (status, reason) in new[] { (TurnStatus.Failed, PeerReasons.TurnFailed), (TurnStatus.TimedOut, PeerReasons.TimedOut),
+            // Nobody asked this agent to stop, so its turn did not end as it should.
+            (TurnStatus.Cancelled, PeerReasons.TurnFailed), (TurnStatus.AuthRequired, PeerReasons.AuthRequired),
+            (TurnStatus.UsageLimited, PeerReasons.UsageLimited), (TurnStatus.Denied, PeerReasons.DispatchDenied), (TurnStatus.Unknown, PeerReasons.TurnUnknown) })
+            foreach (int at in new[] { 0, 1, 2, 3 })
+            {
+                var dir = FixtureDirectory.Create();
+                try
+                {
+                    string name = $"turn {at + 1} of 4 that ends {status}";
+                    int calls = 0;
+                    using var db = new SqliteRoomStore(dir.FullName);
+                    var service = Alpha(db, (work, _) => Task.FromResult(calls++ == at ? new(status, null, [], [], "fixture.stop") : Reply(work)));
+                    var input = AlphaInput(2);
+                    await AlphaStart(service, input);
+                    for (int i = 0; i <= at; i++) Check(await service.StepAsync(Operator, input.RoomId, None), $"{name}: turn {i + 1} is dispatched");
+                    var stopped = await service.GetAsync(Operator, input.RoomId, None);
+                    Check(stopped.State is { State: PeerRoomState.Paused, OpenClaim: null } && stopped.State.StateReason == reason &&
+                        stopped.Events[^2] is { Kind: PeerEventKind.Settled, Reason: "fixture.stop", Answer: null } settled && settled.Status == status &&
+                        stopped.Events[^1].Kind == PeerEventKind.Paused, $"{name}: the room is paused with {reason} in the write that settles it ({stopped.State.State}, {stopped.State.StateReason})");
+                    Check(!await service.StepAsync(Operator, input.RoomId, None) && calls == at + 1 &&
+                        (await service.GetAsync(Operator, input.RoomId, None)).Events.Length == stopped.Events.Length, $"{name}: no other turn is dispatched and nothing is added");
+                    Check((await AlphaDo(service, stopped, AlphaRoomCommand.Cancel)).State.State == PeerRoomState.Cancelled &&
+                        (await AlphaStart(service, AlphaInput(2))).State.State == PeerRoomState.Running, $"{name}: once the room is cancelled, another room can start");
+                }
+                finally { dir.Delete(true); }
+            }
+
+        // The time limit of the room ran out during the turn. The room is over then, as before.
+        var clock = new AlphaClock();
+        var folder = FixtureDirectory.Create();
+        try
+        {
+            using var db = new SqliteRoomStore(folder.FullName, clock);
+            var service = new AlphaRoomService(db, new AllowAlpha(), (_, config) => config.Participants.Select(p => new AlphaSeat(p.AgentId, (_, _) =>
+            {
+                clock.Advance(TimeSpan.FromHours(1));
+                return Task.FromResult(new PeerOutcome(TurnStatus.Failed, null, [], [], "fixture.stop"));
+            })), _ => false, clock);
+            var input = AlphaInput(2);
+            await AlphaStart(service, input);
+            await service.StepAsync(Operator, input.RoomId, None);
+            Check(!await service.StepAsync(Operator, input.RoomId, None) && (await service.GetAsync(Operator, input.RoomId, None)).State is
+                { State: PeerRoomState.Completed, StateReason: PeerReasons.Deadline }, "a room whose time ran out during a turn that failed ends at its deadline");
         }
         finally { folder.Delete(true); }
     }
