@@ -211,7 +211,7 @@ internal static class RevisionChecks
     }
 
     // Every wait on it is over at once, and that much later.
-    sealed class LeapingClock : TimeProvider
+    internal sealed class LeapingClock : TimeProvider
     {
         internal TimeSpan Passed;
         public override long TimestampFrequency=>TimeSpan.TicksPerSecond;

@@ -25,12 +25,13 @@ internal sealed class SeatJobWatch(Func<IReadOnlyCollection<uint>> list, Action<
 {
     HashSet<uint> told = [];
 
-    internal void Look()
+    // left: processes that the job no longer lists although they have not ended.
+    internal void Look(IReadOnlyCollection<uint>? left = null)
     {
         if (joined is null) return;
         try
         {
-            var now = list();
+            uint[] now = [.. list().Union(left ?? [])];
             if (!told.IsSupersetOf(now)) joined(now);
             told = [.. now]; // A number that has left the job can come back as another process.
         }
