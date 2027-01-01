@@ -11,7 +11,10 @@ namespace PoeWin;
 // releases one specific hold, on the operator-certificate route or in the desktop window. UsageLimited: the A02 seat hold is
 // cleared after the attested reset, then the store release is appended. AuthRequired: the owner confirms the seat account signed
 // in again and the seat reports a fresh Ready. 1 January 2027: the same for an Unknown turn, once this host has confirmed that
-// the client is no longer running. Its launch is then ended in the A02 record. The turn stays Unknown and is never sent again.
+// the client is no longer running. The turn stays Unknown and is never sent again.
+// Whatever a hold is for, launches that never ended in the A02 record are ended there first, on that same confirmation.
+// The A02 record can also hold the seat alone: a limit noted for a turn that was stopped, or a launch whose end was not saved.
+// No room recorded that, so it is listed without a room and the owner releases it in the A02 record only.
 
 /// <summary>One enrolled native seat whose account holds the owner may release. The host resolves it from its own
 /// enrollment; a browser only names it by <see cref="SeatHoldKey.Id"/>.</summary>
@@ -34,13 +37,13 @@ internal interface IAlphaSeatAccount
 }
 
 /// <summary>Production binding of an enrolled <see cref="INativeSeat"/> to its A02 hold record.</summary>
-internal sealed class NativeSeatAccount(INativeSeat seat, string holdDirectory, TimeProvider clock, ISeatProcessProbe? processes = null)
-    : IAlphaSeatAccount
+internal sealed class NativeSeatAccount(INativeSeat seat, string holdDirectory, TimeProvider clock, ISeatProcessProbe? processes = null,
+    Func<CancellationToken, Task<NativeSeatStatus>>? status = null) : IAlphaSeatAccount
 {
     readonly ISeatProcessProbe processes = processes ?? SeatLaunches.Probe;
     public Guid AgentId => seat.AgentId;
     public SeatHoldKey Key => seat.HoldKey;
-    public Task<NativeSeatStatus> StatusAsync(CancellationToken cancellation) => seat.StatusAsync(cancellation);
+    public Task<NativeSeatStatus> StatusAsync(CancellationToken cancellation) => (status ?? seat.StatusAsync)(cancellation);
     public SeatUsageHoldState ReadUsageHold() => SeatUsageHoldFile.Open(holdDirectory, Key, clock).Read();
     public void ClearUsageHold(SeatHoldClearance clearance) =>
         SeatUsageHoldFile.ClearWithoutUnendedLaunches(holdDirectory, Key, clearance, clock);
@@ -51,7 +54,7 @@ internal sealed class NativeSeatAccount(INativeSeat seat, string holdDirectory, 
 internal sealed class AlphaHoldRecovery
 {
     internal const string Unknown = "hold.unknown", Multiple = "hold.multiple", Legacy = "hold.legacy",
-        Unended = NativeSeats.UnendedCode, Unreadable = NativeSeats.HoldUnreadableCode, NotReady = "seat.not_ready",
+        Unreadable = NativeSeats.HoldUnreadableCode, NotReady = "seat.not_ready",
         SeatUnknown = "seat.unknown", SeatUnavailable = "seat.unavailable", ClientUnconfirmed = "seat.client_unconfirmed",
         ClockBehind = "hold.clock_behind";
 
@@ -125,17 +128,19 @@ internal sealed class AlphaHoldRecovery
         return views.ToImmutable();
     }
 
-    // For the desktop window, which shows one reviewer at a time: the account's current hold and why it cannot be released now.
+    // For the desktop window, which offers one release at a time: the first hold that can be released now, or else the first one
+    // and why it cannot.
     internal async Task<(AlphaAccountHold? Hold, string? Blocked)> CurrentAsync(Caller caller, Guid agentId, CancellationToken ct)
     {
         RequireOwner(caller);
         if (Seat(agentId) is not { } seat) return default;
-        IAlphaSeatAccount[] group = [.. Group(seat.Key.Id)];
-        var holds = await rooms.GetAccountHoldsAsync(owner, accountOf(seat.Key.Id), ct);
-        return holds.IsEmpty ? default : (holds[0], Blocked(holds[0], holds, await LegacyHoldsAsync(group, ct), await ObserveAsync(group, ct)));
+        var holds = (await HoldsAsync([.. Group(seat.Key.Id)], ct)).Holds;
+        return holds.Where(h => h.Blocked is null).Concat(holds).FirstOrDefault();
     }
 
-    internal async Task<(AlphaHoldRelease Release, AccountView Account)> ReleaseAsync(Caller caller, Guid key,
+    /// <summary>Releases the hold that the request names. One that only the seat's record has is named by no room and sequence 0,
+    /// and its release is saved there and not in the store.</summary>
+    internal async Task<(AlphaHoldRelease? Release, AccountView Account)> ReleaseAsync(Caller caller, Guid key,
         AlphaHoldReleaseRequest request, CancellationToken ct)
     {
         RequireOwner(caller);
@@ -150,10 +155,23 @@ internal sealed class AlphaHoldRecovery
         {
             if (await rooms.FindHoldReleaseAsync(owner, key, request, ct) is { } replay)
                 return (replay, await ViewAsync(group, ct));
-            var hold = await rooms.CheckHoldReleaseAsync(owner, request, ct);
+            bool seatOnly = request.RoomId == Guid.Empty && request.Sequence == 0;
+            var hold = seatOnly ? await CheckSeatReleaseAsync(group, request, ct) : await rooms.CheckHoldReleaseAsync(owner, request, ct);
             if (!(await LegacyHoldsAsync(group, ct)).IsEmpty) throw new ContractException(ErrorCode.Denied);
             // The same decision the list shows, from the same kind of observation of every seat on the key.
-            if (SeatBlocked(hold, await ObserveAsync(group, ct)) is { } blocked) throw new ContractException(blocked.Code);
+            var observed = await ObserveAsync(group, ct);
+            if (SeatBlocked(hold, observed) is { } blocked) throw new ContractException(blocked.Code);
+            if (observed.Usage == "unended")
+            {
+                bool ended;
+                try { ended = group[0].EndLaunches(earlier[request.AccountKey]); }
+                catch (Exception error) when (error is not OutOfMemoryException) { throw new ContractException(ErrorCode.Unavailable); }
+                if (!ended) throw new ContractException(ErrorCode.InvalidState);
+                // A fresh read must show that no launch is left. What the seats report without it decides the rest.
+                observed = await ObserveAsync(group, ct);
+                if (observed.Usage == "unended") throw new ContractException(ErrorCode.Unavailable);
+                if (SeatBlocked(hold, observed) is { } still) throw new ContractException(still.Code);
+            }
             AlphaHoldEvidence evidence;
             if (hold.Reason == AlphaHoldReason.UsageLimited)
             {
@@ -167,23 +185,25 @@ internal sealed class AlphaHoldRecovery
                 if (Read(seat) is not { Held: false, Pending.Count: 0 }) throw new ContractException(ErrorCode.Unavailable);
                 evidence = new(SeatHoldClearedUtc: cleared);
             }
-            else if (hold.Reason == AlphaHoldReason.Unknown)
-            {
-                bool ended;
-                try { ended = group[0].EndLaunches(earlier[request.AccountKey]); }
-                catch (Exception error) when (error is not OutOfMemoryException) { throw new ContractException(ErrorCode.Unavailable); }
-                if (!ended) throw new ContractException(ErrorCode.InvalidState);
-                if (Read(group[0]).Pending.Count != 0) throw new ContractException(ErrorCode.Unavailable);
-                evidence = new(ClientEndedUtc: clock.GetUtcNow());
-            }
-            else
-                // The store pre-check required the owner's sign-in confirmation; every seat was just observed Ready.
-                evidence = new(ReadyObservedUtc: clock.GetUtcNow());
+            // No launch is pending any more, and the store pre-check required the owner's sign-in confirmation for a sign-in hold,
+            // where every seat was just observed Ready.
+            else evidence = hold.Reason == AlphaHoldReason.Unknown ? new(ClientEndedUtc: clock.GetUtcNow()) : new(ReadyObservedUtc: clock.GetUtcNow());
+            if (seatOnly) return (null, await ViewAsync(group, CancellationToken.None));
             // After the seat-side write, finish the store write even if the request goes away.
             var release = await rooms.ReleaseHoldAsync(owner, key, request, evidence, CancellationToken.None);
             return (release, await ViewAsync(group, CancellationToken.None));
         }
         finally { gate.Release(); }
+    }
+
+    async Task<AlphaAccountHold> CheckSeatReleaseAsync(IAlphaSeatAccount[] group, AlphaHoldReleaseRequest request, CancellationToken ct)
+    {
+        var stored = await rooms.GetAccountHoldsAsync(owner, accountOf(group[0].Key.Id), ct);
+        var hold = SeatOnly(stored, await ObserveAsync(group, ct)) ?? throw new ContractException(ErrorCode.StaleVersion);
+        if (request.Reason != hold.Reason) throw new ContractException(ErrorCode.Denied);
+        if (request.SignInConfirmed || request.LimitResetObservedUtc is not null != (hold.Reason == AlphaHoldReason.UsageLimited))
+            throw new ContractException(ErrorCode.InvalidInput);
+        return hold;
     }
 
     static SeatUsageHoldState Read(IAlphaSeatAccount seat)
@@ -194,24 +214,32 @@ internal sealed class AlphaHoldRecovery
         return state is { Pending: not null } ? state : throw new ContractException(ErrorCode.Unavailable);
     }
 
-    // What the key's A02 record and each of its seats report now. A status that cannot be read is null.
-    sealed record SeatObservation(string Usage, bool Ended, ImmutableArray<NativeSeatStatus?> Statuses);
+    // What the key's A02 record and each of its seats report now. Left: every unended launch is from before this host opened.
+    // Ended: none is pending, or that and its client is no longer running. A status that cannot be read is null.
+    sealed record SeatObservation(string Usage, bool Limited, bool Left, bool Ended, ImmutableArray<NativeSeatStatus?> Statuses);
 
     async Task<SeatObservation> ObserveAsync(IAlphaSeatAccount[] group, CancellationToken ct)
     {
-        bool ended;
-        try { ended = group[0].LaunchesEnded(earlier[group[0].Key.Id]); }
-        catch (Exception error) when (error is not OutOfMemoryException) { ended = false; }
-        string usage;
-        try { usage = group[0].ReadUsageHold() is { Pending: { } pending } state ? pending.Count != 0 ? "unended" : state.Held ? "held" : "clear" : "unreadable"; }
-        catch (Exception error) when (error is not OutOfMemoryException) { usage = "unreadable"; }
+        var before = earlier[group[0].Key.Id];
+        string usage = "unreadable";
+        bool limited = false, left = false, ended = false;
+        try
+        {
+            if (group[0].ReadUsageHold() is { Pending: { } pending } state)
+            {
+                (limited, left) = (state.Held, pending.All(p => before.Contains(p.Launch)));
+                ended = pending.Count == 0 || left && group[0].LaunchesEnded(before);
+                usage = pending.Count != 0 ? "unended" : limited ? "held" : "clear";
+            }
+        }
+        catch (Exception error) when (error is not OutOfMemoryException) { (usage, limited, left, ended) = ("unreadable", false, false, false); }
         var statuses = ImmutableArray.CreateBuilder<NativeSeatStatus?>();
         foreach (var seat in group)
         {
             try { statuses.Add(await seat.StatusAsync(ct)); }
             catch (Exception error) when (error is not (OutOfMemoryException or OperationCanceledException)) { statuses.Add(null); }
         }
-        return new(usage, ended, statuses.ToImmutable());
+        return new(usage, limited, left, ended, statuses.ToImmutable());
     }
 
     // Codex review of #199, B1: the one seat-side decision for both the list and the route, so that the list offers a release
@@ -220,38 +248,44 @@ internal sealed class AlphaHoldRecovery
     {
         if (seats.Statuses.Any(s => s?.Code == AlphaNativeSeat.QualificationRequired))
             return (AlphaNativeSeat.QualificationRequired, ErrorCode.Denied);
-        // The store dates a release by this clock and refuses one from before its hold.
-        if (hold.Reason != AlphaHoldReason.UsageLimited && hold.HeldUtc > clock.GetUtcNow()) return (ClockBehind, ErrorCode.InvalidState);
-        if (hold.Reason == AlphaHoldReason.Unknown)
-        {
-            if (seats.Usage == "unreadable") return (Unreadable, ErrorCode.Unavailable);
-            if (seats.Statuses.Any(s => s is null)) return (SeatUnavailable, ErrorCode.Unavailable);
-            return seats.Ended ? null : (ClientUnconfirmed, ErrorCode.InvalidState);
-        }
-        if (hold.Reason == AlphaHoldReason.UsageLimited)
-        {
-            // An unended launch is an Unknown outcome: a usage release never clears it. A02 checks again under the lock of
-            // its write.
-            if (seats.Usage == "unreadable") return (Unreadable, ErrorCode.Unavailable);
-            if (seats.Usage == "unended") return (Unended, ErrorCode.Denied);
-            if (seats.Statuses.Any(s => s?.Availability == NativeSeatAvailability.Unknown)) return (SeatUnknown, ErrorCode.InvalidState);
-            if (seats.Statuses.Any(s => s is null)) return (SeatUnavailable, ErrorCode.Unavailable);
-            return null;
-        }
-        // Sign-in: every seat on the account must report Ready.
+        if (seats.Usage == "unreadable") return (Unreadable, ErrorCode.Unavailable);
+        // A launch that may still run keeps every hold. A02 checks again under the lock of its write.
+        if (!seats.Ended) return (ClientUnconfirmed, ErrorCode.InvalidState);
+        // That is all an Unknown needs: no status and no time adds to it.
+        if (hold.Reason == AlphaHoldReason.Unknown) return null;
         if (seats.Statuses.Any(s => s is null)) return (SeatUnavailable, ErrorCode.Unavailable);
-        if (seats.Statuses.Any(s => s!.Availability != NativeSeatAvailability.Ready)) return (NotReady, ErrorCode.InvalidState);
-        return null;
+        // A seat reports Unknown for as long as its record has the launch that this release ends first.
+        var statuses = seats.Statuses.Where(s => seats.Usage != "unended" || s!.Availability != NativeSeatAvailability.Unknown).ToArray();
+        if (statuses.Any(s => s!.Availability == NativeSeatAvailability.Unknown)) return (SeatUnknown, ErrorCode.InvalidState);
+        if (hold.Reason == AlphaHoldReason.UsageLimited) return null;
+        // Sign-in: every seat on the account must report Ready, and no earlier than the hold.
+        if (statuses.Any(s => s!.Availability != NativeSeatAvailability.Ready)) return (NotReady, ErrorCode.InvalidState);
+        return hold.HeldUtc > clock.GetUtcNow() ? (ClockBehind, ErrorCode.InvalidState) : null;
     }
 
-    // Why a hold cannot be released now, or null. An Unknown that no release can name, or beside another hold, keeps the whole
-    // account held.
-    string? Blocked(AlphaAccountHold hold, ImmutableArray<AlphaAccountHold> holds, ImmutableArray<AlphaAccountHold> legacy, SeatObservation seats) =>
-        legacy.Any(h => h.Reason == AlphaHoldReason.Unknown) ||
-            holds.Any(h => h.Reason == AlphaHoldReason.Unknown && (h.Sequence == 0 || holds.Length != 1)) ? Unknown
-        : !legacy.IsEmpty ? Legacy
-        : holds.Length != 1 ? Multiple
-        : SeatBlocked(hold, seats)?.Reason;
+    // What the A02 record holds without a hold in the store that its release would clear. A launch of this run may be a turn that
+    // is still running, so it is not one.
+    static AlphaAccountHold? SeatOnly(ImmutableArray<AlphaAccountHold> stored, SeatObservation seats) =>
+        seats.Limited && !stored.Any(h => h.Reason == AlphaHoldReason.UsageLimited) ? InSeat(AlphaHoldReason.UsageLimited)
+        : !seats.Limited && seats.Usage == "unended" && seats.Left && stored.IsEmpty ? InSeat(AlphaHoldReason.Unknown) : null;
+    static AlphaAccountHold InSeat(AlphaHoldReason reason) => new(Guid.Empty, Guid.Empty, Guid.Empty, 0, reason, DateTimeOffset.UnixEpoch);
+
+    // Each hold on the account, and why it cannot be released now, or null. An Unknown that no release can name, or beside another
+    // hold, keeps the whole account held.
+    async Task<(ImmutableArray<(AlphaAccountHold? Hold, string? Blocked)> Holds, SeatObservation Seats)> HoldsAsync(IAlphaSeatAccount[] group, CancellationToken ct)
+    {
+        var holds = await rooms.GetAccountHoldsAsync(owner, accountOf(group[0].Key.Id), ct);
+        var legacy = await LegacyHoldsAsync(group, ct);
+        var seats = await ObserveAsync(group, ct);
+        string? stored = legacy.Any(h => h.Reason == AlphaHoldReason.Unknown) ||
+                holds.Any(h => h.Reason == AlphaHoldReason.Unknown && (h.Sequence == 0 || holds.Length != 1)) ? Unknown
+            : !legacy.IsEmpty ? Legacy
+            : holds.Length != 1 ? Multiple : null;
+        var all = holds.AddRange(legacy).Select(h => ((AlphaAccountHold?)h, stored ?? SeatBlocked(h, seats)?.Reason));
+        if (SeatOnly(holds.AddRange(legacy), seats) is { } only)
+            all = all.Append((only, legacy.IsEmpty ? SeatBlocked(only, seats)?.Reason : Legacy));
+        return ([.. all], seats);
+    }
 
     // Holds under the provider registration IDs of the account's seats: their key before they were bound to this hold key.
     async Task<ImmutableArray<AlphaAccountHold>> LegacyHoldsAsync(IAlphaSeatAccount[] group, CancellationToken ct)
@@ -266,11 +300,8 @@ internal sealed class AlphaHoldRecovery
     async Task<AccountView> ViewAsync(IAlphaSeatAccount[] group, CancellationToken ct)
     {
         var first = group[0];
-        var account = accountOf(first.Key.Id);
-        var holds = await rooms.GetAccountHoldsAsync(owner, account, ct);
-        var legacy = await LegacyHoldsAsync(group, ct);
-        var releases = await rooms.GetHoldReleasesAsync(owner, account, ct);
-        var seats = await ObserveAsync(group, ct);
+        var (holds, seats) = await HoldsAsync(group, ct);
+        var releases = await rooms.GetHoldReleasesAsync(owner, accountOf(first.Key.Id), ct);
         // The seat summary shows the most limiting report: Unknown, then a status that cannot be read, then any other.
         var shown = seats.Statuses.FirstOrDefault(s => s?.Availability == NativeSeatAvailability.Unknown)
             ?? (seats.Statuses.Any(s => s is null)
@@ -278,8 +309,7 @@ internal sealed class AlphaHoldRecovery
             ?? seats.Statuses.FirstOrDefault(s => s!.Availability != NativeSeatAvailability.Ready) ?? seats.Statuses[0]!;
         return new(first.Key.Id, AlphaRoomsEndpoints.Code(first.Key.Provider), [.. group.Select(s => s.AgentId)],
             new(AlphaRoomsEndpoints.Code(shown.Availability), shown.Code, seats.Usage),
-            [.. holds.Concat(legacy).Select(h => (Hold: h, Blocked: Blocked(h, holds, legacy, seats))).Select(h => new HoldView(h.Hold.RoomId,
-                h.Hold.Sequence, AlphaRoomsEndpoints.Code(h.Hold.Reason), h.Hold.Sequence == 0 ? null : h.Hold.AgentId,
+            [.. holds.Select(h => new HoldView(h.Hold!.RoomId, h.Hold.Sequence, AlphaRoomsEndpoints.Code(h.Hold.Reason), h.Hold.Sequence == 0 ? null : h.Hold.AgentId,
                 h.Hold.Sequence == 0 ? null : h.Hold.HeldUtc, h.Blocked is null, h.Blocked))],
             [.. releases.Select(r => new ReleaseView(r.Sequence, r.Request.RoomId, r.Request.Sequence, AlphaRoomsEndpoints.Code(r.Request.Reason),
                 r.AgentId, r.HeldUtc, r.ReleasedUtc, r.Request.LimitResetObservedUtc, r.Evidence.SeatHoldClearedUtc,

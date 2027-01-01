@@ -13,9 +13,9 @@ internal sealed record DesktopSnapshotSource(string RepositoryPath, DesktopSnaps
 // The trusted local snapshot reader supplies a fingerprint that includes Git state relevant to the selection.
 // Context is the exact reviewed outbound text, including any omission markers inserted by the snapshot reader.
 internal sealed record DesktopSnapshot(DesktopSnapshotSource Source, string Fingerprint, string Context);
-// Account reaches the seat's own hold record. Without it the owner can release no usage or Unknown hold of the seat.
+// HoldDirectory has the seat's own hold record. Without it no hold of the seat can be released.
 internal sealed record DesktopSeatEnrollment(INativeSeat Seat, AgentRegistration Approved, string EnrollmentFingerprint,
-    Func<bool>? VerifyEnrollment = null, IAlphaSeatAccount? Account = null);
+    Func<bool>? VerifyEnrollment = null, string? HoldDirectory = null, ISeatProcessProbe? Processes = null);
 internal sealed record DesktopReviewedSeat(Participant Participant, long Revision, Guid ProviderId, string ModelId,
     string ExecutionProfile, NativeSeatProvider Provider, Guid AccountId, string EnrollmentFingerprint);
 // The approved shape of a review by its number of reviewers. The consent stores the numbers and the sharing rule, so

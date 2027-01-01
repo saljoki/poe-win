@@ -158,9 +158,10 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
                 // The owner's statement for one listed hold: the room and event that recorded it.
                 if (command is not { Agents: [var reviewer], Id: { } heldRoom, Version: { } heldEvent })
                     throw new ContractException(ErrorCode.InvalidInput);
-                if (command.Op == "confirmSignIn") await host.ConfirmSignInAsync(owner, reviewer, heldRoom, heldEvent, default);
-                else await host.ReleaseHoldAsync(owner, reviewer, heldRoom, heldEvent,
-                    command.Op == "releaseUsage" ? AlphaHoldReason.UsageLimited : AlphaHoldReason.Unknown, default);
+                await host.ReleaseHoldAsync(owner, reviewer, heldRoom, heldEvent, command.Op switch
+                {
+                    "confirmSignIn" => AlphaHoldReason.AuthRequired, "releaseUsage" => AlphaHoldReason.UsageLimited, _ => AlphaHoldReason.Unknown
+                }, default);
                 break;
             case "preview":
                 var roster = await host.AgentsAsync(owner, default);
@@ -360,11 +361,9 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
         switch (seat.Diagnostic)
         {
             case NativeSeats.HoldUnreadableCode: return "Held: Poe could not verify the local usage record." + held;
-            case AlphaHoldRecovery.ClientUnconfirmed:
+            case AlphaHoldRecovery.ClientUnconfirmed or AlphaHoldRecovery.SeatUnknown or NativeSeats.UnendedCode:
                 return unknown + "Poe has not confirmed yet that this reviewer's program has stopped. Close and reopen Poe to check again. " +
-                    "If that does not help, restart Windows. " + next;
-            case AlphaHoldRecovery.ClockBehind: return unknown + Denial(DesktopRoundtable.ClockBehind) + " " + next;
-            case NativeSeats.UnendedCode: return unknown.TrimEnd() + held;
+                    "If that does not help, restart Windows: choose Restart, because Shut down may not end every program. " + next;
             case NativeSeats.HoldCode: return limit.TrimEnd() + held;
         }
         if (!seat.Held && seat.Availability == NativeSeatAvailability.Denied) return Denial(seat.Diagnostic);
@@ -398,7 +397,7 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
         AttendedSeats.IdentityUnsafeCode => "Run Poe under the enrolled Windows account without elevation.",
         AttendedSeats.PolicyCode => "Managed client settings prevent Poe from verifying a read-only review.",
         AttendedSeats.ContainmentCode => "This client requires a 64-bit Windows host.",
-        DesktopRoundtable.ClockBehind => "This PC's clock shows an earlier time than when the reviewer was held. Check the clock.",
+        AlphaHoldRecovery.ClockBehind => "This PC's clock shows an earlier time than when the reviewer was held. Check the clock.",
         DesktopRoundtable.EnrollmentChanged => "The local enrollment changed. Reopen Poe and preview your review again.",
         _ => "This reviewer is unavailable for reviews on this device."
     };

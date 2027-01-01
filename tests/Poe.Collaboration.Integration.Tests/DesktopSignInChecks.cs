@@ -27,7 +27,7 @@ internal static partial class DesktopRoundtableChecks
                 (request, ct) => current!.ApproveTurnAsync(Owner, request, ct), SecretScan.Matches,
                 client, client, new(true, _ => "test", _ => [FirstHash], _ => null));
             return current = await DesktopRoundtable.OpenAsync(fixture.DirectoryPath, Owner,
-                [fixture.Claude.Enrollment, new(seat, pin, SecondHash, () => enrolled)], (source, ct) => Task.FromResult(fixture.Snapshot), default, clock);
+                [fixture.Claude.Enrollment, new(seat, pin, SecondHash, () => enrolled, fixture.DirectoryPath)], (source, ct) => Task.FromResult(fixture.Snapshot), default, clock);
         }
         static async Task<DesktopSeatView> Codex(DesktopRoundtable host) =>
             (await host.AgentsAsync(Owner, default)).Single(s => s.Provider == NativeSeatProvider.Codex);
@@ -52,14 +52,14 @@ internal static partial class DesktopRoundtableChecks
             var held = await Codex(host);
             Check(held is { Held: true, Availability: NativeSeatAvailability.AuthRequired, ReleasableHold: null, Diagnostic: NativeSeats.AuthCode },
                 "a sign-in hold is not offered for release before Poe is reopened");
-            await Refused(() => host.ConfirmSignInAsync(Owner, pin.AgentId, first.Room, first.Event, default), ErrorCode.InvalidState,
+            await Refused(() => host.ReleaseHoldAsync(Owner, pin.AgentId, first.Room, first.Event, AlphaHoldReason.AuthRequired, default), ErrorCode.InvalidState,
                 "a sign-in cannot be confirmed before Poe is reopened");
         }
         using (var host = await Open(new EarlierClock()))
         {
-            Check(await Codex(host) is { Held: true, ReleasableHold: null, Diagnostic: DesktopRoundtable.ClockBehind },
+            Check(await Codex(host) is { Held: true, ReleasableHold: null, Diagnostic: AlphaHoldRecovery.ClockBehind },
                 "a clock set back before the hold gets no offer that the store would refuse");
-            await Refused(() => host.ConfirmSignInAsync(Owner, pin.AgentId, first.Room, first.Event, default), ErrorCode.Denied,
+            await Refused(() => host.ReleaseHoldAsync(Owner, pin.AgentId, first.Room, first.Event, AlphaHoldReason.AuthRequired, default), ErrorCode.InvalidState,
                 "a release dated before its hold is refused");
         }
         using (var host = await Open())
@@ -68,25 +68,25 @@ internal static partial class DesktopRoundtableChecks
             Check(held is { Held: true, Availability: NativeSeatAvailability.AuthRequired, ReleasableHold: { } offered } &&
                 (offered.RoomId, offered.Sequence) == first && client.Probes == 1, "reopening offers exactly that hold and starts no client");
             await Refused(() => SingleAsync(host, fixture, held), ErrorCode.Denied, "a held reviewer gets no review before the owner confirms");
-            await Refused(() => host.ConfirmSignInAsync(new(Guid.NewGuid()), pin.AgentId, first.Room, first.Event, default),
+            await Refused(() => host.ReleaseHoldAsync(new(Guid.NewGuid()), pin.AgentId, first.Room, first.Event, AlphaHoldReason.AuthRequired, default),
                 ErrorCode.Unauthorized, "only the owner confirms a sign-in");
-            await Refused(() => host.ConfirmSignInAsync(Owner, Guid.NewGuid(), first.Room, first.Event, default), ErrorCode.Denied,
+            await Refused(() => host.ReleaseHoldAsync(Owner, Guid.NewGuid(), first.Room, first.Event, AlphaHoldReason.AuthRequired, default), ErrorCode.Denied,
                 "an unknown reviewer cannot be confirmed");
-            await Refused(() => host.ConfirmSignInAsync(Owner, fixture.Claude.AgentId, first.Room, first.Event, default), ErrorCode.Denied,
+            await Refused(() => host.ReleaseHoldAsync(Owner, fixture.Claude.AgentId, first.Room, first.Event, AlphaHoldReason.AuthRequired, default), ErrorCode.Denied,
                 "one reviewer's confirmation does not release another's hold");
-            await Refused(() => host.ConfirmSignInAsync(Owner, pin.AgentId, first.Room, first.Event + 1, default), ErrorCode.NotFound,
+            await Refused(() => host.ReleaseHoldAsync(Owner, pin.AgentId, first.Room, first.Event + 1, AlphaHoldReason.AuthRequired, default), ErrorCode.NotFound,
                 "a confirmation names the event that recorded the hold");
             enrolled = false;
             Check(await Codex(host) is { Held: true, ReleasableHold: null, Diagnostic: DesktopRoundtable.EnrollmentChanged },
                 "a changed enrollment withdraws the offer and says why");
-            await Refused(() => host.ConfirmSignInAsync(Owner, pin.AgentId, first.Room, first.Event, default), ErrorCode.InvalidState,
+            await Refused(() => host.ReleaseHoldAsync(Owner, pin.AgentId, first.Room, first.Event, AlphaHoldReason.AuthRequired, default), ErrorCode.InvalidState,
                 "a sign-in cannot be confirmed while the reviewer is not ready");
             enrolled = true;
             Check(await Codex(host) is { ReleasableHold: not null }, "refused confirmations leave the hold in place");
-            await host.ConfirmSignInAsync(Owner, pin.AgentId, first.Room, first.Event, default);
+            await host.ReleaseHoldAsync(Owner, pin.AgentId, first.Room, first.Event, AlphaHoldReason.AuthRequired, default);
             Check(await Codex(host) is { Held: false, Availability: NativeSeatAvailability.Ready, ReleasableHold: null } && client.Probes == 1,
                 "the owner's confirmation releases the hold without starting a client");
-            await Refused(() => host.ConfirmSignInAsync(Owner, pin.AgentId, first.Room, first.Event, default), ErrorCode.StaleVersion,
+            await Refused(() => host.ReleaseHoldAsync(Owner, pin.AgentId, first.Room, first.Event, AlphaHoldReason.AuthRequired, default), ErrorCode.StaleVersion,
                 "a released hold cannot be released twice");
         }
         (Guid Room, long Event) second;
@@ -100,9 +100,9 @@ internal static partial class DesktopRoundtableChecks
         client.SignedOut = false;
         using (var host = await Open())
         {
-            await Refused(() => host.ConfirmSignInAsync(Owner, pin.AgentId, first.Room, first.Event, default), ErrorCode.StaleVersion,
+            await Refused(() => host.ReleaseHoldAsync(Owner, pin.AgentId, first.Room, first.Event, AlphaHoldReason.AuthRequired, default), ErrorCode.StaleVersion,
                 "an earlier confirmation does not release a later hold");
-            await host.ConfirmSignInAsync(Owner, pin.AgentId, second.Room, second.Event, default);
+            await host.ReleaseHoldAsync(Owner, pin.AgentId, second.Room, second.Event, AlphaHoldReason.AuthRequired, default);
             var draft = await Create(host, await SingleAsync(host, fixture, await Codex(host)));
             await Command(host, draft, AlphaRoomCommand.Start);
             while (await host.StepAsync(Owner, draft.Room.RoomId, default)) { }
@@ -132,7 +132,7 @@ internal static partial class DesktopRoundtableChecks
         }
         using var reopened = await fixture.OpenAsync();
         var settled = room.Events.Last(e => e.Status == status).Sequence;
-        await Refused(() => reopened.ConfirmSignInAsync(Owner, fixture.Claude.AgentId, room.Room.RoomId, settled, default),
+        await Refused(() => reopened.ReleaseHoldAsync(Owner, fixture.Claude.AgentId, room.Room.RoomId, settled, AlphaHoldReason.AuthRequired, default),
             ErrorCode.Denied, $"confirming a sign-in does not release a hold for {status}");
         var held = (await reopened.AgentsAsync(Owner, default))[0];
         Check(held.Held && held.Availability == shown && held.ReleasableHold is null, $"a hold for {status} is not offered for release");

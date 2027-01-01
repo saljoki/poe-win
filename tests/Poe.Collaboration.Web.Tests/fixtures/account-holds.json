@@ -312,6 +312,26 @@
       }
     }
   },
+  "seatRelease": {
+    "status": 200,
+    "data": {
+      "release": null,
+      "account": {
+        "accountKey": "codex-S-1-5-21-100-200-300-1001",
+        "provider": "codex",
+        "agentIds": [
+          "5f187d9b-7efd-48b5-a2de-d9f6e96f71a1"
+        ],
+        "seat": {
+          "availability": "ready",
+          "code": null,
+          "usageHold": "clear"
+        },
+        "holds": [],
+        "releases": []
+      }
+    }
+  },
   "everyProvider": {
     "status": 200,
     "data": {

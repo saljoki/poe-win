@@ -61,8 +61,7 @@ internal sealed class DesktopProviderEnrollment(string applicationDirectory, str
                     config.Executable, config.Authorization), hold,
                     (request, ct) => request.AgentId == registration.AgentId ? approval(request, ct) : ValueTask.FromResult(false),
                     SecretScan.Matches);
-                seats.Add(new(seat, registration, fingerprint, () => IsCurrent(file.FullName, fingerprint),
-                    new NativeSeatAccount(seat, records, TimeProvider.System)));
+                seats.Add(new(seat, registration, fingerprint, () => IsCurrent(file.FullName, fingerprint), records));
                 // Only the exact, still-unapproved selection observed at startup may be corrected.
                 if (config.Authorization is null)
                     notices.Add(new(provider, $"To correct the {provider} path, locate the installed client again.",

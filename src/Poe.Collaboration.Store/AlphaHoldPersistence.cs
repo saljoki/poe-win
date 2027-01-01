@@ -83,8 +83,8 @@ public sealed partial class SqliteRoomStore
         Require(q.Number("SELECT EXISTS(SELECT 1 FROM alpha_releases WHERE room=$1 AND hold=$2)",
             request.RoomId, request.Sequence) == 0, ErrorCode.StaleVersion);
         var outstanding = AlphaOutstanding(q, hold.AccountId, null);
-        // A second Unknown, or an index row that no settlement explains (sequence 0), keeps the account held whatever is named.
-        Require(outstanding.All(h => h.Reason != AlphaHoldReason.Unknown || h.RoomId == hold.RoomId && h.Sequence == hold.Sequence), ErrorCode.Denied);
+        // Another Unknown, or an index row that no settlement explains (sequence 0), keeps the account held whatever is named.
+        Require(outstanding.All(h => h.Reason != AlphaHoldReason.Unknown || h == hold), ErrorCode.Denied);
         // The named hold must be the account's only current hold: a more recent or second hold is never released by it.
         Require(outstanding is [var only] && only.RoomId == hold.RoomId && only.Sequence == hold.Sequence, ErrorCode.StaleVersion);
         if (hold.Reason == AlphaHoldReason.UsageLimited)
@@ -117,9 +117,10 @@ public sealed partial class SqliteRoomStore
             // The host read a fresh Ready status after the owner confirmed the seat account signed in again.
             AlphaHoldReason.AuthRequired => evidence is { SeatHoldClearedUtc: null, ClientEndedUtc: null, ReadyObservedUtc: { Offset.Ticks: 0 } ready } &&
                 ready >= hold.HeldUtc && ready <= now && now - ready <= AlphaReadyWindow,
-            // The host confirmed just now that the client of the lost turn is no longer running, and ended its launch in the seat record.
+            // The host confirmed just now that no client is running, and the seat's record has no launch left. That says nothing about
+            // time, so a clock that was ahead when the turn was lost does not matter.
             AlphaHoldReason.Unknown => evidence is { SeatHoldClearedUtc: null, ReadyObservedUtc: null, ClientEndedUtc: { Offset.Ticks: 0 } ended } &&
-                ended >= hold.HeldUtc && ended <= now && now - ended <= AlphaReadyWindow,
+                ended <= now && now - ended <= AlphaReadyWindow,
             _ => false
         }, ErrorCode.Denied);
         long sequence = q.Number("SELECT coalesce(max(seq),0)+1 FROM alpha_releases");

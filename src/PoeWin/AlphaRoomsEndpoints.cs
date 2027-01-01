@@ -143,7 +143,8 @@ internal static class AlphaRoomsEndpoints
                 "unknown" => AlphaHoldReason.Unknown,
                 _ => throw new ContractException(ErrorCode.InvalidInput)
             };
-            if (input.IdempotencyKey == Guid.Empty || input.RoomId == Guid.Empty || input.Sequence is < 1 or > Wire.MaxExactInteger ||
+            // A hold that only the seat's record has is named by no room and sequence 0.
+            if (input.IdempotencyKey == Guid.Empty || input.RoomId == Guid.Empty != (input.Sequence == 0) || input.Sequence is < 0 or > Wire.MaxExactInteger ||
                 reason != AlphaHoldReason.AuthRequired && input.SignInConfirmed is not null ||
                 reason != AlphaHoldReason.UsageLimited && input.LimitResetObservedUtc is not null)
                 throw new ContractException(ErrorCode.InvalidInput);
@@ -152,7 +153,7 @@ internal static class AlphaRoomsEndpoints
                 h.RequestAborted);
             return Envelope(new
             {
-                release = new
+                release = release is null ? null : new
                 {
                     release.Sequence, roomId = release.Request.RoomId, holdSequence = release.Request.Sequence,
                     reason = Code(release.Request.Reason), release.AgentId, release.HeldUtc, release.ReleasedUtc

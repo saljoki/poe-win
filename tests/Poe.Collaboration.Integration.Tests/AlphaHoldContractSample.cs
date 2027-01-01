@@ -10,7 +10,7 @@ internal static class AlphaHoldContractSample
 {
     internal static readonly string[] Names =
         ["usageHeld", "earlyReset", "usageRelease", "usageReleased", "staleRelease", "signInNotReady", "signInRelease", "unknownHeld",
-         "unknownRelease", "everyProvider"];
+         "unknownRelease", "seatRelease", "everyProvider"];
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     static readonly Dictionary<string, JsonObject> Recorded = new(StringComparer.Ordinal);
     static readonly HashSet<string> Exact = new(StringComparer.Ordinal)
