@@ -272,5 +272,6 @@ Three kinds of evidence, kept apart:
 
 - No CI run shows the window on a desktop. Focus, keyboard use, scaling and how the window looks are checked only by the owner, in steps 4 to 8.
 - The installed window shows a held reviewer only with the fixture host. The production host has no reviewers to hold.
+- No CI run [releases a held reviewer](desktop-roundtable.md#closing-reopening-and-held-reviewers) on Windows 11, or after a sign-out, a restart of Windows or a shutdown with Fast Startup.
 - No CI run uses a mark written by a real download, Smart App Control or a trusted publisher.
 - An ordinary user needs a trusted source checkout to run the verifier and the summary. That is a developer step, and signed delivery alone would not remove it.
