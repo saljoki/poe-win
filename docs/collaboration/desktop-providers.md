@@ -79,7 +79,7 @@ Each step stops at the first refusal. Codes are in section 4.
    - `Success`: the answer, or the peer reply, is returned unchanged, and the engine attributes it to the agent.
    - `Failed`: a tool call in the transcript (`provider.tool_call`); an unverified client, including a session whose `system/init` reports an `apiKeySource` other than `none` (`provider.client_unverified`); malformed, oversized or missing output (`provider.failure`); or a runner fault after the process was resumed (`runtime.io_failed`), since the client may already have reached its provider. Before resume the same fault is `Denied` (`runtime.attestation_failed`).
    - `TimedOut` or `Cancelled`: after confirmed termination.
-   - `UsageLimited`: records the durable hold. A cancelled or expired turn that reports a limit records it too, and still ends as `Cancelled` or `TimedOut`. `Unknown` and thrown faults leave the launch unended and hold the seat across restarts. Nothing is replayed.
+   - `UsageLimited`: records the durable hold. A cancelled or expired turn that reports a limit records it too, and still ends as `Cancelled` or `TimedOut`. `Unknown` and thrown faults leave the launch unended and hold the seat across restarts. Nothing is replayed. The runner writes the number and image name of each probe and turn process into the hold record while that process is still suspended. If it cannot, the process is ended and never runs. Once Poe has been restarted and finds none of them in Windows' process list, the owner can [release the hold](desktop-roundtable.md#closing-reopening-and-held-reviewers).
 
 Turn deadlines are the room's, capped at 720 seconds (`RoomLimits.Pilot`). The prompt is capped at the context limit plus 2 KiB of framing.
 
@@ -101,7 +101,7 @@ Turn deadlines are the room's, capped at 720 seconds (`RoomLimits.Pilot`). The p
 | `runtime.prompt_rejected`, `runtime.prompt_too_large` | Denied | The rendered context holds a credential, or is too large. |
 | `turn.wrong-agent` | Denied | A turn for another agent. |
 | `seat.auth_required` | AuthRequired | Signed out, or the sign-in ends within five minutes after the turn deadline. Latched until the operator signs in and the host restarts. The desktop also keeps an account hold, which the owner releases after the restart by [confirming the new sign-in](desktop-roundtable.md#closing-reopening-and-held-reviewers). |
-| `seat.usage_hold`, `seat.unended_launch`, `seat.usage_hold_unreadable` | UsageLimited | The existing hold codes. |
+| `seat.usage_hold`, `seat.unended_launch`, `seat.usage_hold_unreadable` | UsageLimited | The existing hold codes. The owner can [release](desktop-roundtable.md#closing-reopening-and-held-reviewers) the first two, not an unreadable record. |
 
 ## 5. Billing, sign-in and environment
 
