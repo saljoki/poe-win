@@ -89,6 +89,7 @@ internal static class ContainedTurn
     {
         using var ending = new CancellationTokenSource();
         var exit = SeatEnding.ExitAsync(exited, ending.Token);
+        var looking = SeatEnding.LookOnAsync(exit, exited, ending.Token);
         // The pipes are synchronous Windows handles, so the conversation needs a thread of its own.
         var talk = Task.Run(() => plan.ConverseAsync(input, output, error, exit, cancel), CancellationToken.None);
         bool ended = false;
@@ -113,6 +114,7 @@ internal static class ContainedTurn
             // The last look at the client comes before its tree is ended, so that a code which only that gives it is never taken for its own.
             await ending.CancelAsync();
             await exit;
+            await looking; // No look while the tree is being ended.
             ended = await stop();
         }
         TurnResult result;

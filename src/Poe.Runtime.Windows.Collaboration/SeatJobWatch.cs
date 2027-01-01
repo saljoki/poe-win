@@ -19,7 +19,7 @@ internal interface ISeatJobProcess : IDisposable
 }
 
 // The processes of a client's job, from the first look during the turn to the proof that all of them have ended. Each is opened as soon as a
-// look finds it, because a job forgets a process before it has ended: when the job is terminated, and when a client ends one through a job
+// look finds it, because a job can forget a process before it has ended: when the job is terminated, and perhaps when a client ends one through a job
 // of its own (#176). joined is told about them each time there is a new one.
 internal sealed class SeatJobWatch(ISeatJob job, Action<IReadOnlyCollection<uint>>? joined) : IDisposable
 {

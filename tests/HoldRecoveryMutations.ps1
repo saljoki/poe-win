@@ -27,6 +27,7 @@ $launches = 'src/Poe.Runtime.Windows.Collaboration/SeatLaunches.cs'
 $launcher = 'src/Poe.Runtime.Windows.Collaboration/WindowsTurnLauncher.cs'
 $broker = 'src/Poe.Runtime.Windows.Collaboration/SeatBroker.cs'
 $watch = 'src/Poe.Runtime.Windows.Collaboration/SeatJobWatch.cs'
+$ending = 'src/Poe.Runtime.Windows.Collaboration/SeatEnding.cs'
 $contract = 'src/Poe.Collaboration.Engine/Peer/AlphaHolds.cs'
 function M($name, $file, $from, $to, $suites, $occurrence = 1, $count = 1) {
     [pscustomobject]@{ Name = $name; File = $file; From = $from; To = $to; Suites = $suites; Occurrence = $occurrence; Count = $count; At = -1 }
@@ -155,6 +156,8 @@ $mutations = @(
     M 'a process forgotten when its job forgets it' $watch 'if (process is { Ended: true })' 'if (process is { Ended: true } || process is not null && !job.Processes().Contains(pid))' @($R)
     M 'a process that could not be opened forgotten' $watch 'else left.Remove(pid); }' 'else left.Remove(pid); } catch (Win32Exception) when (left.Remove(pid)) { }' @($R)
     M 'processes not ended by their own handle' $watch 'foreach (var process in left.Values) process!.Terminate();' '' @($R)
+    M 'no look at the job once the client has exited' $ending '            _ = exited();
+' '' @($R)
     M 'an unproven job left running' $watch 'try { job.Terminate(); } catch (Win32Exception e) { Refused(e); }' '' @($R)
     M 'what is left of a tree not told' $watch 'Tell(); // Before' '// Before' @($R)
     M 'a wait for the tree without an end' $watch 'if (clock.GetElapsedTime(since) >= Grace)' 'if (clock.GetElapsedTime(since) >= 9 * Grace)' @($R)

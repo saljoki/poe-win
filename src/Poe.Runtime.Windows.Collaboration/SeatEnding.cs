@@ -28,6 +28,17 @@ internal static class SeatEnding
         }
     }
 
+    // Looks on once the client has exited, until ending: what it left behind can still start others, and each look opens them (SeatJobWatch).
+    internal static async Task LookOnAsync(Task<int?> exit, Func<int?> exited, CancellationToken ending)
+    {
+        await exit;
+        while (!ending.IsCancellationRequested)
+        {
+            _ = exited();
+            await Task.Delay(Poll, ending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
     // How long the turn's folder may stay in use after its process tree has ended. Grok's stop takes up to six seconds, and both together
     // stay within the broker's ten (SeatBroker.StopVerification).
     internal static readonly TimeSpan ReleaseGrace = TimeSpan.FromSeconds(2);
