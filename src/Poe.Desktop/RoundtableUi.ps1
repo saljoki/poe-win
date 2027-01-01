@@ -215,6 +215,7 @@ function Set-PoeRoundtableStatus {
         else { 'Open a saved review to read its responses.' }
 
     Set-PoeEnrollmentOptions $Response
+    $chosen = @($controls.Participants.Children | Where-Object IsChecked -EQ $true | ForEach-Object Tag)
     $controls.Participants.Children.Clear()
     foreach ($agent in $Response.agents) {
         $option = [Windows.Controls.CheckBox]::new()
@@ -229,6 +230,7 @@ function Set-PoeRoundtableStatus {
         $option.Content = $label
         [Windows.Automation.AutomationProperties]::SetName($option, $label.Text)
         $option.IsEnabled = $agent.ready -eq $true
+        $option.IsChecked = $option.IsEnabled -and $chosen -ccontains $option.Tag
         $option.Margin = [Windows.Thickness]::new(0,8,0,0)
         $option.add_Checked({ Reset-PoeRoundtableSelection })
         $option.add_Unchecked({ Reset-PoeRoundtableSelection })

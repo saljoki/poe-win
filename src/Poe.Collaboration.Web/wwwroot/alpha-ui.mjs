@@ -7,8 +7,8 @@ import {
   ACTION_TEXT, AUTHORIZATION_TEXT, AlphaAttempts, AlphaFeed, BLOCKED_GENERIC, BLOCKED_TEXT, CLOSED, ELIGIBILITY_TEXT, ENROLLMENT_TEXT, FIRST_SENTENCE,
   HOLDS_PATH, HOLD_REASON_TEXT, HOLD_TEXT, KIND_TEXT, LIMITS, LIST_MARK, NATIVE_TEXT, PROVIDER_TEXT, QUOTA_TEXT, REASON_TEXT, RELEASE_ERROR_TEXT, RELEASE_PATH, RUNTIME_TAG, RUNTIME_TEXT,
   SEAT_HOLD_REASONS, SEAT_TEXT, STUCK_REASONS, USAGE_HOLD_TEXT, actionsOf, alphaRequest, alphaRoomPath, canSelect, commandPath, fixed, humanize, inSeat, isPrompt,
-  isExpired, isOnHold, isStopped, parseAccountHolds, parseReleaseReceipt, parseRoom, parseRoomList, parseStatus, releaseRequest, releasedRooms, stateText, titleFrom,
-  turnKey, utf8Bytes
+  isExpired, isStopped, parseAccountHolds, parseReleaseReceipt, parseRoom, parseRoomList, parseStatus, releaseRequest, releasedRooms, stateText, titleFrom,
+  turnKey, unlistedHold, utf8Bytes, waitsForAgent
 } from './alpha.mjs';
 
 const el = id => document.getElementById(id);
@@ -212,7 +212,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     if (signature === holdsShown) return;
     holdsShown = signature;
     const focused = list.contains(document.activeElement) ? document.activeElement : null;
-    const current = holds.reduce((n, a) => n + a.holds.length, 0);
+    const current = holds.reduce((n, a) => n + (a.holds.length || (unlistedHold(a) ? 1 : 0)), 0);
     el('holds-count').textContent = !current ? 'None now' : current === 1 ? '1 current hold' : current + ' current holds';
     // A hold needs the operator, so it opens the list. Without one the list is a line, and stays as the operator left it.
     if (current) section.open = true;
@@ -231,6 +231,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   const accountText = a => PROVIDER_TEXT[a.provider] + ' seat account (' + a.agentIds.map(agentName).join(', ') + ')';
   const accountName = a => 'the ' + accountText(a) +
     (holds?.some(other => other.accountKey !== a.accountKey && accountText(other) === accountText(a)) ? ', ' + a.accountKey : '');
+  const holdsAgentOf = (a, room) => (a.holds.length || unlistedHold(a)) && a.agentIds.some(id => seatOf(room, id) >= 0);
   const accountHeading = key => el('hold-accounts').querySelector('article[data-account="' + key + '"] h3');
   function accountView(a, index, kept) {
     const article = node('article', '', 'hold-account'); article.dataset.account = a.accountKey;
@@ -240,7 +241,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     const seat = fixed(SEAT_TEXT, a.seat.availability) + (a.seat.code ? ' (' + humanize(a.seat.code) + ')' : '') + ', ' + fixed(USAGE_HOLD_TEXT, a.seat.usageHold);
     article.append(heading, key, node('p', 'Seat: ' + seat + '. Agents: ' + a.agentIds.map(agentName).join(', ') + '.', 'guidance'));
     article.append(node('h4', 'Current holds'));
-    if (!a.holds.length) article.append(node('p', 'No current hold.', 'placeholder'));
+    if (!a.holds.length) article.append(node('p', unlistedHold(a) ?? 'No current hold.', 'placeholder'));
     else {
       const ul = node('ul', '', 'plain-list hold-list');
       ul.append(...a.holds.map((h, j) => holdView(a, h, index + '-' + j, kept)));
@@ -611,8 +612,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('room-agents').textContent = RUNTIME_TAG[room.execution] + ' agents'; el('room-agents').dataset.runtime = room.execution; el('room-agents').hidden = false;
     const lines = trouble(room);
     prose(el('room-hold'), lines); el('stopped').hidden = !lines; el('stopped-title').textContent = stateText(room);
-    // A room on hold links to the host's list (#199) if that has an account of its agents. A practice agent has none.
-    el('room-recovery').hidden = !(isOnHold(room, status.agents) && holds?.some(a => a.agentIds.some(id => seatOf(room, id) >= 0)));
+    // A room that waits for an agent links to the host's list (#199) if that holds the agent's account. A practice agent has none.
+    el('room-recovery').hidden = !(waitsForAgent(room, status.agents) && holds?.some(a => holdsAgentOf(a, room)));
 
     // Like the list, built again only when it changed.
     const controls = el('actions'), wanted = [...['start', 'resume', 'pause', 'cancel'].filter(a => actions.includes(a)), closed && 'again'].filter(Boolean);
@@ -721,10 +722,10 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
         catch (error) { if (error instanceof ApiError && error.code === 'notFound') missing = true; else throw error; }
         if (room) transcript = await view.feed.read(alphaRoomPath(view.id) + '/messages', room, read);
       }
-      // Account holds are read for the overview, and for a room on hold so it can link to its recovery. A 404
+      // Account holds are read for the overview, and for a room that waits for an agent so it can link to its recovery. A 404
       // (a host without #199) hides the section; anything else invalid withholds the page like every other read.
       let accounts;
-      if (!view || room && isOnHold(room, nextStatus.agents)) {
+      if (!view || room && waitsForAgent(room, nextStatus.agents)) {
         const data = await read(HOLDS_PATH);
         accounts = data === null ? null : parseAccountHolds(data, nextStatus);
       }
@@ -923,7 +924,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       if (!status || !room) return;
       showList(); el('alpha-holds').open = true;
       // The account of the room's own hold, or else one that holds an agent of the room.
-      const account = holds?.find(a => a.holds.some(h => same(h.roomId, room.id))) ?? holds?.find(a => a.holds.length && a.agentIds.some(id => seatOf(room, id) >= 0));
+      const account = holds?.find(a => a.holds.some(h => same(h.roomId, room.id))) ?? holds?.find(a => holdsAgentOf(a, room));
       (account && accountHeading(account.accountKey) || el('holds-title')).focus();
       void refresh();
     };

@@ -65,12 +65,16 @@ export const STUCK_REASONS = new Set(['peer.turnUnknown', 'engine.recoveredUnkno
 // Settlements that say something about the seats themselves: the seats stay unselectable in this session even if
 // the catalog still reports them available.
 export const SEAT_HOLD_REASONS = new Set(['peer.usageLimited', 'peer.authRequired']);
-// Settlements that leave a hold on the seat's account.
-const ACCOUNT_HOLD_REASONS = new Set([...SEAT_HOLD_REASONS, 'peer.turnUnknown', 'engine.recoveredUnknown']);
-// An open room that a hold on an account keeps back: it stopped on one, or the catalog lists one of its agents as held. It links to
-// the list on which the owner releases the hold.
-export const isOnHold = (room, agents) => !CLOSED.includes(room.state) && (room.state === 'paused' && ACCOUNT_HOLD_REASONS.has(room.reason) ||
-  room.participants.some(p => agents.some(a => key(a.id) === key(p.agentId) && a.quota === 'held')));
+// An open room with an agent that cannot be chosen now. A hold on the agent's account can be the reason, so the page then also reads
+// the list on which the owner releases holds.
+export const waitsForAgent = (room, agents) => !CLOSED.includes(room.state) &&
+  room.participants.some(p => agents.some(a => key(a.id) === key(p.agentId) && !canSelect(a)));
+// Why an account stays held although the host lists no hold for it, or null. The record also has a launch without an end while a turn
+// is running, but then the seat does not report Unknown.
+export const unlistedHold = ({ holds, seat }) => holds.length ? null
+  : seat.usageHold === 'unreadable' ? 'The host cannot read the seat record, so this account stays held. See the room recovery guide.'
+  : seat.usageHold === 'unended' && seat.availability === 'unknown'
+    ? 'Poe could not record how the last turn ended. Stop the host with Ctrl+C in its window, start it again, then look here.' : null;
 // A paused room whose time ran out. The host takes a note for it, but no turn can follow.
 export const isExpired = room => room.state === 'paused' && !room.allowedActions.includes('resume') && room.deadlineUtc !== null &&
   Date.parse(room.deadlineUtc) <= Date.now();
@@ -397,8 +401,8 @@ export const BLOCKED_TEXT = {
   'hold.legacy': 'An earlier build recorded a hold for this account. This version of Poe cannot release it. Other accounts are not affected. See the room recovery guide.',
   'hold.multiple': 'This account has more than one current hold, and this version of Poe cannot release them. Other accounts are not affected. See the room recovery guide.',
   'seat.qualification_required': 'This version of Poe does not use real agents yet, so it does not release their accounts.',
-  'hold.clock_behind': 'This computer\'s clock shows an earlier time than when the hold began. Correct the clock, then look here again.',
-  'seat.client_unconfirmed': 'Poe has not confirmed yet that the agent\'s program has stopped, so the hold stays. Stop the host with Ctrl+C in its window, start it again, then look here. If that does not help, stop the host and restart Windows: choose Restart, because Shut down may not end every program. If this note is still here after that, this version of Poe cannot release the hold.',
+  'hold.clock_behind': 'This computer\'s clock shows an earlier time than when the hold began. If the clock is wrong, correct it. If it is right, it was ahead when the hold began: wait until that time has passed. Then look here again.',
+  'seat.client_unconfirmed': 'Poe has not confirmed yet that the agent\'s program has stopped, so the hold stays. Stop the host with Ctrl+C in its window, start it again, then look here. If that does not help, stop the host and restart Windows: choose Restart, because Shut down may not end every program. If this note is still here after a second restart of Windows, this version of Poe cannot release the hold.',
   'seat.usage_hold_unreadable': 'The host cannot read the seat record. The hold stays until it can.',
   'seat.unknown': 'A seat on this account reports an unknown outcome, so the hold stays. Stop the host with Ctrl+C in its window, start it again, then look here.',
   'seat.unavailable': 'The host cannot read the status of a seat on this account. The hold stays until it can.',
@@ -430,7 +434,7 @@ export const AUTHORIZATION_TEXT = { permitted: 'Authorized', denied: 'Not author
 export const QUOTA_TEXT = { available: 'Quota available', held: 'Usage hold', unverified: 'Quota unverified' };
 export const REASON_TEXT = {
   runtimeNotEnabled: 'they have not been switched on, so no provider is contacted.',
-  authRequired: 'Sign in to this provider in its own app on this PC, then refresh. Poe never asks for or shows credentials here.',
+  authRequired: 'Sign in to this provider in its own app on this PC, then refresh. If Account holds lists its account, restart the host and release the hold there. Poe never asks for or shows credentials here.',
   usageHeld: 'On a usage hold until the owner confirms the provider quota has reset. Poe does not fall back to paid usage.',
   disabled: 'Disabled by the owner. Enrolment and enabling happen in the host setup steps, not in the browser.',
   unavailable: 'Unavailable: the host could not confirm this agent is ready.',

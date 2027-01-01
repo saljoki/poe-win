@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import { ApiError } from '../../src/Poe.Collaboration.Web/wwwroot/api.mjs';
 import {
   AlphaAttempts, AlphaFeed, BLOCKED_TEXT, HOLDS_PATH, PROVIDER_TEXT, REASON_TEXT, RELEASE_ERROR_TEXT, RELEASE_PATH, SEAT_HOLD_REASONS, actionsOf, alphaPrefix, alphaRequest, alphaRoomPath,
-  canSelect, commandPath, fixed, inSeat, isOnHold, parseAccount, parseAccountHolds, parseMessage, parseReleaseReceipt, parseRoom, parseRoomList, parseStatus, releaseRequest,
-  releasedRooms, stateText, titleFrom
+  canSelect, commandPath, fixed, inSeat, parseAccount, parseAccountHolds, parseMessage, parseReleaseReceipt, parseRoom, parseRoomList, parseStatus, releaseRequest,
+  releasedRooms, stateText, titleFrom, unlistedHold, waitsForAgent
 } from '../../src/Poe.Collaboration.Web/wwwroot/alpha.mjs';
 import { AGENTS, SIDS, alphaPath, alphaService, nativeCatalog, newStore, seatAccount, syntheticCatalog } from './alpha-fake.mjs';
 import { readFileSync } from 'node:fs';
@@ -375,18 +375,27 @@ test('account holds: an Unknown hold, and what only the seat\'s own record holds
   assert.deepEqual([...SEAT_HOLD_REASONS], ['peer.usageLimited', 'peer.authRequired']);
 });
 
-test('a room is on hold when it stopped on one, or when the catalog lists one of its agents as held', () => {
-  const agents = quota => [{ id: AGENTS.a, quota: 'available' }, { id: AGENTS.b.toUpperCase(), quota }];
-  const room = (state, reason, ...seats) => ({ state, reason, participants: seats.map(agentId => ({ agentId })) });
-  for (const reason of ['peer.usageLimited', 'peer.authRequired', 'peer.turnUnknown', 'engine.recoveredUnknown'])
-    assert.ok(isOnHold(room('paused', reason, AGENTS.a), agents('available')), reason);
-  for (const reason of ['peer.turnFailed', 'peer.timedOut', 'peer.operator']) {
-    assert.ok(!isOnHold(room('paused', reason, AGENTS.a, AGENTS.b), agents('available')), reason);
-    assert.ok(isOnHold(room('paused', reason, AGENTS.a, AGENTS.b), agents('held')), reason);
-    assert.ok(!isOnHold(room('paused', reason, AGENTS.a), agents('held')), 'another agent is held');
+test('a room waits for an agent that cannot be chosen now, whatever the reason, until the room is over', () => {
+  const ok = { selectable: true, enrollment: 'enrolled', eligibility: 'eligible', authorization: 'permitted', quota: 'available', reason: null };
+  const agents = b => [{ id: AGENTS.a, ...ok }, { id: AGENTS.b.toUpperCase(), ...ok, ...b }];
+  const room = (state, ...seats) => ({ state, participants: seats.map(agentId => ({ agentId })) });
+  for (const b of [{ quota: 'held', reason: 'usageHeld', selectable: false }, { quota: 'unverified', reason: 'authRequired', selectable: false }]) {
+    for (const state of ['draft', 'running', 'paused']) {
+      assert.ok(waitsForAgent(room(state, AGENTS.a, AGENTS.b), agents(b)), state + ' ' + b.reason);
+      assert.ok(!waitsForAgent(room(state, AGENTS.a), agents(b)), 'another agent is not ready');
+      assert.ok(!waitsForAgent(room(state, AGENTS.a, AGENTS.b), agents()), state);
+    }
+    for (const closed of ['completed', 'cancelled', 'failed']) assert.ok(!waitsForAgent(room(closed, AGENTS.b), agents(b)), closed);
   }
-  assert.ok(isOnHold(room('draft', null, AGENTS.b), agents('held')));
-  for (const closed of ['completed', 'cancelled', 'failed']) assert.ok(!isOnHold(room(closed, 'peer.usageLimited', AGENTS.b), agents('held')), closed);
+});
+
+test('an account that is held without a listed hold says why, and a running turn is not such a hold', () => {
+  const why = (usageHold, availability, holds = []) => unlistedHold({ holds, seat: { usageHold, availability } });
+  assert.match(why('unreadable', 'usageHeld'), /^The host cannot read the seat record/);
+  assert.match(why('unended', 'unknown'), /Stop the host with Ctrl\+C in its window, start it again/);
+  for (const [usageHold, availability] of [['unended', 'ready'], ['clear', 'unknown'], ['clear', 'ready'], ['held', 'usageHeld']])
+    assert.equal(why(usageHold, availability), null, usageHold + ' ' + availability);
+  assert.equal(why('unreadable', 'usageHeld', [{}]), null);
 });
 
 test('release request: the operator attests a reset after the hold and not in the future, or a fresh sign-in', () => {

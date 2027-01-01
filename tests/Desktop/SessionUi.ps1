@@ -326,6 +326,9 @@ Assert-SessionFixture ($sessionFixture.Requests[-1].op -ceq 'status' -and !$cont
 Complete-PoeRoundtableRequest
 Assert-SessionFixture ($null -eq $roundtable.Room -and $controls.SessionSetup.Visibility -eq 'Visible' -and !$controls.Participants.Children[0].IsEnabled -and
     $controls.EnrollmentOptions.Children.Count -eq 1 -and $controls.EnrollmentOptions.IsEnabled) 'New review offered a held reviewer or hid its release.'
+# Both reviewers were ticked for the last review. The one that is still available stays ticked.
+Assert-SessionFixture (!$controls.Participants.Children[0].IsChecked -and $controls.Participants.Children[1].IsChecked -and
+    $controls.PreviewSession.IsEnabled) 'New review forgot the chosen reviewer or kept a held one.'
 
 $history = @([pscustomobject]@{ id = 'saved-room'; title = 'Saved review'; state = 'Paused' })
 Stage-SessionReply status ([pscustomobject]@{ ok = $true; agents = @(); history = $history })

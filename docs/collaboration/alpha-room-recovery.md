@@ -36,7 +36,7 @@ The release exists only on the operator-certificate route of an Alpha Rooms host
    - `hold.unknown`: the account has an Unknown hold that stands beside another hold in the store, was recorded under a seat's provider registration ID (see Account identity), or has no settlement to explain it, for example after a partial restore. The last kind also has `sequence` 0. Every other hold in the store on that account is then listed with this reason too
    - `hold.legacy`: the account also has a hold under a seat's provider registration ID
    - `hold.multiple`: the store has more than one current hold on the account, none of them Unknown
-   - `hold.clock_behind`: the clock shows an earlier time than the start of the usage or sign-in hold
+   - `hold.clock_behind`: the clock shows an earlier time than the start of the usage or sign-in hold. If the clock is right, it was ahead when the hold began: wait until that time has passed
    - `seat.client_unconfirmed`: the seat record has a launch that never ended, and the host has not confirmed that its client is gone (step 4)
    - `seat.usage_hold_unreadable`: the seat record cannot be read
    - `seat.unknown`: for a usage or sign-in hold, a seat on the key reports Unknown for another reason than such a launch
@@ -63,7 +63,7 @@ The release exists only on the operator-certificate route of an Alpha Rooms host
 4. **Unknown turn.**
    1. If the Rooms host was running when the turn was lost, and has not been restarted since, [stop it](release.md#stopping-the-host) and start it again. Never just close its window: that would lose a turn that is running now. The host can confirm only launches that were already pending when it opened: the host that began them has gone.
    2. Read the list. The hold is `releasable` once every process recorded for those launches has left Windows' process list, and no process that one of them started is left either. Poe recorded each process, with its number and name, before the client could run. For a seat account it is the seat's worker, which alone holds the client's kill-on-close job. For a desktop reviewer it is the client itself.
-   3. If the hold is still blocked with `seat.client_unconfirmed`, stop the host and restart Windows. Choose **Restart**, not **Shut down**: with Fast Startup, a shutdown may keep session 0, in which the worker runs. Start the host and read the list again. A new process with the same number and name also keeps the account held, because Poe cannot tell them apart and assumes nothing.
+   3. If the hold is still blocked with `seat.client_unconfirmed`, stop the host and restart Windows. Choose **Restart**, not **Shut down**: with Fast Startup, a shutdown may keep session 0, in which the worker runs. Start the host and read the list again. A new process with the same number and name also keeps the account held, because Poe cannot tell them apart and assumes nothing. So does a program that another one with that number started before it ended. In both cases restart Windows once more.
    4. Post the release with `"reason":"unknown"`. Leave out `limitResetObservedUtc` and `signInConfirmed`: with either, the answer is HTTP 400.
 
    The host checks the processes again under the lock of A02's write and ends the launches in the seat record. It reads the record again and then records the release. A usage limit in the seat record stays, and is released by itself.
@@ -77,7 +77,7 @@ The release exists only on the operator-certificate route of an Alpha Rooms host
 
 A seat record that cannot be read also keeps its account held. There is a [procedure](alpha-providers.md#a-missing-or-damaged-record) for it.
 
-**Before the operator certificate expires** (after 90 days in the guide), cancel open rooms and release what can be released. Alpha rooms and holds belong to the operator certificate with which they were made. With another one the host [does not start](alpha-troubleshooting.md#certificates-and-the-browser) on the same data folder.
+**Before the operator certificate expires** (after 90 days in the guide), copy the results that you want to keep, cancel open rooms and release what can be released. Alpha rooms and holds belong to the operator certificate with which they were made. With another one the host [does not start](alpha-troubleshooting.md#certificates-and-the-browser) on the same data folder.
 
 **Retries and errors.**
 - **Lost response:** retry with the same key and data. You get the original record and the seat is not cleared twice. Reusing the key with changed data returns a conflict. A hold that only the seat's record had leaves no record to return: the retry gets HTTP 409, and the list shows that the hold is gone.

@@ -365,7 +365,7 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
             case AlphaHoldRecovery.ClientUnconfirmed or AlphaHoldRecovery.SeatUnknown or NativeSeats.UnendedCode:
                 return unknown + "Poe has not confirmed yet that this reviewer's program has stopped. Close and reopen Poe to check again. " +
                     "If that does not help, restart Windows: choose Restart, because Shut down may not end every program. " +
-                    "If this note is still here after that, this version of Poe cannot release the hold. " + next;
+                    "If this note is still here after a second restart of Windows, this version of Poe cannot release the hold. " + next;
             case NativeSeats.HoldCode: return limit.TrimEnd() + held;
             case AlphaHoldRecovery.ClockBehind when seat.Availability == NativeSeatAvailability.UsageHeld:
                 return limit + "You can release it once this is resolved: " + Denial(seat.Diagnostic) + " " + next;
@@ -401,7 +401,7 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
         AttendedSeats.IdentityUnsafeCode => "Run Poe under the enrolled Windows account without elevation.",
         AttendedSeats.PolicyCode => "Managed client settings prevent Poe from verifying a read-only review.",
         AttendedSeats.ContainmentCode => "This client requires a 64-bit Windows host.",
-        AlphaHoldRecovery.ClockBehind => "This PC's clock shows an earlier time than when the reviewer was held. Check the clock.",
+        AlphaHoldRecovery.ClockBehind => "This PC's clock shows an earlier time than when the reviewer was held. If the clock is wrong, correct it. If it is right, wait until that time has passed.",
         DesktopRoundtable.EnrollmentChanged => "The local enrollment changed. Reopen Poe and preview your review again.",
         _ => "This reviewer is unavailable for reviews on this device."
     };

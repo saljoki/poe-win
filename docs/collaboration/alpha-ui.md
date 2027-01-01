@@ -114,14 +114,15 @@ A settled usage limit, sign-in failure or Unknown turn holds that seat's account
 releases it ([procedure](alpha-room-recovery.md#release-an-account-hold), #176/#199). The dashboard shows the host's list
 and sends the owner's release. The host decides what can be released and checks every guard again on release.
 
-- **Where.** The **Account holds** section of the start page. An open room shows **Review account holds** if it stopped on
-  `peer.usageLimited`, `peer.authRequired`, `peer.turnUnknown` or `engine.recoveredUnknown`, or if one of its agents is listed
-  as held, provided that the host lists an account of one of its agents. The button opens the start page with focus on that
+- **Where.** The **Account holds** section of the start page. An open room shows **Review account holds** if one of its agents
+  cannot be chosen now and the list has a hold for that agent's account. The button opens the start page with focus on that
   room's account. The list is read in the same validate-then-render cycle as the rest of the page. It is also read while
-  such a room is open.
+  an open room has an agent that cannot be chosen.
 - **Per account.** The provider, the seat's availability and its A02 seat record, and the agents on the account. The
   account key, which holds the Windows account's SID (`codex-S-1-5-21-…`), is folded under **Account ID**. Each current hold shows its reason, its room and event, the seat and when it began.
-  A hold that only the seat's record has comes without a room, a seat and a time.
+  A hold that only the seat's record has comes without a room, a seat and a time. Two states keep an account held without
+  a hold that the host can list: a seat record that it cannot read, and a turn of this run whose end was not saved. They count
+  as a hold, and the text says what to do.
   Release history lists every earlier release, newest first, with the attestation and the host's evidence: when the
   seat hold was cleared, when the seat was seen Ready, or for an Unknown turn when the host confirmed that no client
   of the seat was still running.

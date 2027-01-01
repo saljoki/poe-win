@@ -1796,7 +1796,8 @@ const design = process.env.POE_DESIGN;
       const began = service.store.holds[0].heldUtc;
       service.store.holds[0].heldUtc = new Date(Date.now() + 3600000).toISOString();
       await tick(page);
-      await hold.getByText('This computer\'s clock shows an earlier time than when the hold began. Correct the clock, then look here again.').waitFor();
+      await hold.getByText('This computer\'s clock shows an earlier time than when the hold began. ' +
+        'If the clock is wrong, correct it. If it is right, it was ahead when the hold began: wait until that time has passed. Then look here again.').waitFor();
       assert.equal(await account(page).locator('form').count(), 0);
       service.store.holds[0].heldUtc = began;
       await tick(page);
@@ -1826,7 +1827,7 @@ const design = process.env.POE_DESIGN;
       'Poe will not send it again. Release the hold to let this account take new turns.';
     const notConfirmed = 'Poe has not confirmed yet that the agent\'s program has stopped, so the hold stays. Stop the host with Ctrl+C in its window, start it again, then look here. ' +
       'If that does not help, stop the host and restart Windows: choose Restart, because Shut down may not end every program. ' +
-      'If this note is still here after that, this version of Poe cannot release the hold.';
+      'If this note is still here after a second restart of Windows, this version of Poe cannot release the hold.';
     const acceptUnknown = hold => hold.getByLabel('I accept that Poe does not know how this turn ended.');
     const releaseUnknown = hold => hold.getByRole('button', { name: 'Release unknown-outcome hold' });
     for (const width of [390, 1280]) {
@@ -1942,7 +1943,10 @@ const design = process.env.POE_DESIGN;
       const waiting = await open(1280, holdOptions({ holdAt: undefined }));
       await createRoom(waiting.page, { title: 'Waiting', brief: 'Check a paused room.', seats: two });
       await start(waiting.page).click();
+      await waiting.page.getByRole('button', { name: 'Pause' }).waitFor();
+      await idle(waiting.page);
       await waiting.page.getByRole('button', { name: 'Pause' }).click();
+      await waiting.page.locator('#room-state').getByText('Paused', { exact: true }).waitFor();
       Object.assign(waiting.service.agents.find(a => a.id === AGENTS.b), { quota: 'held', selectable: false, eligibility: 'blocked', authorization: 'unverified', reason: 'peer.turnUnknown' });
       await tick(waiting.page);
       assert.equal(await waiting.page.locator('#room-hold').textContent(), 'An unknown outcome holds Reviewer (Reviewer fixture). The room cannot resume until the owner clears it.');
@@ -1950,7 +1954,37 @@ const design = process.env.POE_DESIGN;
       await tick(waiting.page);
       await waiting.page.getByRole('button', { name: 'Review account holds' }).click();
       assert.equal(await waiting.page.evaluate(() => document.activeElement.textContent), 'Codex seat account');
+      // Two states without a hold that the host can list. The room still leads to the account, which says what to do.
+      for (const [launch, seat, text] of [
+        [null, { availability: 'usageHeld', code: 'seat.usage_hold', usageHold: 'unreadable' }, 'The host cannot read the seat record, so this account stays held. See the room recovery guide.'],
+        [99, { availability: 'unknown', code: null, usageHold: 'unended' }, 'Poe could not record how the last turn ended. Stop the host with Ctrl+C in its window, start it again, then look here.']]) {
+        Object.assign(waiting.service.store.accounts[0], { launch, seat });
+        await waiting.page.locator('#room-list .room-link').click();
+        await waiting.page.getByRole('heading', { name: 'Waiting', level: 1 }).waitFor();
+        await tick(waiting.page);
+        await waiting.page.getByRole('button', { name: 'Review account holds' }).click();
+        assert.equal(await waiting.page.evaluate(() => document.activeElement.textContent), 'Codex seat account');
+        await tick(waiting.page);
+        await account(waiting.page).getByText(text, { exact: true }).waitFor();
+        assert.equal(await waiting.page.locator('#holds-count').innerText(), '1 current hold');
+      }
+      // A turn that is running has such a launch too, and is no hold.
+      Object.assign(waiting.service.store.accounts[0], { seat: { availability: 'ready', code: null, usageHold: 'unended' } });
+      await tick(waiting.page);
+      await account(waiting.page).getByText('No current hold.', { exact: true }).waitFor();
+      assert.equal(await waiting.page.locator('#holds-count').innerText(), 'None now');
       await waiting.close();
+      // A draft whose agent lost its sign-in in another room.
+      const draft = await open(1280, holdOptions({ holdReason: 'peer.authRequired' }));
+      await createRoom(draft.page, { title: 'Next', brief: 'Check a draft.', seats: two });
+      assert.ok(await draft.page.locator('#room-recovery').isHidden());
+      await stopOnHold(draft.page, 'Signed out first');
+      await home(draft.page);
+      await draft.page.locator('#room-list .room-link').filter({ hasText: 'Next' }).click();
+      await draft.page.getByRole('heading', { name: 'Next', level: 1 }).waitFor();
+      await tick(draft.page);
+      await (await review(draft.page)).getByText('Sign-in failure').waitFor();
+      await draft.close();
       pass('hold recovery: what only the seat\'s record holds is released by itself, without a room or a history line, and an unexplained row stays');
     }
 
