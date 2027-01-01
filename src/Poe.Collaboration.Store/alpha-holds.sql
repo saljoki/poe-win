@@ -1,4 +1,5 @@
--- #176: owner release of usage and sign-in holds. Applied on every attach; every statement is idempotent.
+-- #176: owner release of one account hold: a usage limit, a failed sign-in or an Unknown turn. Applied on every attach; every
+-- statement is idempotent.
 -- alpha_holds indexes each hold-creating settlement and is rebuilt from immutable room history at startup.
 -- alpha_releases is the authoritative, append-only record of releases, each naming one settlement.
 -- Neither replaces alpha_quarantine: a rolled-back reader still enforces every hold recorded there.

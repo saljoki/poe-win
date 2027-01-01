@@ -41,6 +41,7 @@ internal static class AlphaHostHoldChecks
         await CheckReboundDraftAsync(server, peer);
         await CheckSignInReleaseAsync(server, peer);
         await CheckUnknownReleaseAsync(server, peer);
+        await CheckUnknownBesideAnotherAsync(server, peer);
         await CheckSeatRecordReleaseAsync(server, peer);
         await CheckWrongAccountAsync(server, peer);
         await CheckInterruptedRequestAsync(server, peer);
@@ -83,7 +84,7 @@ internal static class AlphaHostHoldChecks
     sealed class StubSeat(Guid agentId, SeatHoldKey key, string directory, TimeProvider clock) : INativeSeat
     {
         public NativeSeatAvailability Availability = NativeSeatAvailability.Ready;
-        public bool Throws;
+        public bool Throws, Unqualified;
         public Guid AgentId => agentId;
         public NativeSeatProvider Provider => key.Provider;
         public SeatHoldKey HoldKey => key;
@@ -102,7 +103,7 @@ internal static class AlphaHostHoldChecks
                 }
                 catch (Exception) { availability = NativeSeatAvailability.UsageHeld; }
             }
-            return Task.FromResult(new NativeSeatStatus(agentId, key.Provider, availability,
+            return Task.FromResult(new NativeSeatStatus(agentId, key.Provider, availability, Unqualified ? AlphaNativeSeat.QualificationRequired :
                 availability == NativeSeatAvailability.Ready ? null : "fixture.status"));
         }
 
@@ -146,12 +147,18 @@ internal static class AlphaHostHoldChecks
     }
 
     // The process list of the fixture machine. The seat worker of every recorded launch is in it until a check ends it.
-    sealed class FixtureProcesses : ISeatProcessProbe
+    internal sealed class FixtureProcesses : ISeatProcessProbe
     {
-        public const uint Worker = 4712;
+        // No number that this test process can have, which would count as ended: Linux stays below it, and those of Windows are multiples of 4.
+        public const uint Worker = 4_194_305;
         public readonly List<SeatProcess> Running = [new(4, 0, "System", null), new(Worker, 4, "poe-seat-worker.exe", null)];
         public bool Fails;
         public IReadOnlyList<SeatProcess> List() => Fails ? throw new IOException("Fixture process list fault.") : [.. Running];
+        public void Client(bool running)
+        {
+            Running.RemoveAll(p => p.Pid == Worker);
+            if (running) Running.Add(new(Worker, 4, "poe-seat-worker.exe", null));
+        }
     }
 
     // Fixture adapters whose scripted stops behave like A02's seat: UsageLimited latches the A02 hold, AuthRequired marks
@@ -805,7 +812,7 @@ internal static class AlphaHostHoldChecks
         Guid later = AlphaRooms.FixtureAgent(1), partner = AlphaRooms.FixtureAgent(0);
         AlphaAccountHold hold;
         Guid draft;
-        await using (var app = await bench.BuildAsync(server, peer))
+        await using (var app = await bench.BuildAsync(server, peer, new AlphaHostChecks.InMemoryServer()))
         {
             await app.StartAsync();
             var owner = app.Services.GetRequiredService<Caller>();
@@ -970,7 +977,7 @@ internal static class AlphaHostHoldChecks
                 "hold recovery (unknown): a release takes neither a reset time nor a sign-in confirmation");
 
             // Even with the client gone, a launch of this run is not confirmed: this host could still be starting it.
-            bench.Processes.Running.RemoveAll(p => p.Pid == FixtureProcesses.Worker);
+            bench.Processes.Client(running: false);
             var unconfirmed = await Send(listener, peer, Release, valid);
             var unknownList = await Send(listener, peer, Holds);
             AlphaHoldContractSample.Record("unknownHeld", unknownList.Status, unknownList.Data);
@@ -978,7 +985,7 @@ internal static class AlphaHostHoldChecks
             Check(unconfirmed.Status == 409 && seat.Ends == 0 && seat.Record().Pending.Count == 1 && view.Seat.UsageHold == "unended" &&
                 Blocked(view) == "seat.client_unconfirmed" && await HoldOf(host, owner, CodexKey) == hold,
                 "hold recovery (unknown): a launch of this run is never confirmed as ended, so Poe is restarted first");
-            bench.Processes.Running.Add(new(FixtureProcesses.Worker, 4, "poe-seat-worker.exe", null));
+            bench.Processes.Client(running: true);
 
             // A usage hold whose A02 record also has an unended launch is Unknown on the seat: refused before any clearance.
             bench.Stop(limited.AgentId, TurnStatus.UsageLimited);
@@ -1013,10 +1020,37 @@ internal static class AlphaHostHoldChecks
             bench.Processes.Fails = true;
             await Stays(409, "seat.client_unconfirmed", "a process list that cannot be read confirms nothing");
             bench.Processes.Fails = false;
-            bench.Processes.Running.RemoveAll(p => p.Pid == FixtureProcesses.Worker);
-            var listed = (await View()).Holds.Single();
-            Check(listed is { Reason: "unknown", Releasable: true, BlockedReason: null },
-                "hold recovery (unknown): after a restart, with the client gone, the list offers the release");
+            bench.Processes.Running.Clear();
+            await Stays(409, "seat.client_unconfirmed", "an empty process list confirms nothing");
+            bench.Processes.Running.Add(new(4, 0, "System", null));
+            async Task Offered(string check) => Check((await View()).Holds.Single() is { Reason: "unknown", Releasable: true, BlockedReason: null },
+                "hold recovery (unknown): " + check);
+            await Offered("after a restart, with the client gone, the list offers the release");
+
+            // The client is all that counts: not a later process under its number, nor what the seat reports, nor the time.
+            bench.Processes.Running.Add(new(FixtureProcesses.Worker, 4, "notepad.exe", null));
+            await Offered("another program under the number of the ended client does not keep the account held");
+            seat.Stub.Availability = NativeSeatAvailability.AuthRequired;
+            await Offered("a seat that is signed out can be released from its lost turn");
+            seat.Stub.Throws = true;
+            await Offered("a seat whose status cannot be read can be released from its lost turn");
+            (seat.Stub.Throws, seat.Stub.Availability) = (false, NativeSeatAvailability.Ready);
+            bench.Clock.Advance(TimeSpan.FromHours(-1));
+            await Offered("a clock that was ahead when the turn was lost does not keep the account held");
+            bench.Clock.Advance(TimeSpan.FromHours(1));
+            seat.Stub.Unqualified = true;
+            await Stays(403, AlphaNativeSeat.QualificationRequired, "a seat that is not qualified keeps its hold");
+            seat.Stub.Unqualified = false;
+            string file = Path.Combine(bench.Directory, CodexKey.Id + ".hold.json");
+            byte[] whole = File.ReadAllBytes(file);
+            File.WriteAllText(file, "{}");
+            var damaged = await Send(listener, peer, Release, valid);
+            string? shown = Blocked(await View());
+            File.WriteAllBytes(file, whole);
+            Check(damaged.Status == 503 && shown == "seat.usage_hold_unreadable" && await HoldOf(host, owner, CodexKey) == hold,
+                "hold recovery (unknown): a seat record that cannot be read keeps the hold");
+            await ExpectCode(ErrorCode.Unauthorized, "hold recovery (unknown) refuses a non-owner caller",
+                () => host.Holds.ReleaseAsync(new Caller(Guid.NewGuid()), request, new(CodexKey.Id, hold.RoomId, hold.Sequence, hold.Reason), default));
 
             // The A02 write fails, leaves the launch, or finds one that began after the host's look.
             seat.EndFails = true;
@@ -1027,14 +1061,25 @@ internal static class AlphaHostHoldChecks
             seat.EndIgnored = false;
             Check(failed.Status == 503 && unverified.Status == 503 && seat.Record().Pending.Count == 1 && await HoldOf(host, owner, CodexKey) == hold,
                 "hold recovery (unknown): the store is released only after a fresh read shows that no launch is pending");
-            var late = Guid.NewGuid();
-            seat.BeforeEnd = () => bench.OtherHost(CodexKey, bench.Clock).TryBegin(bench.LaunchOwner, late);
-            var raced = await Send(listener, peer, Release, valid);
-            seat.BeforeEnd = null;
-            Check(raced.Status == 409 && seat.Record().Pending.Count == 2 && await HoldOf(host, owner, CodexKey) == hold,
-                "hold recovery (unknown): a launch begun between the look and the A02 write refuses the release, and both launches survive");
-            bench.OtherHost(CodexKey, bench.Clock).End(late, false);
-            // That writer recorded no process, so from here on nothing is known about the pending launch.
+            foreach (bool recorded in new[] { true, false })
+            {
+                var late = Guid.NewGuid();
+                seat.BeforeEnd = () =>
+                {
+                    var writer = bench.OtherHost(CodexKey, bench.Clock);
+                    var started = recorded ? writer.Recorder(bench.Processes) : null;
+                    writer.TryBegin(bench.LaunchOwner, late);
+                    bench.Processes.Client(running: true);
+                    started?.Invoke(FixtureProcesses.Worker);
+                    bench.Processes.Client(running: false);
+                };
+                var raced = await Send(listener, peer, Release, valid);
+                seat.BeforeEnd = null;
+                Check(raced.Status == 409 && seat.Record().Pending.Count == 2 && await HoldOf(host, owner, CodexKey) == hold,
+                    $"hold recovery (unknown): a launch {(recorded ? "whose client has ended already" : "without a recorded client")}, begun between the look and the A02 write, refuses the release, and both launches survive");
+                bench.OtherHost(CodexKey, bench.Clock).End(late, false);
+            }
+            // The last writer recorded no process, so from here on nothing is known about the pending launch.
             await Stays(409, "seat.client_unconfirmed", "a launch without recorded processes is never confirmed as ended");
             await app.StopAsync();
         }
@@ -1045,9 +1090,9 @@ internal static class AlphaHostHoldChecks
         var lost = bench.OtherHost(CodexKey, bench.Clock);
         var record = lost.Recorder(bench.Processes);
         lost.TryBegin(bench.LaunchOwner, Guid.NewGuid());
-        bench.Processes.Running.Add(new(FixtureProcesses.Worker, 4, "poe-seat-worker.exe", null));
+        bench.Processes.Client(running: true);
         record(FixtureProcesses.Worker);
-        bench.Processes.Running.RemoveAll(p => p.Pid == FixtureProcesses.Worker);
+        bench.Processes.Client(running: false);
         await using (var app = await bench.BuildAsync(server, peer, listener = new()))
         {
             await app.StartAsync();
@@ -1096,6 +1141,98 @@ internal static class AlphaHostHoldChecks
         }
     }
 
+    // An Unknown beside another hold keeps the account held, whichever of them a request names: a second Unknown, or a hold from before
+    // the seat was bound to its key. So does an index row that no settlement explains. Their clients have all ended.
+    static async Task CheckUnknownBesideAnotherAsync(X509Certificate2 server, X509Certificate2 peer)
+    {
+        Guid partner = AlphaRooms.FixtureAgent(1);
+        async Task Lose(WebApplication app, Bench bench, Guid agent, TurnStatus ending)
+        {
+            var (owner, host) = (app.Services.GetRequiredService<Caller>(), app.Services.GetRequiredService<AlphaRooms>());
+            bench.Stop(agent, ending);
+            var room = await RunUntilStoppedAsync(host, owner, [agent, partner], pump: true);
+            await host.Rooms.CommandAsync(owner, room.Room.RoomId, room.State.Version, Guid.NewGuid(), AlphaRoomCommand.Cancel, null, default);
+        }
+        static object Named(SeatHoldKey key, AlphaHoldRecovery.HoldView hold, DateTimeOffset now) => new
+        {
+            idempotencyKey = Guid.NewGuid(), accountKey = key.Id, hold.RoomId, hold.Sequence, hold.Reason,
+            limitResetObservedUtc = hold.Reason == "usageLimited" ? now : (DateTimeOffset?)null
+        };
+
+        using (var bench = new Bench())
+        {
+            TrackedSeat[] bound = [bench.Bind(0, CodexKey), bench.Bind(2, OtherKey)];
+            await using (var app = await bench.BuildAsync(server, peer, new AlphaHostChecks.InMemoryServer()))
+            {
+                await app.StartAsync();
+                foreach (var seat in bound) await Lose(app, bench, seat.AgentId, TurnStatus.Unknown);
+                await app.StopAsync();
+            }
+            // A crafted index: both settlements under the first account, and rows of the second that nothing explains any more.
+            using (var raw = Database(bench)) Sql(raw, "DROP TRIGGER alpha_holds_update; UPDATE alpha_holds SET " +
+                $"account='{AlphaAccounts.FromHoldKey(CodexKey.Id):D}' WHERE account='{AlphaAccounts.FromHoldKey(OtherKey.Id):D}'");
+            bench.Processes.Client(running: false);
+            var listener = new AlphaHostChecks.InMemoryServer();
+            await using (var app = await bench.BuildAsync(server, peer, listener))
+            {
+                await app.StartAsync();
+                var (owner, host) = (app.Services.GetRequiredService<Caller>(), app.Services.GetRequiredService<AlphaRooms>());
+                async Task<AlphaHoldRecovery.HoldView[]> Shown(SeatHoldKey key) => (await host.Holds.ListAsync(owner, default)).Single(a => a.AccountKey == key.Id).Holds;
+                var (two, unexplained) = (await Shown(CodexKey), await Shown(OtherKey));
+                List<int> answers = [];
+                foreach (var hold in two) answers.Add((await Send(listener, peer, Release, Named(CodexKey, hold, bench.Clock.GetUtcNow()))).Status);
+                var row = await Send(listener, peer, Release, Named(OtherKey, unexplained.Single(), bench.Clock.GetUtcNow()));
+                Check(two.Length == 2 && two.All(h => h is { Reason: "unknown", Releasable: false, BlockedReason: AlphaHoldRecovery.Unknown }) &&
+                    answers.SequenceEqual([403, 403]) && (await Shown(CodexKey)).SequenceEqual(two),
+                    "hold recovery (unknown): two lost turns on one account keep it held, and neither can be released");
+                Check(unexplained.Single() is { Sequence: 0, AgentId: null, HeldUtc: null, Reason: "unknown", Releasable: false, BlockedReason: AlphaHoldRecovery.Unknown } &&
+                    row.Status == 409 && (await Shown(OtherKey)).SequenceEqual(unexplained) && bound.All(s => s.Ends == 0 && s.Record().Pending.Count == 1),
+                    "hold recovery (unknown): an index row that no lost turn explains is listed and can never be released");
+                await app.StopAsync();
+            }
+        }
+
+        foreach (var (before, blocked) in new[] { (TurnStatus.UsageLimited, AlphaHoldRecovery.Legacy), (TurnStatus.Unknown, AlphaHoldRecovery.Unknown) })
+        {
+            using var bench = new Bench();
+            var first = bench.Bind(2, CodexKey);
+            Guid unbound = AlphaRooms.FixtureAgent(0);
+            await using (var app = await bench.BuildAsync(server, peer, new AlphaHostChecks.InMemoryServer()))
+            {
+                await app.StartAsync();
+                await Lose(app, bench, unbound, before);
+                await Lose(app, bench, first.AgentId, TurnStatus.Unknown);
+                await app.StopAsync();
+            }
+            // The seat's record also notes a limit for a turn that was stopped.
+            var (writer, launch) = (bench.OtherHost(CodexKey, bench.Clock), Guid.NewGuid());
+            writer.Recorder(bench.Processes);
+            writer.TryBegin(bench.LaunchOwner, launch);
+            writer.End(launch, usageLimited: true);
+            bench.Clock.Advance(TimeSpan.FromSeconds(30));
+            bench.Processes.Client(running: false);
+            bench.Seats.Clear();
+            var rebound = bench.Bind(0, CodexKey);
+            var listener = new AlphaHostChecks.InMemoryServer();
+            await using (var app = await bench.BuildAsync(server, peer, listener))
+            {
+                await app.StartAsync();
+                var (owner, host) = (app.Services.GetRequiredService<Caller>(), app.Services.GetRequiredService<AlphaRooms>());
+                var shown = (await host.Holds.ListAsync(owner, default)).Single().Holds;
+                List<int> answers = [];
+                foreach (var hold in shown) answers.Add((await Send(listener, peer, Release, Named(CodexKey, hold, bench.Clock.GetUtcNow()))).Status);
+                // A limit under the old registration is a usage hold already, so the seat's own limit is no row of its own then.
+                Check(shown.Select(h => (h.Reason, h.Sequence == 0, h.BlockedReason)).SequenceEqual(before == TurnStatus.Unknown
+                        ? [("unknown", false, blocked), ("unknown", false, blocked), ("usageLimited", true, AlphaHoldRecovery.Legacy)]
+                        : [("unknown", false, blocked), ("usageLimited", false, blocked)]) && answers.All(status => status == 403) &&
+                    rebound.Ends + rebound.Clears == 0 && rebound.Record() is { Held: true, Pending.Count: 1 } &&
+                    (await host.Holds.ListAsync(owner, default)).Single().Holds.SequenceEqual(shown),
+                    $"hold recovery (unknown): an older hold for {before} under the seat's provider registration keeps every hold on the account");
+                await app.StopAsync();
+            }
+        }
+    }
+
     // The seat's own record can hold an account without a hold in the store, or beside one: a limit noted for a stopped turn, a
     // launch whose end was not saved. Each has its own release, so no account stays held with nothing left to release.
     static async Task CheckSeatRecordReleaseAsync(X509Certificate2 server, X509Certificate2 peer)
@@ -1120,11 +1257,6 @@ internal static class AlphaHostHoldChecks
                 throw new InvalidOperationException("Fixture seat was not admitted.");
             started(FixtureProcesses.Worker);
             record.End(first, limited);
-        }
-        void Client(bool running)
-        {
-            bench.Processes.Running.RemoveAll(p => p.Pid == FixtureProcesses.Worker);
-            if (running) bench.Processes.Running.Add(new(FixtureProcesses.Worker, 4, "poe-seat-worker.exe", null));
         }
         var listener = new AlphaHostChecks.InMemoryServer();
         AlphaAccountHold signIn, usage;
@@ -1155,6 +1287,10 @@ internal static class AlphaHostHoldChecks
             Check(wrongKind.Status == 403 && early.Status == 403 && noReset.Status == 400 && late.Status == 403 && halfNamed.Status == 400 &&
                 otherAccount.Status == 409 && seat.Record().Held,
                 "hold recovery (seat record): the release needs its own kind, a reset after the limit and the right account");
+            await ExpectCode(ErrorCode.Unauthorized, "hold recovery (seat record) refuses a non-owner caller",
+                () => host.Holds.ReleaseAsync(new Caller(Guid.NewGuid()), Guid.NewGuid(), new(CodexKey.Id, Guid.Empty, 0, AlphaHoldReason.UsageLimited, now), default));
+            await ExpectCode(ErrorCode.Unauthorized, "hold recovery (seat record): a non-owner does not learn what can be released",
+                () => host.Holds.CurrentAsync(new Caller(Guid.NewGuid()), agent, default));
             var released = await Send(listener, peer, Release, InSeat(CodexKey, "usageLimited", now));
             AlphaHoldContractSample.Record("seatRelease", released.Status, released.Data);
             var again = await Send(listener, peer, Release, InSeat(CodexKey, "usageLimited", now));
@@ -1190,7 +1326,7 @@ internal static class AlphaHostHoldChecks
             var running = await Send(listener, peer, Release, Request(Guid.NewGuid(), CodexKey, usage, bench.Clock.GetUtcNow()));
             Check(running.Status == 409 && seat.Clears == clears && seat.Record() is { Held: true, Pending.Count: 1 },
                 "hold recovery (seat record): after a restart the usage hold stays while the client of the other launch is running");
-            Client(running: false);
+            bench.Processes.Client(running: false);
             signedOut.Stub.Availability = NativeSeatAvailability.AuthRequired;
             var notReady = await Send(listener, peer, Release, Request(Guid.NewGuid(), ClaudeKey, signIn, signedIn: true));
             Check(notReady.Status == 409 && signedOut.Record().Pending.Count == 1 && Shown(await View(ClaudeKey)).SequenceEqual([("authRequired", false, "seat.not_ready")]),
@@ -1219,10 +1355,10 @@ internal static class AlphaHostHoldChecks
         // The lost turn had also met its limit, and the other account has a launch whose end was not saved and no hold in the store.
         File.Delete(Path.Combine(bench.Directory, CodexKey.Id + ".hold.json"));
         SeatUsageHoldFile.Initialize(bench.Directory, CodexKey);
-        Client(running: true);
+        bench.Processes.Client(running: true);
         Leave(seat, limited: true);
         Leave(signedOut, limited: false);
-        Client(running: false);
+        bench.Processes.Client(running: false);
         await using (var app = await bench.BuildAsync(server, peer, listener = new()))
         {
             await app.StartAsync();
@@ -1243,6 +1379,25 @@ internal static class AlphaHostHoldChecks
             Check(limit.Status == 200 && unsaved.Status == 200 && signedOut.Record() is { Held: false, Pending.Count: 0 } &&
                 await Selectable(host, owner, agent) && await Selectable(host, owner, signedOut.AgentId),
                 "hold recovery (seat record): both accounts take part again");
+
+            // A failed sign-in beside a limit that only the seat noted. Neither may wait for the other for good.
+            bench.Processes.Client(running: true);
+            bench.Stop(signedOut.AgentId, TurnStatus.AuthRequired);
+            var stopped = await RunUntilStoppedAsync(host, owner, [signedOut.AgentId, partner], pump: true);
+            await host.Rooms.CommandAsync(owner, stopped.Room.RoomId, stopped.State.Version, Guid.NewGuid(), AlphaRoomCommand.Cancel, null, default);
+            var (writer, launch) = (bench.OtherHost(ClaudeKey, bench.Clock), Guid.NewGuid());
+            writer.TryBegin(bench.LaunchOwner, launch);
+            writer.End(launch, usageLimited: true);
+            signedOut.Stub.Availability = NativeSeatAvailability.Ready;
+            bench.Clock.Advance(TimeSpan.FromSeconds(30));
+            var (next, blocked) = await host.Holds.CurrentAsync(owner, signedOut.AgentId, default);
+            Check(Shown(await View(ClaudeKey)).SequenceEqual([("authRequired", false, "seat.not_ready"), ("usageLimited in the seat", true, null)]) &&
+                next is { Reason: AlphaHoldReason.UsageLimited, Sequence: 0 } && blocked is null,
+                "hold recovery (seat record): of two holds, the one that can be released now is offered first");
+            limit = await Send(listener, peer, Release, InSeat(ClaudeKey, "usageLimited", bench.Clock.GetUtcNow()));
+            var confirmed = await Send(listener, peer, Release, Request(Guid.NewGuid(), ClaudeKey, await HoldOf(host, owner, ClaudeKey), signedIn: true));
+            Check(limit.Status == 200 && confirmed.Status == 200 && await Selectable(host, owner, signedOut.AgentId),
+                "hold recovery (seat record): once the limit is cleared, the sign-in hold is released by its own rule");
             await app.StopAsync();
         }
     }

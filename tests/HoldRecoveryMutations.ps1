@@ -1,8 +1,9 @@
-# #176: targeted mutation evidence for the owner's verified release of usage and sign-in account holds. Each mutation
+# #176: targeted mutation evidence for the owner's verified release of usage, sign-in and Unknown account holds. Each mutation
 # removes or weakens one guard in a scratch copy of src and tests; at least one named suite must then fail, and the first
 # failing assertion is reported. Suites: the Alpha store checks, the hold recovery host checks, the Alpha host checks, the
 # desktop roundtable checks and the portable seat runtime checks. Requires PowerShell 7 and the .NET 10 SDK. Offline: fixture
-# seats, temporary A02 seat hold records and local SQLite only; no provider client is started. -Only runs the named mutations.
+# seats, temporary A02 seat hold records, fixture process lists and local SQLite only; no provider client is started. -Only runs
+# the named mutations.
 param([string[]] $Only = @())
 $ErrorActionPreference = 'Stop'
 $repo = (Get-Item -LiteralPath $PSScriptRoot).Parent.FullName
@@ -22,6 +23,8 @@ $rooms = 'src/PoeWin/AlphaRooms.cs'
 $routes = 'src/PoeWin/AlphaRoomsEndpoints.cs'
 $desktop = 'src/PoeWin/DesktopRoundtable.cs'
 $a02 = 'src/Poe.Runtime.Windows.Collaboration/SeatUsageHoldFile.cs'
+$launches = 'src/Poe.Runtime.Windows.Collaboration/SeatLaunches.cs'
+$contract = 'src/Poe.Collaboration.Engine/Peer/AlphaHolds.cs'
 function M($name, $file, $from, $to, $suites, $occurrence = 1, $count = 1) {
     [pscustomobject]@{ Name = $name; File = $file; From = $from; To = $to; Suites = $suites; Occurrence = $occurrence; Count = $count; At = -1 }
 }
@@ -30,50 +33,103 @@ $mutations = @(
     M 'foreign owner reaches the hold' $store 'WHERE h.room=$1 AND h.seq=$2 AND o.owner=$3' 'WHERE h.room=$1 AND h.seq=$2 AND $3 IS NOT NULL' @($S)
     M 'another account or provider releases' $store 'Require(hold.AccountId == accountOf(request.AccountKey), ErrorCode.Denied);' '' @($S, $I)
     M 'hold reason not matched' $store 'Require(hold.Reason == request.Reason, ErrorCode.Denied);' '' @($S, $I)
-    M 'Unknown on the account ignored' $store 'Require(outstanding.All(h => h.Reason != AlphaHoldReason.Unknown), ErrorCode.Denied);' '' @($S, $I)
+    M 'Unknown on the account ignored' $store 'Require(outstanding.All(h => h.Reason != AlphaHoldReason.Unknown || h == hold), ErrorCode.Denied);' '' @($S, $I)
     M 'a second current hold ignored' $store 'Require(outstanding is [var only] && only.RoomId == hold.RoomId && only.Sequence == hold.Sequence, ErrorCode.StaleVersion);' '' @($S)
     M 'early reset accepted' $store 'reset > hold.HeldUtc && reset <= now' 'reset <= now' @($S, $I)
     M 'future reset accepted' $store 'reset > hold.HeldUtc && reset <= now' 'reset > hold.HeldUtc' @($S, $I)
-    M 'sign-in confirmation not required' $store 'Require(request.SignInConfirmed, ErrorCode.Denied);' '' @($S, $I)
-    M 'usage released without A02 clearance evidence' $store 'Require(evidence.ReadyObservedUtc is null && evidence.SeatHoldClearedUtc is' 'Require(true || evidence.ReadyObservedUtc is null && evidence.SeatHoldClearedUtc is' @($S)
-    M 'sign-in released without a Ready observation' $store 'Require(evidence.SeatHoldClearedUtc is null && evidence.ReadyObservedUtc is' 'Require(true || evidence.SeatHoldClearedUtc is null && evidence.ReadyObservedUtc is' @($S)
+    M 'sign-in confirmation not required' $store 'else Require(request.SignInConfirmed, ErrorCode.Denied);' '' @($S, $I)
+    M 'usage released without A02 clearance evidence' $store 'AlphaHoldReason.UsageLimited => evidence is' 'AlphaHoldReason.UsageLimited => true || evidence is' @($S)
+    M 'sign-in released without a Ready observation' $store 'AlphaHoldReason.AuthRequired => evidence is' 'AlphaHoldReason.AuthRequired => true || evidence is' @($S)
     M 'stale Ready observation accepted' $store 'now - ready <= AlphaReadyWindow' 'now - ready <= TimeSpan.MaxValue' @($S)
+    M 'Unknown released without an ended client' $store 'AlphaHoldReason.Unknown => evidence is' 'AlphaHoldReason.Unknown => true || evidence is' @($S)
+    M 'stale client check accepted' $store 'now - ended <= AlphaReadyWindow' 'now - ended <= TimeSpan.MaxValue' @($S)
+    M 'future client check accepted' $store 'ended <= now && now - ended' 'now - ended' @($S)
+    M 'an earlier clock keeps an Unknown hold' $store 'ended <= now && now - ended' 'ended >= hold.HeldUtc && ended <= now && now - ended' @($S)
+    M 'other evidence accepted for Unknown' $store 'evidence is { SeatHoldClearedUtc: null, ReadyObservedUtc: null, ClientEndedUtc' 'evidence is { ClientEndedUtc' @($S)
+    M 'an ended client accepted beside a clearance' $store 'evidence is { ReadyObservedUtc: null, ClientEndedUtc: null, SeatHoldClearedUtc' 'evidence is { ReadyObservedUtc: null, SeatHoldClearedUtc' @($S)
+    M 'an ended client accepted beside Ready' $store 'evidence is { SeatHoldClearedUtc: null, ClientEndedUtc: null, ReadyObservedUtc' 'evidence is { SeatHoldClearedUtc: null, ReadyObservedUtc' @($S)
+    M 'sign-in confirmation accepted for Unknown' $store 'if (hold.Reason == AlphaHoldReason.Unknown) Require(!request.SignInConfirmed);' 'if (hold.Reason == AlphaHoldReason.Unknown) { }' @($S)
+    M 'reset time accepted for another hold' $store 'Require(request.LimitResetObservedUtc is null);' '' @($S)
+    M 'saved requests get another digest' $contract 'DateTimeOffset? LimitResetObservedUtc = null, bool SignInConfirmed = false);' 'DateTimeOffset? LimitResetObservedUtc = null, bool SignInConfirmed = false, bool ClientEnded = false);' @($S)
     M 'releases ignored' $store 'const string AlphaUnreleased = "NOT EXISTS(SELECT 1 FROM alpha_releases r WHERE r.room=h.room AND r.hold=h.seq)";' 'const string AlphaUnreleased = "1";' @($S, $I)
     M 'release masks the whole account' $store 'r.room=h.room AND r.hold=h.seq' 'r.account=h.account' @($S, $I)
     M 'unexplained legacy holds ignored' $store 'SELECT EXISTS(SELECT 1 FROM alpha_quarantine x WHERE' 'SELECT 0 AND EXISTS(SELECT 1 FROM alpha_quarantine x WHERE' @($S)
     M 'hold settlement not indexed' $index 'q.Execute("INSERT OR IGNORE INTO alpha_holds VALUES($1,$2,$3,$4,$5,$6)", config.RoomId, entry.Sequence, seat, account,' 'if (entry.Sequence < 0) q.Execute("INSERT OR IGNORE INTO alpha_holds VALUES($1,$2,$3,$4,$5,$6)", config.RoomId, entry.Sequence, seat, account,' @($S, $I)
     # Host guards (A01)
     M 'unenrolled account key accepted' $recovery 'if (group.Length == 0) throw new ContractException(ErrorCode.NotFound);' '' @($I)
-    M 'unended A02 launch cleared' $recovery 'if (seats.Usage == "unended") return (Unended, ErrorCode.Denied);' '' @($I)
+    M 'a hold offered while a client may still run' $recovery 'if (!seats.Ended) return (ClientUnconfirmed, ErrorCode.InvalidState);' '' @($I)
     M 'A02 hold not cleared' $recovery 'try { seat.ClearUsageHold(new SeatHoldClearance(seat.Key, reset, UnendedLaunchesReviewed: false, cleared)); }' 'try { }' @($I)
     M 'route clears with a launch review' $recovery 'SeatUsageHoldFile.ClearWithoutUnendedLaunches(holdDirectory, Key, clearance, clock);' 'SeatUsageHoldFile.Clear(holdDirectory, Key, clearance with { UnendedLaunchesReviewed = true }, clock);' @($I)
     M 'A02 hold not read again' $recovery 'if (Read(seat) is not { Held: false, Pending.Count: 0 }) throw new ContractException(ErrorCode.Unavailable);' '' @($I)
-    M 'sign-in released without Ready' $recovery 'if (seats.Statuses.Any(s => s!.Availability != NativeSeatAvailability.Ready)) return (NotReady, ErrorCode.InvalidState);' '' @($I)
+    M 'sign-in released without Ready' $recovery 'if (statuses.Any(s => s!.Availability != NativeSeatAvailability.Ready)) return (NotReady, ErrorCode.InvalidState);' '' @($I)
     # Codex review of #199, B1: the list and the route decide from every seat on the key
     M 'only the first seat observed' $recovery 'foreach (var seat in group)' 'foreach (var seat in group.Take(1))' @($I)
-    M 'seat Unknown ignored for a usage hold' $recovery 'if (seats.Statuses.Any(s => s?.Availability == NativeSeatAvailability.Unknown)) return (SeatUnknown, ErrorCode.InvalidState);' '' @($I)
-    M 'unreadable seat status ignored for a usage hold' $recovery 'if (seats.Statuses.Any(s => s is null)) return (SeatUnavailable, ErrorCode.Unavailable);' '' @($I) 1 2
-    M 'list ignores the seat decision' $recovery ': SeatBlocked(hold.Reason, seats)?.Reason;' ': null;' @($I)
+    M 'seat Unknown ignored for a usage hold' $recovery 'if (statuses.Any(s => s!.Availability == NativeSeatAvailability.Unknown)) return (SeatUnknown, ErrorCode.InvalidState);' '' @($I)
+    M 'unreadable seat status ignored' $recovery 'if (seats.Statuses.Any(s => s is null)) return (SeatUnavailable, ErrorCode.Unavailable);' 'seats = seats with { Statuses = [.. seats.Statuses.Where(s => s is not null)] };' @($I)
+    M 'list ignores the seat decision' $recovery 'stored ?? SeatBlocked(h, seats)?.Reason)' 'stored)' @($I)
     M 'store write abandoned after the A02 clearance' $recovery 'var release = await rooms.ReleaseHoldAsync(owner, key, request, evidence, CancellationToken.None);' 'var release = await rooms.ReleaseHoldAsync(owner, key, request, evidence, ct);' @($I)
     M 'legacy provider holds ignored' $recovery 'return [.. Group(seat.Key.Id).Select(s => providerOf(s.AgentId)).OfType<Guid>().Prepend(providerId)' 'return [.. Enumerable.Empty<Guid>()' @($I)
     M 'legacy holds not shared across the key' $recovery 'return [.. Group(seat.Key.Id).Select(s => providerOf(s.AgentId)).OfType<Guid>().Prepend(providerId)' 'return [.. Enumerable.Empty<Guid>().Prepend(providerId)' @($I)
     M 'released past a legacy hold' $recovery 'if (!(await LegacyHoldsAsync(group, ct)).IsEmpty) throw new ContractException(ErrorCode.Denied);' '' @($I)
-    M 'native account keyed by provider GUID' $recovery 'Seat(agentId) is { } seat ? AlphaAccounts.FromHoldKey(seat.Key.Id) : providerId;' 'providerId;' @($I)
+    M 'native account keyed by provider GUID' $recovery 'Seat(agentId) is { } seat ? accountOf(seat.Key.Id) : providerId;' 'providerId;' @($I)
+    M 'another caller releases' $recovery 'RequireOwner(caller);' '' @($I) 3 3
+    M 'another caller sees what can be released' $recovery 'RequireOwner(caller);' '' @($I) 2 3
+    # Unknown, and the launches that a hold's release ends first: only on this host's own confirmation that the client has ended
+    M 'an unqualified seat is released' $recovery 'if (seats.Statuses.Any(s => s?.Code == AlphaNativeSeat.QualificationRequired))' 'if (seats.Statuses.Length < 0)' @($I)
+    M 'unreadable A02 record taken as a running client' $recovery 'if (seats.Usage == "unreadable") return (Unreadable, ErrorCode.Unavailable);' '' @($I)
+    M 'Unknown waits for the seat and the clock' $recovery 'if (hold.Reason == AlphaHoldReason.Unknown) return null;' '' @($I)
+    M 'client not looked for' $recovery 'left && group[0].LaunchesEnded(before)' 'left' @($I)
+    M 'a launch of this run taken as an earlier one' $recovery 'var before = earlier[group[0].Key.Id];' 'var before = Pending(group[0]);' @($I)
+    M 'A02 launches left pending' $recovery 'if (observed.Usage == "unended")' 'if (observed.Usage.Length == 0)' @($I) 1 2
+    M 'A02 refusal to end the launches ignored' $recovery 'if (!ended) throw new ContractException(ErrorCode.InvalidState);' '' @($I)
+    M 'A02 launches not read again' $recovery 'if (observed.Usage == "unended") throw new ContractException(ErrorCode.Unavailable);' '' @($I)
+    M 'seat not asked again once its launches are ended' $recovery 'if (SeatBlocked(hold, observed) is { } still) throw new ContractException(still.Code);' '' @($I)
+    M 'a leftover launch keeps a hold of another kind' $recovery 'seats.Statuses.Where(s => seats.Usage != "unended" || s!.Availability != NativeSeatAvailability.Unknown).ToArray()' 'seats.Statuses.ToArray()' @($I)
+    M 'two Unknown holds shown as ordinary ones' $recovery '(h.Sequence == 0 || holds.Length != 1)' 'h.Sequence == 0' @($I)
+    M 'unexplained Unknown offered' $recovery '(h.Sequence == 0 || holds.Length != 1)' 'holds.Length != 1' @($I)
+    M 'legacy Unknown not shown as Unknown' $recovery 'legacy.Any(h => h.Reason == AlphaHoldReason.Unknown) ||' '' @($I)
+    # A hold that only the A02 record has
+    M 'running turn listed as a hold' $recovery 'seats.Usage == "unended" && seats.Left && stored.IsEmpty' 'seats.Usage == "unended" && stored.IsEmpty' @($I)
+    M 'lost turn listed twice' $recovery 'seats.Usage == "unended" && seats.Left && stored.IsEmpty' 'seats.Usage == "unended" && seats.Left' @($I)
+    M 'stored limit listed twice' $recovery 'seats.Limited && !stored.Any(h => h.Reason == AlphaHoldReason.UsageLimited)' 'seats.Limited' @($I)
+    M 'hold in the A02 record not listed' $recovery 'if (SeatOnly(holds.AddRange(legacy), seats) is { } only)' 'if (SeatOnly(holds.AddRange(legacy), seats) is { Sequence: < 0 } only)' @($I)
+    M 'A02 hold offered past a legacy hold' $recovery 'legacy.IsEmpty ? SeatBlocked(only, seats)?.Reason : Legacy' 'SeatBlocked(only, seats)?.Reason' @($I)
+    M 'A02 hold released as another kind' $recovery 'if (request.Reason != hold.Reason) throw new ContractException(ErrorCode.Denied);' '' @($I)
+    M 'A02 limit released without a reset time' $recovery 'request.SignInConfirmed || request.LimitResetObservedUtc is not null != (hold.Reason == AlphaHoldReason.UsageLimited)' 'request.SignInConfirmed' @($I)
+    M 'a blocked hold hides one that can be released' $recovery 'holds.Where(h => h.Blocked is null).Concat(holds).FirstOrDefault()' 'holds.FirstOrDefault()' @($I)
     M 'Start admits an unready seat' $rooms 'await RequireReadyAsync(room.Participants, ct);' '' @($I) 1 2
     M 'a turn is dispatched with an unready seat' $rooms 'await RequireReadyAsync(room.Participants, ct);' '' @($H) 2 2
     M 'Start checks only the recorded accounts' $rooms 'if (inventory.TryGetValue(participant.AgentId, out var entry) && await HoldAsync(entry, ct) is not null)' 'if (participant.AgentId == Guid.Empty && inventory.TryGetValue(participant.AgentId, out var entry) && await HoldAsync(entry, ct) is not null)' @($I)
     M 'unready seat selectable' $rooms 'bool eligible = native is null or NativeSeatAvailability.Ready &&' 'bool eligible = true &&' @($I)
-    # Desktop roundtable: the owner's sign-in confirmation
+    # Desktop roundtable: the same releases, from the desktop window
     M 'desktop confirms for any reviewer' $store 'Require(hold.AccountId == accountOf(request.AccountKey), ErrorCode.Denied);' '' @($D)
     M 'desktop hold keyed as an Alpha account' $desktop 'HasUnsuccessfulSettlement, AlphaAccounts.FromDesktopHoldKey);' 'HasUnsuccessfulSettlement);' @($D)
-    M 'desktop confirms without Ready' $desktop 'if (status.Availability != NativeSeatAvailability.Ready) throw new ContractException(ErrorCode.InvalidState);' '' @($D)
-    M 'desktop offers a release before Ready' $desktop 'signIn && native?.Availability == NativeSeatAvailability.Ready &&' 'signIn &&' @($D)
-    M 'desktop offers a release the clock forbids' $desktop 'if (only.HeldUtc <= clock.GetUtcNow()) releasable = only;' 'if (only.HeldUtc != default) releasable = only;' @($D)
+    M 'desktop confirms without Ready' $recovery 'if (statuses.Any(s => s!.Availability != NativeSeatAvailability.Ready)) return (NotReady, ErrorCode.InvalidState);' '' @($D)
+    M 'desktop offers a release before Ready' $desktop 'if (blocked is null) releasable = current;' 'if (blocked is null || current is not null) releasable = current;' @($D)
+    M 'desktop offers a release the clock forbids' $recovery 'return hold.HeldUtc > clock.GetUtcNow() ? (ClockBehind, ErrorCode.InvalidState) : null;' 'return null;' @($D)
+    M 'desktop hides why a hold stays' $desktop 'else if (blocked != AlphaHoldRecovery.NotReady) diagnostic = blocked;' '' @($D)
+    M 'desktop looks for the holds of an Alpha account' $desktop '_ => null, AlphaAccounts.FromDesktopHoldKey);' '_ => null);' @($D)
+    M 'desktop releases past a changed enrollment' $desktop 'clock, e.Processes, seats[e.Seat.AgentId].StatusAsync)' 'clock, e.Processes)' @($D)
+    M 'desktop limit released without a reset time' $desktop 'reason == AlphaHoldReason.UsageLimited ? clock.GetUtcNow() : null' 'null' @($D)
+    M 'desktop confirms a sign-in for every hold' $desktop 'reason == AlphaHoldReason.AuthRequired), ct);' 'true), ct);' @($D)
     M 'desktop confirmation open to another caller' $desktop 'RequireOwner(caller);' '' @($D) 2 9
     # Seat runtime (A02): the route's clearance refuses any unended launch under the lock of its write
     M 'A02 erases a launch it was not asked to review' $a02 'if (!reviewed && r.Pending.Length != 0)' 'if (!reviewed && r.Pending.Length < 0)' @($R, $I)
+    # Seat runtime: what counts as an ended client, decided again under the lock that removes the launches
+    M 'A02 ends a launch begun after the host opened' $a02 'r.Pending.All(p => earlier.Contains(p.Launch)) && r.Processes' 'r.Processes' @($R, $I)
+    M 'A02 ends launches without the check' $a02 'if (!Ended(r, earlier, probe)) return false;' '' @($R, $I)
+    M 'a launch without a process list taken as ended' $a02 'r.Processes is { } processes &&' '(r.Processes ?? []) is var processes &&' @($R, $I)
+    M 'a launch path that records nothing starts a list' $a02 'Processes = r.Pending.Length == 0 ? recording ? [] : null : recording ? r.Processes : null' 'Processes = r.Pending.Length == 0 ? [] : recording ? r.Processes : null' @($R, $H)
+    M 'a launch path that records nothing joins a list' $a02 ': recording ? r.Processes : null' ': r.Processes' @($I)
+    M 'ended launches take the usage hold with them' $a02 'Write(r with { Pending = [], Processes = null });' 'Write(r with { Pending = [], Processes = null, Held = false, HeldUtc = null });' @($R, $I)
+    M 'empty process list trusted' $launches 'running.Count != 0 && !running.Any' '!running.Any' @($R, $I)
+    M 'failed process list trusted' $launches 'when (error is not OutOfMemoryException) { return false; }' 'when (error is not OutOfMemoryException) { return true; }' @($R, $I)
+    M 'process name not compared' $launches 'q.Pid == p.Pid && string.Equals(q.Name, p.Name, StringComparison.OrdinalIgnoreCase)' 'q.Pid == p.Pid' @($R, $I)
+    M 'this host taken for the client under its number' $launches 'p.Pid != Environment.ProcessId' 'p.Pid != 0' @($R)
     # Route (A01): only inside the operator-certificate group, with its Origin check
     M 'route outside the operator filter' $routes 'MapAccountHolds(group, host);' 'MapAccountHolds(endpoints.MapGroup(Prefix), host);' @($I)
+    M 'sign-in answer accepted for Unknown' $routes 'reason != AlphaHoldReason.AuthRequired && input.SignInConfirmed is not null' 'reason == AlphaHoldReason.UsageLimited && input.SignInConfirmed is not null' @($I)
+    M 'reset time accepted for Unknown' $routes 'reason != AlphaHoldReason.UsageLimited && input.LimitResetObservedUtc is not null' 'false' @($I)
     M 'Origin not checked' $routes 'request.Headers.Origin[0] != origin.GetLeftPart(UriPartial.Authority) ||' 'false ||' @($I)
 )
 # A search text that the source has outgrown is found here, for every mutation, and not after the suites of those before it.

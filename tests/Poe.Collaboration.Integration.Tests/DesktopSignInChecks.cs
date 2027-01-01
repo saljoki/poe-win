@@ -137,4 +137,29 @@ internal static partial class DesktopRoundtableChecks
         var held = (await reopened.AgentsAsync(Owner, default))[0];
         Check(held.Held && held.Availability == shown && held.ReleasableHold is null, $"a hold for {status} is not offered for release");
     }
+
+    // Here both reviewers have a hold record of their own, so only the account of the hold keeps one from releasing the other's.
+    static async Task OtherReviewerAsync()
+    {
+        using var fixture = new Fixture();
+        foreach (var seat in new[] { fixture.Claude, fixture.Codex }) SeatUsageHoldFile.Initialize(fixture.DirectoryPath, seat.HoldKey);
+        Task<DesktopRoundtable> Open() => fixture.OpenAsync([fixture.Claude.Enrollment with { HoldDirectory = fixture.DirectoryPath },
+            fixture.Codex.Enrollment with { HoldDirectory = fixture.DirectoryPath }]);
+        AlphaRoomSnapshot room;
+        using (var host = await Open())
+        {
+            var draft = await Create(host, await SingleAsync(host, fixture, (await host.AgentsAsync(Owner, default))[0]));
+            await Command(host, draft, AlphaRoomCommand.Start);
+            fixture.Claude.Run = (_, _) => Task.FromResult(new TurnResult(TurnStatus.AuthRequired, null, null, null, []));
+            await host.StepAsync(Owner, draft.Room.RoomId, default);
+            room = await host.GetAsync(Owner, draft.Room.RoomId, default);
+        }
+        using var reopened = await Open();
+        Task Release(Seat seat) => reopened.ReleaseHoldAsync(Owner, seat.AgentId, room.Room.RoomId,
+            room.Events.Last(e => e.Status == TurnStatus.AuthRequired).Sequence, AlphaHoldReason.AuthRequired, default);
+        await Refused(() => Release(fixture.Codex), ErrorCode.Denied, "a ready reviewer's release does not reach another reviewer's hold");
+        Check((await reopened.AgentsAsync(Owner, default))[0] is { Held: true, ReleasableHold: not null }, "the refused release leaves the other reviewer held");
+        await Release(fixture.Claude);
+        Check((await reopened.AgentsAsync(Owner, default)).All(s => !s.Held), "the held reviewer's own release succeeds");
+    }
 }
