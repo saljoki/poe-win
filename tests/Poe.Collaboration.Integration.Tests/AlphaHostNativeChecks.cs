@@ -163,6 +163,35 @@ internal static partial class AlphaHostNativeChecks
         }
         holds[1].End(foreignLaunch, false);
 
+        // The partner can also become unready after the roster was checked, while the turn's quota is reserved. The last check of the
+        // admission must see that, withhold the turn and close the reservation.
+        foreignLaunch = Guid.NewGuid();
+        Func<UsageTotals>? quota = null;
+        bool begun = false;
+        var during = new AlphaHostHooks(BeforeDispatch: (dispatch, _) =>
+        {
+            quota = () => dispatch.Usage.Totals(dispatch.Work.RoomId, BudgetDimension.Room, dispatch.Work.RoomId);
+            return Task.CompletedTask;
+        }, NativeFixture: fixture with { CreateSeat = (activation, hold, clock) => new WatchedSeat(fixture.CreateSeat(activation, hold, clock), () =>
+        {
+            if (begun || activation.Seat.AgentId != participants[1].AgentId || quota?.Invoke().OpenReservations != 1) return;
+            begun = holds[1].TryBegin(Guid.NewGuid(), foreignLaunch) == SeatUsageAdmission.Admitted;
+        }) });
+        await using (var app = await RoomsPilot.BuildAsync(options, server, data, activations, alphaHooks: during))
+        {
+            var (host, owner) = Services(app.Services);
+            var created = await Create(host, owner, participants);
+            await Command(host, owner, created, AlphaRoomCommand.Start);
+            await host.Rooms.StepAsync(owner, created.Room.RoomId, default);
+            var stopped = await host.Rooms.GetAsync(owner, created.Room.RoomId, default);
+            var end = stopped.Events.Single(e => e.Kind == PeerEventKind.Settled);
+            Check(begun && requests.Count == 5 && end is { Status: TurnStatus.Denied, Reason: "host.admission_refused" } &&
+                quota!().OpenReservations == 0 && holds[1].Read().Pending.Count == 1,
+                $"a partner that becomes unready while the quota is reserved withholds the turn and closes the reservation ({begun}, {requests.Count}, {end.Status}, {end.Reason})");
+            await Command(host, owner, stopped, AlphaRoomCommand.Cancel);
+        }
+        holds[1].End(foreignLaunch, false);
+
         foreach (AlphaRoomCommand? interrupt in new AlphaRoomCommand?[] { null, AlphaRoomCommand.Pause, AlphaRoomCommand.Cancel })
         {
             await CheckCleanStopAsync(server, options, activations, interrupt);
@@ -576,6 +605,18 @@ internal static partial class AlphaHostNativeChecks
     static RoomsPilot.SeatOptions Seat(string family, string rid) => new(family, Guid.NewGuid(), Guid.NewGuid(), family + "-stand-in",
         "S-1-5-21-100-200-300-" + rid, @"C:\Fixture\" + family + ".exe", new string('a', 64), OperatorConsentUtc: DateTimeOffset.UtcNow.AddMinutes(-1),
         AcceptedRisks: family == "codex" ? [SeatRisks.CodexApplyPatchReads] : null);
+
+    // Calls back before each status read.
+    sealed class WatchedSeat(INativeSeat seat, Action beforeStatus) : INativeSeat
+    {
+        public Guid AgentId => seat.AgentId;
+        public NativeSeatProvider Provider => seat.Provider;
+        public SeatHoldKey HoldKey => seat.HoldKey;
+        public Task<NativeSeatStatus> StatusAsync(CancellationToken ct) { beforeStatus(); return seat.StatusAsync(ct); }
+        public Task<AgentRegistration> DiscoverAsync(CancellationToken ct) => seat.DiscoverAsync(ct);
+        public Task<ProviderHealth> HealthAsync(CancellationToken ct) => seat.HealthAsync(ct);
+        public Task<TurnResult> InvokeAsync(TurnRequest request, CancellationToken ct) => seat.InvokeAsync(request, ct);
+    }
 
     static AlphaNativeFixture ForBroker(string directory, Func<SeatActivation, TurnRequest, CancellationToken, Task<TurnResult>> invoke) =>
         new(directory, (activation, hold, clock) => NativeSeats.ForCheck(activation, (request, ct) => invoke(activation, request, ct), hold, clock));

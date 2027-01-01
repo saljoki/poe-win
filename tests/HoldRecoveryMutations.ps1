@@ -1,8 +1,8 @@
 # #176: targeted mutation evidence for the owner's verified release of usage and sign-in account holds. Each mutation
 # removes or weakens one guard in a scratch copy of src and tests; at least one named suite must then fail, and the first
-# failing assertion is reported. Suites: the Alpha store checks, the hold recovery host checks, the desktop roundtable
-# checks and the portable seat runtime checks. Requires PowerShell 7 and the .NET 10 SDK. Offline: fixture seats, temporary
-# A02 seat hold records and local SQLite only; no provider client is started. -Only runs the named mutations.
+# failing assertion is reported. Suites: the Alpha store checks, the hold recovery host checks, the Alpha host checks, the
+# desktop roundtable checks and the portable seat runtime checks. Requires PowerShell 7 and the .NET 10 SDK. Offline: fixture
+# seats, temporary A02 seat hold records and local SQLite only; no provider client is started. -Only runs the named mutations.
 param([string[]] $Only = @())
 $ErrorActionPreference = 'Stop'
 $repo = (Get-Item -LiteralPath $PSScriptRoot).Parent.FullName
@@ -12,6 +12,7 @@ Write-Output "Hold recovery mutations on $([Runtime.InteropServices.RuntimeInfor
 
 $S = [pscustomobject]@{ Project = 'tests/Poe.Collaboration.Store.Tests'; Args = @('--alpha-only') }
 $I = [pscustomobject]@{ Project = 'tests/Poe.Collaboration.Integration.Tests'; Args = @('--alpha-holds') }
+$H = [pscustomobject]@{ Project = 'tests/Poe.Collaboration.Integration.Tests'; Args = @('--alpha-host') }
 $R = [pscustomobject]@{ Project = 'tests/Poe.Runtime.Windows.Collaboration.Tests'; Args = @() }
 $D = [pscustomobject]@{ Project = 'tests/Poe.Collaboration.Integration.Tests'; Args = @('--desktop-roundtable') }
 $store = 'src/Poe.Collaboration.Store/AlphaHoldPersistence.cs'
@@ -22,7 +23,7 @@ $routes = 'src/PoeWin/AlphaRoomsEndpoints.cs'
 $desktop = 'src/PoeWin/DesktopRoundtable.cs'
 $a02 = 'src/Poe.Runtime.Windows.Collaboration/SeatUsageHoldFile.cs'
 function M($name, $file, $from, $to, $suites, $occurrence = 1, $count = 1) {
-    [pscustomobject]@{ Name = $name; File = $file; From = $from; To = $to; Suites = $suites; Occurrence = $occurrence; Count = $count }
+    [pscustomobject]@{ Name = $name; File = $file; From = $from; To = $to; Suites = $suites; Occurrence = $occurrence; Count = $count; At = -1 }
 }
 $mutations = @(
     # Store guards (A03)
@@ -58,7 +59,8 @@ $mutations = @(
     M 'legacy holds not shared across the key' $recovery 'return [.. Group(seat.Key.Id).Select(s => providerOf(s.AgentId)).OfType<Guid>().Prepend(providerId)' 'return [.. Enumerable.Empty<Guid>().Prepend(providerId)' @($I)
     M 'released past a legacy hold' $recovery 'if (!(await LegacyHoldsAsync(group, ct)).IsEmpty) throw new ContractException(ErrorCode.Denied);' '' @($I)
     M 'native account keyed by provider GUID' $recovery 'Seat(agentId) is { } seat ? AlphaAccounts.FromHoldKey(seat.Key.Id) : providerId;' 'providerId;' @($I)
-    M 'Start admits an unready seat' $rooms 'await RequireReadyAsync(room.Participants, ct);' '' @($I)
+    M 'Start admits an unready seat' $rooms 'await RequireReadyAsync(room.Participants, ct);' '' @($I) 1 2
+    M 'a turn is dispatched with an unready seat' $rooms 'await RequireReadyAsync(room.Participants, ct);' '' @($H) 2 2
     M 'Start checks only the recorded accounts' $rooms 'if (inventory.TryGetValue(participant.AgentId, out var entry) && await HoldAsync(entry, ct) is not null)' 'if (participant.AgentId == Guid.Empty && inventory.TryGetValue(participant.AgentId, out var entry) && await HoldAsync(entry, ct) is not null)' @($I)
     M 'unready seat selectable' $rooms 'bool eligible = native is null or NativeSeatAvailability.Ready &&' 'bool eligible = true &&' @($I)
     # Desktop roundtable: the owner's sign-in confirmation
@@ -74,6 +76,17 @@ $mutations = @(
     M 'route outside the operator filter' $routes 'MapAccountHolds(group, host);' 'MapAccountHolds(endpoints.MapGroup(Prefix), host);' @($I)
     M 'Origin not checked' $routes 'request.Headers.Origin[0] != origin.GetLeftPart(UriPartial.Authority) ||' 'false ||' @($I)
 )
+# A search text that the source has outgrown is found here, for every mutation, and not after the suites of those before it.
+foreach ($m in $mutations) {
+    $original = [IO.File]::ReadAllText((Join-Path $repo $m.File))
+    $at = -1; $found = 0
+    for ($next = $original.IndexOf($m.From, [StringComparison]::Ordinal); $next -ge 0; $next = $original.IndexOf($m.From, $next + 1, [StringComparison]::Ordinal)) {
+        $found++
+        if ($found -eq $m.Occurrence) { $at = $next }
+    }
+    if ($found -ne $m.Count -or $at -lt 0) { throw "$($m.Name): expected $($m.Count) matches in $($m.File), found $found" }
+    $m.At = $at
+}
 if ($Only.Count) {
     # pwsh -File passes a comma list as one string.
     $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
@@ -100,7 +113,7 @@ try {
             Copy-Item -LiteralPath $_.FullName -Destination $target
         }
     }
-    foreach ($suite in $S, $I, $D, $R) {
+    foreach ($suite in $S, $I, $H, $D, $R) {
         $baseline = Invoke-Suite $work $suite
         if (-not $baseline.Passed) { throw "Baseline $($suite.Project) failed: $($baseline.Failure)" }
         Write-Output "baseline $($suite.Project) $($suite.Args -join ' ') passed"
@@ -108,13 +121,7 @@ try {
     $results = foreach ($m in $mutations) {
         $path = Join-Path $work $m.File
         $original = [IO.File]::ReadAllText($path)
-        $at = -1; $found = 0
-        for ($i = $original.IndexOf($m.From, [StringComparison]::Ordinal); $i -ge 0; $i = $original.IndexOf($m.From, $i + 1, [StringComparison]::Ordinal)) {
-            $found++
-            if ($found -eq $m.Occurrence) { $at = $i }
-        }
-        if ($found -ne $m.Count -or $at -lt 0) { throw "$($m.Name): expected $($m.Count) matches in $($m.File), found $found" }
-        [IO.File]::WriteAllText($path, $original.Substring(0, $at) + $m.To + $original.Substring($at + $m.From.Length))
+        [IO.File]::WriteAllText($path, $original.Substring(0, $m.At) + $m.To + $original.Substring($m.At + $m.From.Length))
         try {
             $evidence = $null
             foreach ($suite in $m.Suites) {
