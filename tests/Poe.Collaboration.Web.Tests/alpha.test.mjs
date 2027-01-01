@@ -4,8 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApiError } from '../../src/Poe.Collaboration.Web/wwwroot/api.mjs';
 import {
-  AlphaAttempts, AlphaFeed, BLOCKED_TEXT, HOLDS_PATH, PROVIDER_TEXT, REASON_TEXT, RELEASE_ERROR_TEXT, RELEASE_PATH, actionsOf, alphaPrefix, alphaRequest, alphaRoomPath,
-  canSelect, commandPath, fixed, parseAccount, parseAccountHolds, parseMessage, parseReleaseReceipt, parseRoom, parseRoomList, parseStatus, releaseRequest,
+  ACCOUNT_HOLD_REASONS, AlphaAttempts, AlphaFeed, BLOCKED_TEXT, HOLDS_PATH, PROVIDER_TEXT, REASON_TEXT, RELEASE_ERROR_TEXT, RELEASE_PATH, SEAT_HOLD_REASONS, actionsOf, alphaPrefix, alphaRequest, alphaRoomPath,
+  canSelect, commandPath, fixed, inSeat, parseAccount, parseAccountHolds, parseMessage, parseReleaseReceipt, parseRoom, parseRoomList, parseStatus, releaseRequest,
   releasedRooms, stateText, titleFrom
 } from '../../src/Poe.Collaboration.Web/wwwroot/alpha.mjs';
 import { AGENTS, SIDS, alphaPath, alphaService, nativeCatalog, newStore, seatAccount, syntheticCatalog } from './alpha-fake.mjs';
@@ -240,17 +240,21 @@ function account(extra = {}) {
 }
 const usageRelease = (sequence, roomId, holdSequence) => ({ sequence, roomId, holdSequence, reason: 'usageLimited', agentId: AGENTS.b,
   heldUtc: '2026-12-17T10:00:00Z', releasedUtc: '2026-12-17T12:00:00Z', limitResetObservedUtc: '2026-12-17T11:00:00Z',
-  seatHoldClearedUtc: '2026-12-17T12:00:00Z', signInConfirmed: false, readyObservedUtc: null });
+  seatHoldClearedUtc: '2026-12-17T12:00:00Z', signInConfirmed: false, readyObservedUtc: null, clientEndedUtc: null });
 const signInRelease = (sequence, roomId, holdSequence) => ({ ...usageRelease(sequence, roomId, holdSequence), reason: 'authRequired',
   limitResetObservedUtc: null, seatHoldClearedUtc: null, signInConfirmed: true, readyObservedUtc: '2026-12-17T11:59:30Z' });
+const unknownRelease = (sequence, roomId, holdSequence) => ({ ...usageRelease(sequence, roomId, holdSequence), reason: 'unknown',
+  limitResetObservedUtc: null, seatHoldClearedUtc: null, clientEndedUtc: '2026-12-17T12:00:00Z' });
+// What only the seat's own record holds: no room, seat or time.
+const NO_ROOM = '00000000-0000-0000-0000-000000000000';
+const seatHold = (reason, blockedReason = null) => ({ roomId: NO_ROOM, sequence: 0, reason, agentId: null, heldUtc: null, releasable: blockedReason === null, blockedReason });
 const nativeStatus = () => parseStatus({ ...availability(), mode: 'native' }, nativeCatalog());
 
-test('account holds: every field is checked, and only a lone explained hold may be releasable (#177)', () => {
+test('account holds: every field is checked, and only a hold that a release can name may be releasable (#177)', () => {
   parseAccountHolds({ accounts: [account()] }, nativeStatus());
   parseAccountHolds({ accounts: [] }, parseStatus(availability(), syntheticCatalog()));
   // A legacy index row: Unknown, no seat, no time, the empty room ID allowed.
-  parseAccount(account({ holds: [{ roomId: '00000000-0000-0000-0000-000000000000', sequence: 0, reason: 'unknown', agentId: null, heldUtc: null,
-    releasable: false, blockedReason: 'hold.unknown' }] }));
+  parseAccount(account({ holds: [seatHold('unknown', 'hold.unknown')] }));
   parseAccount(account({ releases: [usageRelease(3, '62000000-0000-4000-8000-000000000009', 2), { ...usageRelease(5, '62000000-0000-4000-8000-00000000000a', 4),
     reason: 'authRequired', limitResetObservedUtc: null, seatHoldClearedUtc: null, signInConfirmed: true, readyObservedUtc: '2026-12-17T12:00:00Z' }] }));
   const breaks = [
@@ -261,7 +265,7 @@ test('account holds: every field is checked, and only a lone explained hold may 
     d => { d.accounts.push(account({ agentIds: [AGENTS.c] })); }, d => { d.accounts[0].seat.availability = 'fine'; }, d => { d.accounts[0].seat.code = '<b>'; },
     d => { d.accounts[0].seat.usageHold = 'maybe'; }, d => { delete d.accounts[0].seat.code; },
     d => { d.accounts[0].holds[0].releasable = 'yes'; }, d => { d.accounts[0].holds[0].blockedReason = 'seat.not_ready'; },
-    d => { d.accounts[0].holds[0].reason = 'unknown'; }, d => { d.accounts[0].holds[0].sequence = 0; }, d => { d.accounts[0].holds[0].agentId = null; },
+    d => { d.accounts[0].holds[0].reason = 'failed'; }, d => { d.accounts[0].holds[0].sequence = 0; }, d => { d.accounts[0].holds[0].agentId = null; },
     d => { d.accounts[0].holds[0].heldUtc = 'yesterday'; }, d => { d.accounts[0].holds[0].roomId = '00000000-0000-0000-0000-000000000000'; },
     d => { d.accounts[0].holds.push({ ...d.accounts[0].holds[0], sequence: 8, releasable: false, blockedReason: 'hold.multiple' }); },
     d => { d.accounts[0].holds.push({ ...d.accounts[0].holds[0] }); },
@@ -272,6 +276,16 @@ test('account holds: every field is checked, and only a lone explained hold may 
     d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), limitResetObservedUtc: '2026-12-17T09:00:00Z' }]; },
     d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), reason: 'authRequired' }]; },
     d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), reason: 'unknown' }]; },
+    // Each release has the evidence of its own reason only. A host from before the release of an Unknown turn has no clientEndedUtc at all.
+    d => { const { clientEndedUtc, ...old } = usageRelease(1, ROOM, 1); void clientEndedUtc; d.accounts[0].releases = [old]; },
+    d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), clientEndedUtc: '2026-12-17T12:00:00Z' }]; },
+    d => { d.accounts[0].releases = [{ ...signInRelease(1, ROOM, 1), clientEndedUtc: '2026-12-17T12:00:00Z' }]; },
+    d => { d.accounts[0].releases = [{ ...unknownRelease(1, ROOM, 1), clientEndedUtc: null }]; },
+    d => { d.accounts[0].releases = [{ ...unknownRelease(1, ROOM, 1), clientEndedUtc: '2026-12-17T12:00:00.0000001Z' }]; },
+    d => { d.accounts[0].releases = [{ ...unknownRelease(1, ROOM, 1), signInConfirmed: true }]; },
+    d => { d.accounts[0].releases = [{ ...unknownRelease(1, ROOM, 1), readyObservedUtc: '2026-12-17T12:00:00Z' }]; },
+    d => { d.accounts[0].releases = [{ ...unknownRelease(1, ROOM, 1), seatHoldClearedUtc: '2026-12-17T12:00:00Z' }]; },
+    d => { d.accounts[0].releases = [{ ...unknownRelease(1, ROOM, 1), limitResetObservedUtc: '2026-12-17T11:00:00Z' }]; },
     d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), releasedUtc: '2026-12-17T09:00:00Z' }]; },
     // Codex review of #205, finding 2: the store's order of events (AlphaHoldPersistence), to .NET's seven fractional digits.
     // Usage: held < reset <= cleared <= released. Sign-in: held <= ready <= released.
@@ -285,26 +299,34 @@ test('account holds: every field is checked, and only a lone explained hold may 
     d => { d.accounts[0].releases = [{ ...usageRelease(1, ROOM, 1), heldUtc: '2026-12-17T10:00:00.12345678Z' }]; },
     d => { d.accounts[0].holds[0].heldUtc = '2026-12-18T10:00:00.1234567'; },
     // Finding 3: a releasable row must agree with the seat the host observed (AlphaHoldRecovery.SeatBlocked).
-    d => { d.accounts[0].seat.usageHold = 'unended'; }, d => { d.accounts[0].seat.usageHold = 'unreadable'; },
-    d => { d.accounts[0].seat.availability = 'unknown'; }, d => { Object.assign(d.accounts[0].seat, { availability: 'unknown', usageHold: 'unended' }); },
-    d => { Object.assign(d.accounts[0].seat, { availability: 'unavailable', code: 'seat.unavailable' }); }
+    d => { d.accounts[0].seat.usageHold = 'unreadable'; }, d => { Object.assign(d.accounts[0].seat, { availability: 'unknown', usageHold: 'unreadable' }); },
+    d => { d.accounts[0].seat.availability = 'unknown'; },
+    d => { Object.assign(d.accounts[0].seat, { availability: 'unavailable', code: 'seat.unavailable' }); },
+    d => { Object.assign(d.accounts[0].seat, { availability: 'unavailable', code: 'seat.unavailable', usageHold: 'unended' }); }
   ];
   for (const change of breaks) { const d = { accounts: [account()] }; change(d); invalid(() => parseAccountHolds(d, nativeStatus())); }
   // The same instants in another offset, and a usage hold that stays releasable after a fault between the seat clearance and the
   // store write (seat record clear), or while the seat reports anything but Unknown.
   parseAccount(account({ releases: [{ ...usageRelease(1, ROOM, 1), limitResetObservedUtc: '2026-12-17T12:00:00+01:00',
-    seatHoldClearedUtc: '2026-12-17T11:00:00.0000001+00:00', releasedUtc: '2026-12-17T07:00:00-05:00' }, signInRelease(2, ROOM, 2)] }));
+    seatHoldClearedUtc: '2026-12-17T11:00:00.0000001+00:00', releasedUtc: '2026-12-17T07:00:00-05:00' }, signInRelease(2, ROOM, 2), unknownRelease(3, ROOM, 3),
+    // The store sets no order between an Unknown hold and its release: a clock that was ahead when the turn was lost may be right by now.
+    { ...unknownRelease(4, ROOM, 4), heldUtc: '2026-12-17T13:00:00Z', clientEndedUtc: '2026-12-17T11:59:59.9999999Z' }] }));
+  // The last two: a launch of an earlier run that the host has confirmed as ended, which the release ends first. Until then the seat reports Unknown.
   for (const seat of [{ availability: 'ready', code: null, usageHold: 'clear' }, { availability: 'unavailable', code: 'provider.down' },
-    { availability: 'authRequired', code: 'seat.auth_required' }])
+    { availability: 'authRequired', code: 'seat.auth_required' }, { usageHold: 'unended' }, { availability: 'unknown', code: null, usageHold: 'unended' }])
     parseAccountHolds({ accounts: [account({ seat: { ...account().seat, ...seat } })] }, nativeStatus());
-  // A sign-in hold is releasable only while every seat reports Ready; the usage record is not part of that decision.
-  const signIn = (availability, releasable) => account({ seat: { availability, code: availability === 'ready' ? null : 'seat.x', usageHold: 'clear' },
+  // A sign-in hold is releasable only while every seat reports Ready, or Unknown for a launch that the release ends first, and its
+  // record can be read.
+  const signIn = (availability, releasable, usageHold = 'clear') => account({ seat: { availability, code: availability === 'ready' ? null : 'seat.x', usageHold },
     holds: [{ ...account().holds[0], reason: 'authRequired', releasable, blockedReason: releasable ? null : 'seat.not_ready' }] });
   parseAccountHolds({ accounts: [signIn('ready', true)] }, nativeStatus());
   for (const availability of ['authRequired', 'usageHeld', 'denied', 'unavailable', 'unknown']) {
     parseAccountHolds({ accounts: [signIn(availability, false)] }, nativeStatus());
     invalid(() => parseAccountHolds({ accounts: [signIn(availability, true)] }, nativeStatus()));
+    if (availability !== 'unknown') invalid(() => parseAccountHolds({ accounts: [signIn(availability, true, 'unended')] }, nativeStatus()));
   }
+  for (const availability of ['ready', 'unknown']) parseAccountHolds({ accounts: [signIn(availability, true, 'unended')] }, nativeStatus());
+  invalid(() => parseAccountHolds({ accounts: [signIn('ready', true, 'unreadable')] }, nativeStatus()));
   // A synthetic host composes no native seat, and a catalog entry for an account's seat must be native.
   invalid(() => parseAccountHolds({ accounts: [account()] }, parseStatus(availability(), syntheticCatalog())));
   // A synthetic host lists no account at all, even one whose seat is not in its catalog.
@@ -313,6 +335,46 @@ test('account holds: every field is checked, and only a lone explained hold may 
   invalid(() => parseAccountHolds({ accounts: [account({ agentIds: [unlisted], holds: [], releases: [] })] }, parseStatus(availability(), syntheticCatalog())));
   const mixed = parseStatus({ ...availability(), mode: 'mixed' }, syntheticCatalog());
   invalid(() => parseAccountHolds({ accounts: [account()] }, mixed));
+});
+
+test('account holds: an Unknown hold, and what only the seat\'s own record holds (1 January 2027)', () => {
+  const unknown = (extra = {}) => ({ ...account().holds[0], reason: 'unknown', ...extra });
+  const leftover = { availability: 'unknown', code: null, usageHold: 'unended' }, limited = { availability: 'usageHeld', code: 'seat.usage_hold', usageHold: 'held' };
+  const list = (seat, ...holds) => parseAccountHolds({ accounts: [account({ seat, holds })] }, nativeStatus());
+  const blocked = (reason, h = unknown()) => ({ ...h, releasable: false, blockedReason: reason });
+  // An Unknown needs the host's confirmation only, so no status of its seat contradicts the offer. Its record must be readable.
+  for (const seat of [leftover, { ...leftover, usageHold: 'clear' }, { availability: 'ready', code: null, usageHold: 'clear' }, { availability: 'unavailable', code: 'seat.unavailable', usageHold: 'unended' }])
+    list(seat, unknown());
+  invalid(() => list({ ...leftover, usageHold: 'unreadable' }, unknown()));
+  list(leftover, blocked('seat.client_unconfirmed'));
+  // Beside another hold that a room recorded, none of them can be released.
+  const second = unknown({ sequence: 8 });
+  list(leftover, blocked('hold.unknown'), blocked('hold.unknown', second));
+  invalid(() => list(leftover, unknown(), blocked('hold.unknown', second)));
+
+  // The seat's record adds a limit beside any hold of another kind, or an Unknown alone, and each is released by itself.
+  list(limited, seatHold('usageLimited'));
+  list({ ...leftover }, seatHold('unknown'));
+  list({ ...leftover }, seatHold('unknown', 'seat.client_unconfirmed'));
+  list({ ...leftover }, unknown(), seatHold('usageLimited'));
+  list({ ...leftover }, blocked('seat.client_unconfirmed'), seatHold('usageLimited', 'seat.client_unconfirmed'));
+  list(limited, blocked('hold.unknown'), blocked('hold.unknown', second), seatHold('usageLimited'));
+  list(limited, seatHold('unknown', 'hold.unknown'), seatHold('usageLimited'));
+  // Two index rows that no settlement explains: one under the account's key, one under an earlier build's.
+  list(limited, seatHold('unknown', 'hold.unknown'), seatHold('unknown', 'hold.unknown'));
+  for (const [seat, ...holds] of [
+    [limited, seatHold('authRequired')], [limited, seatHold('usageLimited', 'hold.unknown')], [limited, { ...seatHold('usageLimited'), roomId: ROOM }],
+    [limited, { ...seatHold('usageLimited'), agentId: AGENTS.b }], [limited, { ...seatHold('usageLimited'), heldUtc: HELD }], [limited, seatHold('usageLimited'), seatHold('usageLimited')],
+    [limited, account().holds[0], seatHold('usageLimited')], [{ ...limited, usageHold: 'clear' }, seatHold('usageLimited')], [{ ...leftover, usageHold: 'held' }, seatHold('usageLimited')],
+    [limited, seatHold('unknown')], [{ ...leftover, usageHold: 'clear' }, seatHold('unknown', 'seat.client_unconfirmed')], [leftover, seatHold('unknown'), seatHold('usageLimited')],
+    [leftover, seatHold('unknown'), blocked('hold.multiple', account().holds[0])], [leftover, seatHold('unknown'), seatHold('unknown', 'hold.unknown')],
+    [leftover, { ...seatHold('unknown', 'hold.unknown'), releasable: true }]]) invalid(() => list(seat, ...holds));
+  assert.deepEqual([seatHold('unknown'), seatHold('unknown', 'seat.client_unconfirmed'), seatHold('usageLimited'), seatHold('unknown', 'hold.unknown'), unknown()].map(inSeat),
+    [true, true, true, false, false]);
+  // A room that stopped with a hold links to the list. An Unknown stop marks no other seat of its room.
+  for (const reason of ['peer.usageLimited', 'peer.authRequired', 'peer.turnUnknown', 'engine.recoveredUnknown']) assert.ok(ACCOUNT_HOLD_REASONS.has(reason), reason);
+  assert.deepEqual([...SEAT_HOLD_REASONS], ['peer.usageLimited', 'peer.authRequired']);
+  assert.ok(!ACCOUNT_HOLD_REASONS.has('peer.turnFailed') && !ACCOUNT_HOLD_REASONS.has('peer.timedOut'));
 });
 
 test('release request: the operator attests a reset after the hold and not in the future, or a fresh sign-in', () => {
@@ -332,7 +394,17 @@ test('release request: the operator attests a reset after the hold and not in th
   const signIn = { ...hold, reason: 'authRequired' };
   assert.deepEqual(releaseRequest(a, signIn, { confirmed: true }), { fields: { accountKey: KEY, roomId: ROOM, sequence: 7, reason: 'authRequired', signInConfirmed: true } });
   assert.match(releaseRequest(a, signIn, { confirmed: false }).error, /signed in again/);
-  for (const blocked of [{ ...hold, releasable: false, blockedReason: 'hold.unknown' }, { ...hold, reason: 'unknown' }])
+  // An Unknown takes the operator's agreement and sends neither a time nor a sign-in.
+  const unknown = { ...hold, reason: 'unknown' };
+  assert.deepEqual(releaseRequest(a, unknown, { confirmed: true }), { fields: { accountKey: KEY, roomId: ROOM, sequence: 7, reason: 'unknown' } });
+  assert.match(releaseRequest(a, unknown, { confirmed: false }).error, /accept an unknown result/);
+  // What only the seat's record holds is named without a room. It lists no time, so the host alone checks a reset against it.
+  assert.deepEqual(releaseRequest(a, seatHold('unknown'), { confirmed: true }), { fields: { accountKey: KEY, roomId: NO_ROOM, sequence: 0, reason: 'unknown' } });
+  assert.deepEqual(releaseRequest(a, seatHold('usageLimited'), { resetLocal: at(early), confirmed: true }, now),
+    { fields: { accountKey: KEY, roomId: NO_ROOM, sequence: 0, reason: 'usageLimited', limitResetObservedUtc: new Date(at(early)).toISOString() } });
+  assert.match(releaseRequest(a, seatHold('usageLimited'), { resetLocal: at(local), confirmed: true }, local.valueOf() - 1).error, /cannot be in the future/);
+  for (const blocked of [{ ...hold, releasable: false, blockedReason: 'hold.unknown' }, { ...unknown, releasable: false, blockedReason: 'seat.client_unconfirmed' },
+    seatHold('unknown', 'hold.unknown')])
     assert.match(releaseRequest(a, blocked, { resetLocal: at(local), confirmed: true }, now).error, /cannot be released/);
 });
 
@@ -392,6 +464,33 @@ test('release receipt: must answer the request sent, list the release and drop t
     invalid(() => parseReleaseReceipt(signedIn(ready), signIn, signInHold, nativeStatus()));
   invalid(() => parseReleaseReceipt(signedIn(), { ...signIn, signInConfirmed: false }, signInHold, nativeStatus()));
   invalid(() => parseReleaseReceipt(signedIn(), signIn, hold, nativeStatus()));
+  // An Unknown receipt: the host's own confirmation, and nothing that the operator attests for another kind.
+  const lost = { idempotencyKey: request.idempotencyKey, accountKey: KEY, roomId: ROOM, sequence: 7, reason: 'unknown' }, lostHold = { ...hold, reason: 'unknown' };
+  const ended = (extra = {}) => {
+    const d = after(); d.release.reason = 'unknown';
+    Object.assign(d.account.releases[0], { reason: 'unknown', limitResetObservedUtc: null, seatHoldClearedUtc: null, clientEndedUtc: '2026-12-18T12:00:00Z', ...extra });
+    return d;
+  };
+  parseReleaseReceipt(ended(), lost, lostHold, nativeStatus());
+  for (const extra of [{ clientEndedUtc: null }, { clientEndedUtc: '2026-12-18T12:00:00.0000001Z' }, { signInConfirmed: true }])
+    invalid(() => parseReleaseReceipt(ended(extra), lost, lostHold, nativeStatus()));
+  invalid(() => parseReleaseReceipt(ended(), lost, hold, nativeStatus()));
+  invalid(() => parseReleaseReceipt(ended(), request, hold, nativeStatus()));
+  // What only the seat's record held leaves no record of its release: null, for such a request alone, and the hold is gone.
+  for (const reason of ['unknown', 'usageLimited']) {
+    const own = { ...request, roomId: NO_ROOM, sequence: 0, reason }, held = seatHold(reason);
+    const done = (holds = []) => ({ release: null, account: account({ seat: { availability: 'ready', code: null, usageHold: 'clear' }, holds }) });
+    parseReleaseReceipt(done(), own, held, nativeStatus());
+    invalid(() => parseReleaseReceipt(done(), request, hold, nativeStatus()));
+    invalid(() => parseReleaseReceipt({ ...done(), release: after().release }, own, held, nativeStatus()));
+    invalid(() => parseReleaseReceipt(done(), { ...own, accountKey: 'codex-' + SIDS.two }, held, nativeStatus()));
+    invalid(() => parseReleaseReceipt(done(), own, seatHold('unknown', 'hold.unknown'), nativeStatus()));
+    const still = done([held]); still.account.seat = { availability: 'unknown', code: null, usageHold: 'unended' };
+    invalid(() => parseReleaseReceipt(still, own, held, nativeStatus()));
+  }
+  // The hold beside the released one stays listed.
+  const beside = { release: null, account: account({ seat: { availability: 'unknown', code: null, usageHold: 'unended' }, holds: [{ ...lostHold }] }) };
+  parseReleaseReceipt(beside, { ...request, roomId: NO_ROOM, sequence: 0 }, seatHold('usageLimited'), nativeStatus());
   // The receipt answers the request, whatever hold the caller names: another room, turn, reason or account was not asked for.
   for (const other of [{ roomId: '62000000-0000-4000-8000-000000000002' }, { sequence: 6 }, { reason: 'authRequired' }, { accountKey: 'codex-' + SIDS.two }])
     invalid(() => parseReleaseReceipt(after(), { ...request, ...other }, hold, nativeStatus()));
@@ -414,7 +513,7 @@ test('hold routes: a host without #199 hides the section; errors and fixed text'
   await assert.rejects(alphaRequest(RELEASE_PATH, {}, respond(403, { schemaVersion: 1, data: { code: 'denied', message: 'x' } })),
     e => e.code === 'denied' && !/key or token/.test(e.message));
   for (const code of ['denied', 'staleVersion', 'conflict', 'invalidState', 'notFound', 'unavailable', 'invalidInput']) assert.ok(RELEASE_ERROR_TEXT[code]);
-  for (const code of ['hold.unknown', 'hold.legacy', 'hold.multiple', 'seat.unended_launch', 'seat.usage_hold_unreadable', 'seat.unknown', 'seat.unavailable', 'seat.not_ready'])
+  for (const code of ['hold.unknown', 'hold.legacy', 'hold.multiple', 'hold.clock_behind', 'seat.client_unconfirmed', 'seat.usage_hold_unreadable', 'seat.unknown', 'seat.unavailable', 'seat.not_ready'])
     assert.ok(BLOCKED_TEXT[code], code);
   assert.equal(Object.hasOwn(BLOCKED_TEXT, 'toString'), false);
 });
@@ -462,7 +561,7 @@ test('mock hold routes: list, verified release, replay, conflict, stale, restart
   const body = { idempotencyKey: host.id(), accountKey: codex.accountKey, roomId: room, sequence: hold.sequence, reason: 'usageLimited', limitResetObservedUtc: reset };
   for (const [change, code] of [[{ limitResetObservedUtc: hold.heldUtc }, 403], [{ limitResetObservedUtc: new Date(host.now() + 60000).toISOString() }, 403],
     [{ reason: 'authRequired', limitResetObservedUtc: undefined, signInConfirmed: true }, 403], [{ accountKey: 'codex-' + SIDS.two }, 404],
-    [{ sequence: hold.sequence + 1 }, 404], [{ limitResetObservedUtc: reset.replace('Z', '+01:00') }, 400], [{ signInConfirmed: true }, 400]]) {
+    [{ sequence: hold.sequence + 1 }, 404], [{ roomId: NO_ROOM, sequence: 0 }, 409], [{ sequence: 0 }, 400], [{ roomId: NO_ROOM }, 400], [{ limitResetObservedUtc: reset.replace('Z', '+01:00') }, 400], [{ signInConfirmed: true }, 400]]) {
     const r = await host.call('POST', RELEASE_PATH, { ...body, idempotencyKey: host.id(), ...change });
     assert.equal(r.status, code, JSON.stringify(change));
   }
@@ -489,7 +588,7 @@ test('mock hold routes: list, verified release, replay, conflict, stale, restart
   assert.equal((await host.call('POST', RELEASE_PATH, { ...body, idempotencyKey: host.id() })).status, 409, 'the old hold cannot be named');
 });
 
-test('mock hold routes: fault after the seat clearance, sign-in, Unknown, legacy and seat refusals', async () => {
+test('mock hold routes: fault after the seat clearance, sign-in, legacy and seat refusals', async () => {
   const host = await holdHost({ releaseFaults: 1 });
   const room = await host.stop('peer.usageLimited');
   let [codex] = await host.list();
@@ -517,14 +616,7 @@ test('mock hold routes: fault after the seat clearance, sign-in, Unknown, legacy
   assert.equal(done.status, 200);
   assert.equal(parseReleaseReceipt(done.data, request, claude.holds[0]).account.releases[0].signInConfirmed, true);
 
-  const unknown = await holdHost();
-  const unknownRoom = await unknown.stop('peer.turnUnknown');
-  const [held] = await unknown.list();
-  assert.deepEqual([held.holds[0].reason, held.holds[0].releasable, held.holds[0].blockedReason], ['unknown', false, 'hold.unknown']);
-  assert.equal((await unknown.call('POST', RELEASE_PATH, { idempotencyKey: unknown.id(), accountKey: held.accountKey, roomId: unknownRoom,
-    sequence: held.holds[0].sequence, reason: 'usageLimited', limitResetObservedUtc: new Date(unknown.now()).toISOString() })).status, 403);
-
-  for (const [seat, blocked, code] of [[{ usageHold: 'unended' }, 'seat.unended_launch', 403], [{ usageHold: 'unreadable' }, 'seat.usage_hold_unreadable', 503],
+  for (const [seat, blocked, code] of [[{ usageHold: 'unended' }, 'seat.client_unconfirmed', 409], [{ usageHold: 'unreadable' }, 'seat.usage_hold_unreadable', 503],
     [{ availability: 'unknown' }, 'seat.unknown', 409], [{ code: 'seat.unavailable' }, 'seat.unavailable', 503], [{ legacy: true }, 'hold.legacy', 403]]) {
     const h = await holdHost();
     const r = await h.stop('peer.usageLimited');
@@ -535,8 +627,54 @@ test('mock hold routes: fault after the seat clearance, sign-in, Unknown, legacy
     assert.equal((await h.call('POST', RELEASE_PATH, { idempotencyKey: h.id(), accountKey: view.accountKey, roomId: r, sequence: view.holds[0].sequence,
       reason: 'usageLimited', limitResetObservedUtc: new Date(Date.parse(view.holds[0].heldUtc) + 60000).toISOString() })).status, code, blocked);
   }
+  // A clock that went back behind a sign-in hold.
+  const clock = await holdHost({ heldBefore: -600000 });
+  await clock.stop('peer.authRequired');
+  clock.store.accounts[0].seat = { availability: 'ready', code: null, usageHold: 'clear' };
+  assert.equal((await clock.list())[0].holds[0].blockedReason, 'hold.clock_behind');
   const old = await holdHost({ holdRoutes: false });
   assert.deepEqual(await old.call('GET', HOLDS_PATH), { status: 404, data: null });
+});
+
+test('mock hold routes: an Unknown hold after a restart with its client gone, and what only the seat\'s record holds', async () => {
+  const host = await holdHost();
+  const room = await host.stop('peer.turnUnknown');
+  const codex = host.store.accounts[0], shown = async () => (await host.list())[0].holds.map(h => [h.reason, h.sequence === 0, h.blockedReason]);
+  const [listed] = await host.list();
+  const body = { idempotencyKey: host.id(), accountKey: listed.accountKey, roomId: room, sequence: listed.holds[0].sequence, reason: 'unknown' };
+  const send = (change = {}) => host.call('POST', RELEASE_PATH, { ...body, ...change });
+  const reset = new Date(host.now()).toISOString();
+  for (const [change, code] of [[{ reason: 'usageLimited', limitResetObservedUtc: reset }, 403], [{ reason: 'authRequired', signInConfirmed: true }, 403],
+    [{ limitResetObservedUtc: reset }, 400], [{ signInConfirmed: false }, 400]]) assert.equal((await send({ idempotencyKey: host.id(), ...change })).status, code, JSON.stringify(change));
+  // The launch stays unconfirmed in the run that began it, and after a restart for as long as its client runs.
+  Object.assign(codex, { launch: host.store.generation, running: false });
+  assert.deepEqual([await shown(), (await send()).status], [[['unknown', false, 'seat.client_unconfirmed']], 409]);
+  codex.running = true;
+  host.restart();
+  assert.deepEqual([await shown(), (await send()).status], [[['unknown', false, 'seat.client_unconfirmed']], 409]);
+  codex.running = false;
+  // The lost turn had also met its limit. The seat's record alone has that, and each of the two is released by itself.
+  codex.limit = new Date(host.now() - 60000).toISOString();
+  assert.deepEqual(await shown(), [['unknown', false, null], ['usageLimited', true, null]]);
+  const hold = (await host.list())[0].holds[0];
+  const released = await send({ limitResetObservedUtc: null, signInConfirmed: null });
+  assert.equal(parseReleaseReceipt(released.data, body, hold).account.releases[0].clientEndedUtc, released.data.release.releasedUtc);
+  assert.deepEqual([await shown(), codex.seat.usageHold, host.agents.find(a => a.id === AGENTS.b).quota], [[['usageLimited', true, null]], 'held', 'held']);
+  const limit = { idempotencyKey: host.id(), accountKey: body.accountKey, roomId: NO_ROOM, sequence: 0, reason: 'usageLimited', limitResetObservedUtc: reset };
+  for (const [change, code] of [[{ reason: 'unknown', limitResetObservedUtc: null }, 403], [{ limitResetObservedUtc: null }, 400], [{ limitResetObservedUtc: codex.limit }, 403]])
+    assert.equal((await host.call('POST', RELEASE_PATH, { ...limit, ...change })).status, code, JSON.stringify(change));
+  const cleared = await host.call('POST', RELEASE_PATH, limit);
+  parseReleaseReceipt(cleared.data, limit, seatHold('usageLimited'));
+  assert.deepEqual([cleared.data.release, cleared.data.account.releases.length, await shown(), host.agents.find(a => a.id === AGENTS.b).quota], [null, 1, [], 'available']);
+  // Nothing was stored, so the same request again finds nothing to release.
+  assert.equal((await host.call('POST', RELEASE_PATH, limit)).status, 409);
+  // A launch from an earlier run whose end was not saved, and an index row that no settlement explains, which nothing releases.
+  Object.assign(codex, { launch: 0, seat: { availability: 'unknown', code: null, usageHold: 'unended' } });
+  assert.deepEqual(await shown(), [['unknown', true, null]]);
+  const own = { ...body, idempotencyKey: host.id(), roomId: NO_ROOM, sequence: 0 };
+  parseReleaseReceipt((await host.call('POST', RELEASE_PATH, own)).data, own, seatHold('unknown'));
+  host.store.holds.push({ accountKey: codex.accountKey, roomId: NO_ROOM, sequence: 0, reason: 'unknown' });
+  assert.deepEqual([await shown(), (await host.call('POST', RELEASE_PATH, { ...own, idempotencyKey: host.id() })).status], [[['unknown', true, 'hold.unknown']], 409]);
 });
 
 // The real host's JSON, captured by tests/Poe.Collaboration.Integration.Tests (--alpha-holds) from the #199 route with
@@ -550,10 +688,19 @@ test('contract sample from the real hold route parses with the dashboard validat
   assert.deepEqual(parseAccountHolds(sample.everyProvider.data, native).map(a => a.provider).sort(), Object.keys(PROVIDER_TEXT).sort());
   assert.equal(sample.usageHeld.data.accounts[0].holds[0].releasable, true);
   assert.equal(sample.signInNotReady.data.accounts[0].holds[0].blockedReason, 'seat.not_ready');
-  assert.equal(sample.unknownHeld.data.accounts.find(a => a.provider === 'codex').holds[0].blockedReason, 'hold.unknown');
+  const unknownHold = sample.unknownHeld.data.accounts.find(a => a.provider === 'codex').holds[0];
+  assert.equal(unknownHold.blockedReason, 'seat.client_unconfirmed');
   const usageHold = sample.usageHeld.data.accounts[0].holds[0], signInHold = sample.signInNotReady.data.accounts[0].holds[0];
   parseReleaseReceipt(sample.usageRelease.data, sample.usageRelease.request, usageHold, native);
   parseReleaseReceipt(sample.signInRelease.data, sample.signInRelease.request, signInHold, native);
+  // The list offers that Unknown hold after a restart, as it is but for the offer. A limit that only the seat's record had leaves no record.
+  parseReleaseReceipt(sample.unknownRelease.data, sample.unknownRelease.request, { ...unknownHold, releasable: true, blockedReason: null }, native);
+  const { accountKey } = sample.seatRelease.data.account;
+  parseReleaseReceipt(sample.seatRelease.data, { accountKey, roomId: NO_ROOM, sequence: 0, reason: 'usageLimited' }, seatHold('usageLimited'), native);
+  for (const change of [d => { d.account.releases[0].clientEndedUtc = null; }, d => { d.account.releases[0].clientEndedUtc = '2027-01-01T02:41:55.7538698+00:00'; }, d => { d.release = null; }]) {
+    const d = structuredClone(sample.unknownRelease.data); change(d);
+    invalid(() => parseReleaseReceipt(d, sample.unknownRelease.request, unknownHold, native));
+  }
   // Codex review of #205, findings 2 and 3, on the real host's JSON: each edit alone is refused.
   for (const change of [d => { d.release.agentId = '5f187d9b-7efd-48b5-a2de-d9f6e96f71a2'; }, d => { d.release.heldUtc = '2021-01-01T00:00:00Z'; },
     d => { d.account.releases[0].limitResetObservedUtc = '2090-01-01T00:00:00Z'; }, d => { d.account.releases[0].limitResetObservedUtc = '2026-12-18T07:49:21Z'; },
@@ -561,7 +708,7 @@ test('contract sample from the real hold route parses with the dashboard validat
     const d = structuredClone(sample.usageRelease.data); change(d);
     invalid(() => parseReleaseReceipt(d, sample.usageRelease.request, usageHold, native));
   }
-  for (const change of [a => { a.seat.availability = 'unknown'; }, a => { a.seat.usageHold = 'unended'; }, a => { a.seat.usageHold = 'unreadable'; }]) {
+  for (const change of [a => { a.seat.availability = 'unknown'; }, a => { a.seat.usageHold = 'unreadable'; }]) {
     const d = structuredClone(sample.usageHeld.data); change(d.accounts[0]); invalid(() => parseAccountHolds(d, native));
   }
   const signedOut = structuredClone(sample.signInNotReady.data);
