@@ -804,7 +804,7 @@ internal static class AttendedSeatChecks
         {
             var rig = new Rig(family); var seat = rig.Build();
             var processes = new SeatLaunchChecks.Listed();
-            var started = rig.Record.Recorder(processes);
+            var (started, _) = rig.Record.Recorder(processes);
             var seen = new List<string>();
             var (probe, turn) = (rig.Runner.Probe, rig.Runner.Turn);
             async Task<T> Run<T>(AttendedLaunch launch, uint pid, Func<Task<T>> client, Func<TurnResult, T> refused)

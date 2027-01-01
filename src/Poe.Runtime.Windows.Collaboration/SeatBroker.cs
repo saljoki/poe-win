@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Immutable;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
@@ -12,6 +13,21 @@ using Poe.Providers;
 
 namespace Poe.Runtime.Windows.Collaboration;
 
+// What a worker sends back: the processes of its client's job, each time there is a new one, and last the turn's result.
+internal sealed record SeatReply(ImmutableArray<uint> Processes,TurnResult? Result) : IContract
+{
+    internal const int MaxProcesses=2*SeatLimits.MaxProcesses; // More than a job can have.
+    public void Validate()
+    {
+        if(Processes.IsDefault || Processes.Length>MaxProcesses || Processes.Contains(0u) || Processes.IsEmpty==(Result is null))
+            throw new ContractException(ErrorCode.InvalidInput);
+        Result?.Validate();
+    }
+}
+
+// One turn of a worker. joined is given the processes of the client's job (SeatLaunchRecorder.Joined).
+internal delegate Task<TurnResult> SeatRun(string prompt,SeatTools? tools,Action<IReadOnlyCollection<uint>> joined,CancellationToken cancel);
+
 // The coordinator owns the local server and the seat connects as a client, as in AgentBroker.
 // The fixed seat task is activated out of band; no password crosses this interface.
 internal static class SeatBroker
@@ -19,7 +35,7 @@ internal static class SeatBroker
     internal static readonly TimeSpan StopVerification=TimeSpan.FromSeconds(10);
     static TurnResult Unverified()=>WindowsTurnLauncher.Stop(TurnStatus.Unknown,"runtime.cleanup_unverified");
 
-    static readonly TimeSpan ConnectBound=TimeSpan.FromSeconds(60);
+    static readonly TimeSpan ConnectBound=TimeSpan.FromSeconds(60),ReportBound=TimeSpan.FromSeconds(1),RecordAgain=TimeSpan.FromSeconds(1);
     const uint QueryLimited=0x1000; // PROCESS_QUERY_LIMITED_INFORMATION
 
     [DllImport("kernel32.dll",SetLastError=true)]
@@ -83,14 +99,14 @@ internal static class SeatBroker
 
     [SupportedOSPlatform("windows")]
     internal static Task<TurnResult> RequestAsync(WindowsSeat seat,TurnRequest request,SeatTools? tools,
-        string brokerImage,Func<string,CancellationToken,Task> activate,Action<uint>? started,CancellationToken ct)=>
-        RequestAsync(seat.AccountSid,request,tools,brokerImage,activate,started,ct);
+        string brokerImage,Func<string,CancellationToken,Task> activate,SeatLaunchRecorder? recorder,CancellationToken ct)=>
+        RequestAsync(seat.AccountSid,request,tools,brokerImage,activate,recorder,ct);
 
-    // started is given the authenticated worker's process before anything is sent to it, so before it can start a client. The
-    // worker alone holds the client's kill-on-close job: when the worker goes, Windows ends the client.
+    // recorder is given the authenticated worker's process before anything is sent to it, so before it can start a client, and then the
+    // processes that the worker reports. The worker alone holds the client's kill-on-close job: when the worker goes, Windows ends the client.
     [SupportedOSPlatform("windows")]
     internal static async Task<TurnResult> RequestAsync(string accountSid,TurnRequest request,SeatTools? tools,
-        string brokerImage,Func<string,CancellationToken,Task> activate,Action<uint>? started,CancellationToken ct)
+        string brokerImage,Func<string,CancellationToken,Task> activate,SeatLaunchRecorder? recorder,CancellationToken ct)
     {
         if((tools!=null)!=request.AllowedCapabilities.Contains(Capability.ReadOnlyTools))throw new ArgumentException("The room tools go with a request that allows them",nameof(tools));
         using var host=WindowsIdentity.GetCurrent();
@@ -115,23 +131,23 @@ internal static class SeatBroker
             // Same-account processes may open their ticket. Require the expected trusted broker image,
             // read without administrator rights (decision 16).
             return string.Equals(ClientImage(pid),brokerImage,StringComparison.OrdinalIgnoreCase) ? pid : null;
-        },pipe,request,tools,started,ct);
+        },pipe,request,tools,recorder,ct);
     }
 
     // worker authenticates the worker at the other end of the pipe and gives its process, or null for one that is refused. Only
-    // after started has taken that process is the turn sent. Tests call it with a stand-in for both ends.
+    // after recorder has taken that process is the turn sent. Tests call it with a stand-in for both ends.
     internal static async Task<TurnResult> ExchangeAsync(Func<Task<uint?>> worker,Stream pipe,TurnRequest request,SeatTools? tools,
-        Action<uint>? started,CancellationToken ct)
+        SeatLaunchRecorder? recorder,CancellationToken ct)
     {
         bool sent=false;
         try
         {
             if(await worker() is not {} pid)return WindowsTurnLauncher.Stop(TurnStatus.Denied,"runtime.attestation_failed");
-            started?.Invoke(pid);
+            recorder?.Started(pid);
             sent=true;
             await WriteAsync(pipe,request,ct);
             if(tools!=null)await WriteAsync(pipe,tools,ct);
-            return await ReplyAsync(pipe,StopVerification,ct);
+            return await ReplyAsync(pipe,recorder,StopVerification,ct);
         }
         catch(Exception ex) when(ex is IOException or OperationCanceledException or UnauthorizedAccessException or
             InvalidOperationException or ArgumentException or Win32Exception or ContractException or InvalidDataException)
@@ -143,10 +159,10 @@ internal static class SeatBroker
     }
 
     // Reads the worker's answer. A stop is passed on to the worker, which then has the time in verification to answer.
-    internal static async Task<TurnResult> ReplyAsync(Stream pipe,TimeSpan verification,CancellationToken ct)
+    internal static async Task<TurnResult> ReplyAsync(Stream pipe,SeatLaunchRecorder? recorder,TimeSpan verification,CancellationToken ct)
     {
         using var read=new CancellationTokenSource();
-        var reply=RoomPipeFrame.ReadAsync<TurnResult>(pipe,read.Token);
+        var reply=AnswerAsync(pipe,recorder,read.Token);
         try
         {
             return await reply.WaitAsync(ct);
@@ -167,14 +183,40 @@ internal static class SeatBroker
         finally { await read.CancelAsync(); }
     }
 
+    // Everything the worker says up to its answer. What the record does not take of its processes is tried again every second, and once more
+    // when the worker has answered or gone. It never costs the turn its answer: the record has the worker itself since before the turn.
+    static async Task<TurnResult> AnswerAsync(Stream pipe,SeatLaunchRecorder? recorder,CancellationToken ct)
+    {
+        HashSet<uint> processes=[];
+        void Record()
+        {
+            if(processes.Count==0)return;
+            try { recorder?.Joined(processes); processes=[]; }
+            catch(Exception e) when(e is not OutOfMemoryException) { }
+        }
+        try
+        {
+            while(true)
+            {
+                var next=RoomPipeFrame.ReadAsync<SeatReply>(pipe,ct);
+                while(processes.Count!=0 && await Task.WhenAny(next,Task.Delay(RecordAgain,CancellationToken.None))!=next)Record();
+                var said=await next;
+                processes.UnionWith(said.Processes);
+                if(said.Result is {} result)return result;
+                Record();
+            }
+        }
+        finally { Record(); }
+    }
+
     [SupportedOSPlatform("windows")]
     internal static Task ServeFixtureAsync(string pipeName,string hostSid,WindowsSeat seat,RoomPrompt renderer,
-        Func<string,SeatTools?,CancellationToken,Task<TurnResult>> run,CancellationToken workerShutdown) =>
+        SeatRun run,CancellationToken workerShutdown) =>
         ServeAsync(pipeName,hostSid,seat,renderer,run,workerShutdown,fixture:true);
 
     [SupportedOSPlatform("windows")]
     internal static Task ServeAsync(string pipeName,string hostSid,WindowsSeat seat,RoomPrompt renderer,
-        Func<string,SeatTools?,CancellationToken,Task<TurnResult>> run,CancellationToken workerShutdown,bool fixture)
+        SeatRun run,CancellationToken workerShutdown,bool fixture)
     {
         seat.Validate(DateTimeOffset.UtcNow,fixture);
         return ServeAsync(pipeName,hostSid,seat.AccountSid,request=>seat.Accepts(request,fixture),renderer,run,workerShutdown);
@@ -185,12 +227,12 @@ internal static class SeatBroker
         Func<string,CancellationToken,Task<TurnResult>> run,CancellationToken workerShutdown)
     {
         seat.Validate(DateTimeOffset.UtcNow);
-        return ServeAsync(pipeName,hostSid,seat.AccountSid,seat.Accepts,renderer,(prompt,_,ct)=>run(prompt,ct),workerShutdown);
+        return ServeAsync(pipeName,hostSid,seat.AccountSid,seat.Accepts,renderer,(prompt,_,_,ct)=>run(prompt,ct),workerShutdown);
     }
 
     [SupportedOSPlatform("windows")]
     static async Task ServeAsync(string pipeName,string hostSid,string accountSid,Func<TurnRequest,bool> accepts,RoomPrompt renderer,
-        Func<string,SeatTools?,CancellationToken,Task<TurnResult>> run,CancellationToken workerShutdown)
+        SeatRun run,CancellationToken workerShutdown)
     {
         if(!pipeName.StartsWith("PoeRooms.",StringComparison.Ordinal) || !Guid.TryParseExact(pipeName[9..],"N",out _))
             throw new ArgumentException("Invalid Rooms ticket");
@@ -213,8 +255,14 @@ internal static class SeatBroker
         var stop=pipe.ReadAsync(new byte[1],controlRead.Token).AsTask();
         try
         {
-            var result=await ExecuteTurnAsync(request,renderer,(prompt,ct)=>run(prompt,tools,ct),stop,bound.Token);
-            await WriteAsync(pipe,result,bound.Token);
+            // The job's own loop reports, and has ended before the result is there: one writer at a time.
+            // A host that does not read must not keep that loop from a stop.
+            void Joined(IReadOnlyCollection<uint> processes)
+            {
+                if(!pipe.WriteAsync(Frame(new SeatReply([..processes],null)),bound.Token).AsTask().Wait(ReportBound))throw new IOException("The host does not read");
+            }
+            var result=await ExecuteTurnAsync(request,renderer,(prompt,ct)=>run(prompt,tools,Joined,ct),stop,bound.Token);
+            await WriteAsync(pipe,new SeatReply([],result),bound.Token);
         }
         finally
         {
@@ -248,11 +296,15 @@ internal static class SeatBroker
             ? WindowsTurnLauncher.Stop(TurnStatus.TimedOut,"runtime.deadline") : result;
     }
 
+    static byte[] Frame<T>(T value) where T:IContract
+    {
+        byte[] payload=Wire.Encode(value),size=new byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(size,payload.Length);
+        return [..size,..payload];
+    }
+
     static async Task WriteAsync<T>(Stream pipe,T value,CancellationToken ct) where T:IContract
     {
-        byte[] payload=Wire.Encode(value);
-        if(payload.Length>Wire.MaxFrameBytes) throw new ContractException(ErrorCode.TooLarge);
-        byte[] size=new byte[4]; BinaryPrimitives.WriteInt32LittleEndian(size,payload.Length);
-        await pipe.WriteAsync(size,ct); await pipe.WriteAsync(payload,ct); await pipe.FlushAsync(ct);
+        await pipe.WriteAsync(Frame(value),ct); await pipe.FlushAsync(ct);
     }
 }

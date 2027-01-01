@@ -49,6 +49,8 @@ internal static partial class SeatJob
     static extern bool QueryLimits(SafeFileHandle job,int kind,out JobLimits data,int size,nint returned);
     [DllImport("kernel32",EntryPoint="QueryInformationJobObject",SetLastError=true)]
     static extern bool QueryAccounting(SafeFileHandle job,int kind,out Accounting data,int size,nint returned);
+    [DllImport("kernel32",EntryPoint="QueryInformationJobObject",SetLastError=true)]
+    static extern bool QueryProcesses(SafeFileHandle job,int kind,byte[] data,int size,nint returned);
     [DllImport("kernel32",SetLastError=true)] static extern bool IsProcessInJob(SafeProcessHandle process,SafeFileHandle job,out bool inside);
     [DllImport("kernel32",SetLastError=true)] static extern bool TerminateJobObject(SafeFileHandle job,uint code);
     [DllImport("kernel32",SetLastError=true)] static extern uint ResumeThread(SafeFileHandle thread);

@@ -275,15 +275,15 @@ internal static class RevisionChecks
     {
         foreach(var reply in new[]{Limited(),new(TurnStatus.Unknown,null,null,"antigravity.no-result",[]),Success()})
         {
-            byte[] payload=Wire.Encode(reply),frame=Program.Frame(payload.Length,payload);
+            byte[] frame=SeatLaunchChecks.Reply(new([],reply));
             var undisturbed=new WorkerPipe(frame,false);
             undisturbed.Answer();
-            check(Same(await SeatBroker.ReplyAsync(undisturbed,TimeSpan.FromSeconds(20),default),reply) && undisturbed.Asked.Count==0,"worker reply: "+reply.Status+" is read without a stop");
+            check(Same(await SeatBroker.ReplyAsync(undisturbed,null,TimeSpan.FromSeconds(20),default),reply) && undisturbed.Asked.Count==0,"worker reply: "+reply.Status+" is read without a stop");
             foreach(bool gone in new[]{false,true})
             {
                 var pipe=new WorkerPipe(frame,gone);
                 using var stop=new CancellationTokenSource();
-                var waiting=SeatBroker.ReplyAsync(pipe,TimeSpan.FromSeconds(20),stop.Token);
+                var waiting=SeatBroker.ReplyAsync(pipe,null,TimeSpan.FromSeconds(20),stop.Token);
                 bool pending=!waiting.IsCompleted;
                 stop.Cancel();
                 TurnResult? read=null;
@@ -296,7 +296,7 @@ internal static class RevisionChecks
         bool lost=false;
         var silent=new WorkerPipe([],true);
         using var stopped=new CancellationTokenSource();
-        var nothing=SeatBroker.ReplyAsync(silent,TimeSpan.FromSeconds(20),stopped.Token);
+        var nothing=SeatBroker.ReplyAsync(silent,null,TimeSpan.FromSeconds(20),stopped.Token);
         stopped.Cancel();
         try{await nothing.WaitAsync(TimeSpan.FromSeconds(30));}
         catch(IOException){lost=true;}

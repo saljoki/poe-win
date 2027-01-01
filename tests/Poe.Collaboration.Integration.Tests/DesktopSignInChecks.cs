@@ -32,7 +32,7 @@ internal static partial class DesktopRoundtableChecks
             var now = DateTimeOffset.UtcNow;
             var pin = Fixture.Codex.Enrollment.Approved;
             var record = SeatUsageHoldFile.Open(Fixture.DirectoryPath, Key);
-            Client.Started = record.Recorder(Client);
+            Client.Started = record.Recorder(Client).Started;
             var seat = AttendedSeats.ForCheck(new(NativeFamily.Codex, pin.AgentId, pin.ProviderId, pin.ModelId,
                 @"C:\Programs\Stand-in\codex.exe", new(NativeFamily.Codex, "test", now.AddMinutes(-1), now.AddDays(1), true, ["chatgpt"])),
                 Key.AccountSid, record,

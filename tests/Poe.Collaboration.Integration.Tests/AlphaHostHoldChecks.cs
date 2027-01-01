@@ -221,7 +221,7 @@ internal static class AlphaHostHoldChecks
                 {
                     var record = SeatUsageHoldFile.Open(bench.Directory, seat.Key, bench.Clock);
                     var launch = Guid.NewGuid();
-                    var started = record.Recorder(bench.Processes);
+                    var (started, _) = record.Recorder(bench.Processes);
                     if (record.TryBegin(bench.LaunchOwner, launch) != SeatUsageAdmission.Admitted)
                         throw new InvalidOperationException("Fixture seat was not admitted.");
                     started(FixtureProcesses.Worker);
@@ -1068,7 +1068,7 @@ internal static class AlphaHostHoldChecks
                 seat.BeforeEnd = () =>
                 {
                     var writer = bench.OtherHost(CodexKey, bench.Clock);
-                    var started = recorded ? writer.Recorder(bench.Processes) : null;
+                    var started = recorded ? writer.Recorder(bench.Processes).Started : null;
                     writer.TryBegin(bench.LaunchOwner, late);
                     bench.Processes.Client(running: true);
                     started?.Invoke(FixtureProcesses.Worker);
@@ -1089,7 +1089,7 @@ internal static class AlphaHostHoldChecks
         File.Delete(Path.Combine(bench.Directory, CodexKey.Id + ".hold.json"));
         SeatUsageHoldFile.Initialize(bench.Directory, CodexKey);
         var lost = bench.OtherHost(CodexKey, bench.Clock);
-        var record = lost.Recorder(bench.Processes);
+        var (record, _) = lost.Recorder(bench.Processes);
         lost.TryBegin(bench.LaunchOwner, Guid.NewGuid());
         bench.Processes.Client(running: true);
         record(FixtureProcesses.Worker);
@@ -1277,7 +1277,7 @@ internal static class AlphaHostHoldChecks
         void Leave(TrackedSeat of, bool limited)
         {
             var record = bench.OtherHost(of.Key, bench.Clock);
-            var started = record.Recorder(bench.Processes);
+            var (started, _) = record.Recorder(bench.Processes);
             var (first, second) = (Guid.NewGuid(), Guid.NewGuid());
             if (record.TryBegin(bench.LaunchOwner, first) != SeatUsageAdmission.Admitted || record.TryBegin(bench.LaunchOwner, second) != SeatUsageAdmission.Admitted)
                 throw new InvalidOperationException("Fixture seat was not admitted.");

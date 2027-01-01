@@ -101,7 +101,7 @@ internal static class WindowsAttendedDrill
         using var identity = WindowsIdentity.GetCurrent();
         string sid = identity.User!.Value;
         var hold = SeatUsageHoldFile.Open(holds, SeatHoldKey.Create(NativeSeatProvider.Claude, sid));
-        var runner = new WindowsAttendedRunner(ordinaryTokenOnly: false, started: hold.Recorder(SeatLaunches.Probe));
+        var runner = new WindowsAttendedRunner(ordinaryTokenOnly: false, recorder: hold.Recorder(SeatLaunches.Probe));
         WindowsLaunchRecord.Begin(hold);
         var result = await runner.TurnAsync(Launch(AttendedLaunchKind.Turn, executable, digest, sid, "{}"u8.ToArray()), default);
         Console.WriteLine($"attended drill: the second host's turn ended by itself as {result.Status} ({result.DiagnosticCode ?? "ok"})");
@@ -329,13 +329,13 @@ internal static class WindowsAttendedDrill
             var hold = record.Open();
             var recorder = hold.Recorder(SeatLaunches.Probe);
             var noted = new List<(int Pid, bool First)>();
-            var recording = new WindowsAttendedRunner(ordinaryTokenOnly: false, started: pid =>
+            var recording = new WindowsAttendedRunner(ordinaryTokenOnly: false, recorder: recorder with { Started = pid =>
             {
-                recorder(pid);
+                recorder.Started(pid);
                 // A client that could run would have reported by then.
                 Thread.Sleep(TimeSpan.FromSeconds(1));
-                noted.Add(((int)pid, plant.Reports.Length == noted.Count && record.Processes?.Length == noted.Count + 1 && record.Names(pid, "claude.exe") && !record.Ended));
-            });
+                noted.Add(((int)pid, plant.Reports.Length == noted.Count && record.Names(pid, "claude.exe") && !record.Ended));
+            } });
             var result = await Seat(plant, sid, digest, agent, hold, recording).InvokeAsync(Turn(agent), default);
             Require(result.Status == TurnStatus.Success && noted.Count == 2 && noted.All(n => n.First) && plant.Reports.Select(r => r.Pid).SequenceEqual(noted.Select(n => n.Pid)),
                 "attended drill: the probe's and the turn's client each stood in the seat's record before it had done anything, and did not count as ended");
@@ -351,7 +351,7 @@ internal static class WindowsAttendedDrill
         using (var plant = new Plant(stage, fixture, "answer"))
         {
             int suspended = 0;
-            var refused = await new WindowsAttendedRunner(ordinaryTokenOnly: false, started: pid => { suspended = (int)pid; throw new InvalidDataException("synthetic record failure"); })
+            var refused = await new WindowsAttendedRunner(ordinaryTokenOnly: false, recorder: new(pid => { suspended = (int)pid; throw new InvalidDataException("synthetic record failure"); }, _ => { }))
                 .TurnAsync(Launch(AttendedLaunchKind.Turn, plant.Executable, digest, sid, input), default);
             Require(refused is { Status: TurnStatus.Denied, DiagnosticCode: "runtime.attestation_failed", Answer: null } && suspended != 0 && Exited(suspended) && plant.Reports.Length == 0,
                 "attended drill: a client that the record does not take is ended while it is still suspended, and the turn is refused");
@@ -376,8 +376,8 @@ internal static class WindowsAttendedDrill
                 using var client = Process.GetProcessById(seen.Pid);
                 using var descendant = Process.GetProcessById(seen.Child);
                 _ = client.SafeHandle; _ = descendant.SafeHandle; // Both stay the same processes, whatever becomes of their numbers.
-                Require(record.Processes?.Length == 1 && record.Names((uint)seen.Pid, "claude.exe") && !record.Ended && !client.HasExited,
-                    "attended drill: a second host's running client stands in the record, and its launch does not count as ended");
+                Require(await record.NamesAsync("claude.exe", seen.Pid, seen.Child) && !record.Ended && !client.HasExited,
+                    "attended drill: a second host's running client and its descendant stand in the record, and the launch does not count as ended");
                 host.Kill();
                 await host.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(8));
                 Require(await record.EndAsync(TimeSpan.FromSeconds(30)) && client.WaitForExit(5000) && descendant.WaitForExit(5000),
@@ -385,6 +385,51 @@ internal static class WindowsAttendedDrill
                 await WindowsLaunchRecord.RemoveAsync(() => Directory.Delete(seen.Cwd, true));
             }
             finally { if (!host.HasExited) host.Kill(entireProcessTree: true); }
+        }
+
+        // 6d. Windows cannot finish ending a descendant whose client has gone. The turn is Unknown, and the launch stays until the descendant has gone too.
+        using (var plant = new Plant(stage, fixture, "hold"))
+        using (var record = new WindowsLaunchRecord(NativeSeatProvider.Claude, sid))
+        {
+            using var cts = new CancellationTokenSource();
+            var hold = record.Open();
+            var steps = new List<SeatCleanup>();
+            var recorder = hold.Recorder(SeatLaunches.Probe);
+            Process? client = null;
+            // The record refuses the client's processes while the client runs. So only the last look, after the stop, can bring the descendant in.
+            var recording = new WindowsAttendedRunner(ordinaryTokenOnly: false, steps.Add, recorder with { Joined = pids =>
+            {
+                if (client is not { HasExited: true }) throw new IOException("synthetic record failure");
+                recorder.Joined(pids);
+            } });
+            WindowsLaunchRecord.Begin(hold);
+            var running = recording.TurnAsync(Launch(AttendedLaunchKind.Turn, plant.Executable, digest, sid, input), cts.Token);
+            var watch = Stopwatch.StartNew();
+            Report? seen = null;
+            while (seen is null && watch.Elapsed < TimeSpan.FromSeconds(60) && !running.IsCompleted)
+            {
+                await Task.Delay(100);
+                seen = plant.Reports.FirstOrDefault(r => r.Child != 0);
+            }
+            if (seen is null) throw new InvalidDataException("attended drill: the client never reported its descendant");
+            using var descendant = Process.GetProcessById(seen.Child);
+            _ = descendant.SafeHandle;
+            using var leader = Process.GetProcessById(seen.Pid);
+            _ = leader.SafeHandle;
+            client = leader;
+            bool refused = !record.Names((uint)seen.Child, "claude.exe");
+            using (var stuck = await StuckProcess.HoldAsync(seen.Child))
+            {
+                cts.Cancel();
+                var result = await running.WaitAsync(TimeSpan.FromSeconds(60));
+                Require(result is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.cleanup_unverified", Answer: null } && stuck.Stuck && Exited(seen.Pid) &&
+                    steps.FirstOrDefault()?.Step == "wait for the job's last process",
+                    $"attended drill: a descendant that Windows cannot finish ending leaves the turn {result.Status} ({result.DiagnosticCode ?? "ok"}); reported: {string.Join("; ", steps.Select(s => $"{s.Step}, Win32 {s.Code}"))}");
+                Require(refused && record.Names((uint)seen.Child, "claude.exe") && !record.Ended && !await record.EndAsync(TimeSpan.FromSeconds(1)),
+                    "attended drill: the last look brought that descendant into the record, and its launch cannot be ended although the client has gone");
+            }
+            Require(descendant.WaitForExit(5000) && await record.EndAsync(TimeSpan.FromSeconds(30)), "attended drill: once the descendant has gone the launch can be ended");
+            if (Directory.Exists(seen.Cwd)) await WindowsLaunchRecord.RemoveAsync(() => Directory.Delete(seen.Cwd, true));
         }
 
         // 7. The production platform reads the machine without starting anything.

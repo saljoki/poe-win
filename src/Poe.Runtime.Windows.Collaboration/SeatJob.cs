@@ -37,7 +37,7 @@ internal static partial class SeatJob
     // changes nothing about it. unproven is for the boundary drill.
     internal static async Task<TurnResult> RunAsync(WindowsSeat seat,string prompt,CancellationToken cancel,Action<SeatMetrics>? measured=null,
         Action<ManagedPolicyFinding>? policyRefused=null,bool fixture=true,Action<IReadOnlyList<SeatProcess>>? seatBusy=null,SeatTurnRecord? record=null,
-        SeatTools? tools=null,Action<SeatCleanup>? unproven=null)
+        SeatTools? tools=null,Action<SeatCleanup>? unproven=null,Action<IReadOnlyCollection<uint>>? joined=null)
     {
         if(record!=null)
         {
@@ -50,14 +50,14 @@ internal static partial class SeatJob
                 record.BusyImages=others.Select(p=>p.Name).ToList();
                 record.Stop("seat_busy",others.Count==0?"the process list could not be read":string.Join(", ",record.BusyImages));busy?.Invoke(others);};
         }
-        var result=await RunCoreAsync(seat,prompt,cancel,measured,policyRefused,fixture,seatBusy,record,tools,unproven);
+        var result=await RunCoreAsync(seat,prompt,cancel,measured,policyRefused,fixture,seatBusy,record,tools,unproven,joined);
         if(record!=null)record.Result=result;
         return result;
     }
 
     static async Task<TurnResult> RunCoreAsync(WindowsSeat seat,string prompt,CancellationToken cancel,Action<SeatMetrics>? measured,
         Action<ManagedPolicyFinding>? policyRefused,bool fixture,Action<IReadOnlyList<SeatProcess>>? seatBusy,SeatTurnRecord? record,SeatTools? tools,
-        Action<SeatCleanup>? unproven)
+        Action<SeatCleanup>? unproven,Action<IReadOnlyCollection<uint>>? joined)
     {
         if(cancel.IsCancellationRequested){record?.Stop("cancelled","cancelled before the turn started");return Cancelled();}
         if(!Environment.Is64BitProcess)return Refuse();
@@ -112,7 +112,7 @@ internal static partial class SeatJob
                 var environment=string.Join('\0',values.OrderBy(pair=>pair.Key,StringComparer.OrdinalIgnoreCase)
                     .Select(pair=>pair.Key+"="+pair.Value))+"\0\0";
                 stage="job";
-                return await RunInJobAsync(seat,arguments,scratch,environment,prompt,cancel,measured,record,tools?.Mounted,unproven);
+                return await RunInJobAsync(seat,arguments,scratch,environment,prompt,cancel,measured,record,tools?.Mounted,unproven,joined);
             });
         }
         catch(OperationCanceledException) when(cancel.IsCancellationRequested){record?.Stop("cancelled","cancelled at "+stage);result=Cancelled();}
@@ -154,7 +154,8 @@ internal static partial class SeatJob
     }
 
     static async Task<TurnResult> RunInJobAsync(WindowsSeat seat,IReadOnlyList<string> arguments,string scratch,string environment,string prompt,
-        CancellationToken cancel,Action<SeatMetrics>? measured,SeatTurnRecord? record,MountedTools? mounted,Action<SeatCleanup>? unproven)
+        CancellationToken cancel,Action<SeatMetrics>? measured,SeatTurnRecord? record,MountedTools? mounted,Action<SeatCleanup>? unproven,
+        Action<IReadOnlyCollection<uint>>? joined)
     {
         using var job=CreateJobObjectW(0,0);
         Require(!job.IsInvalid,"create seat job");
@@ -169,6 +170,7 @@ internal static partial class SeatJob
         if(record!=null){record.ClientCreated=true;record.Output=new NativeOutput();}
         using var process=child.Process;
         using var thread=child.Thread;
+        var watch=new SeatJobWatch(()=>Processes(job),joined);
         var exit=new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         Task? writing=null;
         Task<TurnResult>? capture=null;
@@ -188,7 +190,7 @@ internal static partial class SeatJob
                 try {await input.WriteAsync(Encoding.UTF8.GetBytes(prompt));}
                 finally {input.Dispose();}
             });
-            if(await SeatEnding.ExitAsync(()=>ExitCode(process),cancel) is {} code)
+            if(await SeatEnding.ExitAsync(()=>{watch.Look();return ExitCode(process);},cancel) is {} code)
             {
                 if(record!=null)record.ExitCode=code;
                 exit.TrySetResult(code);exited=true;
@@ -200,7 +202,7 @@ internal static partial class SeatJob
         finally
         {
             // Terminate even on normal leader exit. A descendant can still own a pipe endpoint.
-            clean=await StopTreeAsync(job,measured,unproven);
+            clean=await StopTreeAsync(job,watch,measured,unproven);
             exit.TrySetResult(1);
         }
         if(capture!=null && writing!=null)
@@ -232,9 +234,19 @@ internal static partial class SeatJob
         return unchecked((int)code);
     }
 
-    static async Task<bool> StopTreeAsync(SafeFileHandle job,Action<SeatMetrics>? measured,Action<SeatCleanup>? unproven)
+    // The processes that Windows counts in the job and its child jobs. One that is ending is counted until it has gone.
+    static IReadOnlyCollection<uint> Processes(SafeFileHandle job)
     {
-        bool Unproven(string step,int code){unproven?.Invoke(new(step,code));return false;}
+        const int Kind=3,Ids=8; // JobObjectBasicProcessIdList: two DWORD counts, then ULONG_PTR numbers.
+        var data=new byte[Ids+SeatReply.MaxProcesses*sizeof(ulong)];
+        Require(QueryProcesses(job,Kind,data,data.Length,0),"list the job's processes");
+        return [..Enumerable.Range(0,BitConverter.ToInt32(data,4)).Select(i=>(uint)BitConverter.ToUInt64(data,Ids+i*sizeof(ulong))).Where(pid=>pid!=0)];
+    }
+
+    // watch has the last word about a tree that could not be proven to have ended: what is left of it is then on record.
+    static async Task<bool> StopTreeAsync(SafeFileHandle job,SeatJobWatch? watch,Action<SeatMetrics>? measured,Action<SeatCleanup>? unproven)
+    {
+        bool Unproven(string step,int code){watch?.Look();unproven?.Invoke(new(step,code));return false;}
         if(!TerminateJobObject(job,1))return Unproven("end the job",Marshal.GetLastPInvokeError());
         var timer=Stopwatch.StartNew();
         while(timer.Elapsed<TimeSpan.FromSeconds(5))

@@ -97,7 +97,7 @@ sealed class Fixture : INativeSeat
         Client Open(out SeatUsageHoldFile record)
         {
             record = SeatUsageHoldFile.Open(records, key);
-            return new(approved, mode, parent, record.Recorder(processes));
+            return new(approved, mode, parent, record.Recorder(processes).Started);
         }
         // What an earlier run can leave in the record alone: a launch whose client still runs, or a limit that a turn met too late.
         if (claude && mode is "unended" or "limited-late")

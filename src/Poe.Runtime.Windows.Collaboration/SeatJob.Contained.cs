@@ -88,7 +88,7 @@ internal static partial class SeatJob
         {
             stopped=true;
             // Terminate even after a normal exit: a descendant can still hold a pipe or the scratch.
-            return await StopTreeAsync(job,measured,unproven);
+            return await StopTreeAsync(job,null,measured,unproven); // No contained launch is recorded: none is ever confirmed as ended.
         }
         // A look that fails leaves the exit unknown. The tree is ended with the conversation or at the deadline.
         int? Exited()=>WaitForSingleObject(process,0)==0 && GetExitCodeProcess(process,out uint code)?unchecked((int)code):null;

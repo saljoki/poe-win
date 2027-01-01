@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.ComponentModel;
 using System.Text;
 using System.Text.Json;
@@ -57,6 +58,9 @@ internal static class SeatLaunchChecks
         return record.RootElement.TryGetProperty("Processes", out var processes) ? processes.Deserialize<SeatLaunchProcess[]>() : null;
     }
 
+    // What a worker sends back, as it travels.
+    internal static byte[] Reply(SeatReply reply) { byte[] payload = Wire.Encode(reply); return Program.Frame(payload.Length, payload); }
+
     static string Time(int minute) => $"2026-12-12T10:{minute:00}:00+00:00";
     static string Process(uint pid, string name = Image) => $$"""{"Pid":{{pid}},"Name":"{{name}}"}""";
 
@@ -79,8 +83,11 @@ internal static class SeatLaunchChecks
         Malformed(check);
         Lists(check);
         Recorder(check);
+        Joining(check);
+        Watch(check);
         Decision(check);
         Ending(check);
+        Replies(check);
         await Broker(check);
         await LostWorker(check);
         await Composition(check);
@@ -91,7 +98,7 @@ internal static class SeatLaunchChecks
         var rig = new Rig();
         check(rig.Text == Record(), "launch record: a new record is what the earlier build wrote");
         var store = rig.Open();
-        var started = store.Recorder(rig.Processes.Start(Worker).Start(Worker + 1, "a \u00e4.exe"));
+        var (started, _) = store.Recorder(rig.Processes.Start(Worker).Start(Worker + 1, "a \u00e4.exe"));
         check(rig.Text == Record(), "launch record: taking the recorder writes nothing");
         var first = rig.Begin(store);
         check(rig.Text == Record(pending: rig.Pending(first), processes: ""), "launch record: a launch that records its processes begins with an empty list");
@@ -150,6 +157,8 @@ internal static class SeatLaunchChecks
             ("a path for a name", Record(pending: pending, processes: Process(Worker, @"C:\\PoeWin.exe"))),
             ("a path with slashes for a name", Record(pending: pending, processes: Process(Worker, "C:/PoeWin.exe"))),
             ("an unknown member in a process", Record(pending: pending, processes: """{"Pid":4321,"Name":"PoeWin.exe","Created":1}""")),
+            ("an empty list of older programs", Record(pending: pending, processes: """{"Pid":4321,"Name":"PoeWin.exe","Before":[]}""")),
+            ("a negative older program", Record(pending: pending, processes: """{"Pid":4321,"Name":"PoeWin.exe","Before":[-1]}""")),
             ("more processes than are kept", Record(pending: pending, processes: Many(SeatLaunches.MaxProcesses + 1))) })
         {
             rig.Text = text;
@@ -170,7 +179,7 @@ internal static class SeatLaunchChecks
             var launch = rig.Begin(plain);
             check(rig.Text == Record(pending: rig.Pending(launch)), "launch list: a launch path that does not record leaves the record of the earlier build");
             var recording = rig.Open();
-            var started = recording.Recorder(rig.Processes.Start(Worker));
+            var (started, _) = recording.Recorder(rig.Processes.Start(Worker));
             var second = rig.Begin(recording);
             check(rig.Recorded is null && Throws<InvalidDataException>(() => started(Worker)), "launch list: a recording launch beside one without a list gets none, and its process is refused");
             plain.End(launch, false);
@@ -182,7 +191,7 @@ internal static class SeatLaunchChecks
         {
             var rig = new Rig();
             var recording = rig.Open();
-            var started = recording.Recorder(rig.Processes.Start(Worker).Start(Worker + 1));
+            var (started, _) = recording.Recorder(rig.Processes.Start(Worker).Start(Worker + 1));
             Guid first = rig.Begin(recording);
             started(Worker);
             Guid second = rig.Begin(recording);
@@ -203,20 +212,20 @@ internal static class SeatLaunchChecks
 
     static void Recorder(Action<bool, string> check)
     {
-        void Refuses<T>(Rig rig, Action<uint> started, string name) where T : Exception
+        void Refuses<T>(Rig rig, Action<uint> started, string name, uint pid = Worker) where T : Exception
         {
             string before = rig.Text;
-            check(Throws<T>(() => started(Worker)) && rig.Text == before, "launch recorder: " + name + " is refused and the record stays as it was");
+            check(Throws<T>(() => started(pid)) && rig.Text == before, "launch recorder: " + name + " is refused and the record stays as it was");
         }
         check(Throws<ArgumentNullException>(() => new Rig().Open().Recorder(null!)), "launch recorder: a process list is required");
         {
             var rig = new Rig();
             var store = rig.Open();
-            var started = store.Recorder(rig.Processes.Start(Worker));
+            var (started, _) = store.Recorder(rig.Processes.Start(Worker));
             Refuses<InvalidDataException>(rig, started, "a process without a pending launch");
             // The same seat account, in another host or another part of this one.
             var beside = rig.Open();
-            var other = beside.Recorder(rig.Processes);
+            var (other, _) = beside.Recorder(rig.Processes);
             var launch = rig.Begin(beside);
             Refuses<InvalidDataException>(rig, started, "a process for a launch that somebody else began");
             other(Worker);
@@ -227,7 +236,7 @@ internal static class SeatLaunchChecks
         {
             var rig = new Rig();
             var store = rig.Open();
-            var started = store.Recorder(rig.Processes);
+            var (started, _) = store.Recorder(rig.Processes);
             var launch = rig.Begin(store);
             Refuses<InvalidDataException>(rig, started, "a process that the process list does not show");
             rig.Processes.Start(Worker, "");
@@ -236,15 +245,48 @@ internal static class SeatLaunchChecks
             rig.Processes.Start(Worker).Fault = new Win32Exception(5);
             Refuses<Win32Exception>(rig, started, "a process while the process list cannot be read");
             rig.Processes.Fault = null;
-            for (int i = 0; i < SeatLaunches.MaxProcesses; i++) started(Worker);
-            Refuses<InvalidDataException>(rig, started, "one process more than the record keeps");
-            check(rig.Open().Read().Pending.Single().Launch == launch, "launch recorder: a full list is still read");
+            const uint Last = Worker + SeatLaunches.MaxProcesses;
+            started(Worker);
+            for (uint pid = Worker + 1; pid < Last; pid++) { rig.Processes.Start(pid); started(pid); }
+            string full = rig.Text;
+            started(Worker);
+            check(rig.Recorded!.Length == SeatLaunches.MaxProcesses && rig.Text == full && rig.Open().Read().Pending.Single().Launch == launch,
+                "launch recorder: a full list is still read, and a process that it has already takes no room");
+            rig.Processes.Start(Last);
+            Refuses<InvalidDataException>(rig, started, "one process more than the record keeps", Last);
+            rig.Processes.Stop(Worker + 1);
+            started(Last);
+            check(rig.Recorded!.Length == SeatLaunches.MaxProcesses && rig.Recorded.All(p => p.Pid != Worker + 1) && rig.Recorded[^1].Pid == Last,
+                "launch recorder: in a full list a process that has ended makes room for the next");
+        }
+        {
+            // A client names its own programs. Each character of these names takes six bytes in the record, which is read up to 64 KB.
+            var rig = new Rig();
+            var store = rig.Open();
+            var (started, joined) = store.Recorder(rig.Processes.Start(Worker));
+            var launch = rig.Begin(store);
+            started(Worker);
+            string Long(uint pid) => new string('\u00e4', SeatLaunches.MaxNameLength - 5) + pid % 100000;
+            uint next = Worker, refused = 0;
+            while (refused == 0 && next < Worker + SeatLaunches.MaxProcesses)
+            {
+                rig.Processes.Start(++next, Long(next), Worker);
+                string before = rig.Text;
+                if (Throws<InvalidDataException>(() => joined([next])) && rig.Text == before) refused = next;
+            }
+            check(refused != 0 && rig.Recorded!.Length == next - Worker && rig.Open().Read().Pending.Single().Launch == launch,
+                "launch recorder: names that would make the record too long to be read again are refused, and it stays readable");
+            rig.Processes.Stop(Worker + 1);
+            joined([next]);
+            check(rig.Recorded is [.., { } last] && last.Pid == next && rig.Recorded.All(p => p.Pid != Worker + 1), "launch recorder: there too a process that has ended makes room");
+            store.End(launch, false);
+            check(rig.Text == Record(), "launch recorder: and the launch still ends in the record");
         }
         {
             // A later host has taken the launch as ended. Whoever began it can start nothing under it any more, nor undo a launch of that host.
             var rig = new Rig();
             var store = rig.Open();
-            var started = store.Recorder(rig.Processes.Start(Worker));
+            var (started, _) = store.Recorder(rig.Processes.Start(Worker));
             var launch = rig.Begin(store);
             var later = rig.Open();
             later.Recorder(rig.Processes);
@@ -255,6 +297,136 @@ internal static class SeatLaunchChecks
             store.End(launch, false);
             check(rig.Text == Record(pending: rig.Pending(next), processes: ""), "launch recorder: a late end of the ended launch leaves the later host's launch alone");
         }
+    }
+
+    // The processes of the client's job, which join the launch while it runs (#253, Codex's review). Worker + 1 is the client, 2 and 3 are below it.
+    static void Joining(Action<bool, string> check)
+    {
+        {
+            var rig = new Rig();
+            var store = rig.Open();
+            var (started, joined) = store.Recorder(rig.Processes.Start(Worker));
+            var launch = rig.Begin(store);
+            var earlier = new HashSet<Guid> { launch };
+            started(Worker);
+            rig.Processes.Start(Worker + 1, "claude.exe", Worker).Start(Worker + 2, "cmd.exe", Worker + 1);
+            joined([Worker + 1, Worker + 2, Worker + 3]);
+            string both = rig.Text;
+            check(rig.Recorded!.SequenceEqual([new(Worker, Image), new(Worker + 1, "claude.exe"), new(Worker + 2, "cmd.exe")]),
+                "launch joined: the record takes the client's processes beside the worker, and none that has ended by then");
+            joined([Worker + 2, Worker + 1]);
+            check(rig.Text == both, "launch joined: what the record has already is not written again");
+            rig.Processes.Stop(Worker);
+            rig.Processes.Stop(Worker + 1);
+            check(!rig.Open().LaunchesEnded(earlier, rig.Processes) && !rig.Open().EndLaunches(earlier, rig.Processes) && rig.Text == both,
+                "launch joined: a process below the client keeps the launch after the worker and the client have both gone");
+            rig.Processes.Start(Worker + 3, "git.exe", Worker + 2).Stop(Worker + 2);
+            check(!rig.Open().EndLaunches(earlier, rig.Processes) && rig.Text == both, "launch joined: so does a child of that process which appeared too late for the record");
+            rig.Processes.Stop(Worker + 3);
+            check(rig.Open().EndLaunches(earlier, rig.Processes) && rig.Text == Record(), "launch joined: once all of them have gone the launch is ended");
+        }
+        {
+            // Windows reuses numbers, and a program keeps the number of whoever started it after that one has gone.
+            const uint Old = Worker + 100;
+            var rig = new Rig();
+            var store = rig.Open();
+            rig.Processes.Start(Old, "explorer.exe", Worker).Start(Old + 1, "updater.exe", Worker + 1).Start(Old + 2, "updater.exe", Worker + 1);
+            var (started, joined) = store.Recorder(rig.Processes.Start(Worker));
+            var launch = rig.Begin(store);
+            var earlier = new HashSet<Guid> { launch };
+            started(Worker);
+            rig.Processes.Start(Worker + 1, "claude.exe", Worker).Start(Worker + 2, "cmd.exe", Worker + 1);
+            joined([Worker + 1, Worker + 2]);
+            check(rig.Recorded is [{ Before: [Old] }, { Before: [Old + 1, Old + 2] }, { Before: null }], "launch joined: the record notes the older programs under the same parent's number, and not the client's own");
+            string noted = rig.Text;
+            joined([Worker + 2, Worker + 1]);
+            check(rig.Text == noted, "launch joined: processes that are on record already change nothing");
+            rig.Processes.Start(Worker + 3, "git.exe", Worker + 1);
+            foreach (uint pid in new[] { Worker, Worker + 1, Worker + 2 }) rig.Processes.Stop(pid);
+            check(!rig.Open().EndLaunches(earlier, rig.Processes), "launch joined: a later child of the client still keeps the launch");
+            rig.Processes.Stop(Worker + 3);
+            check(rig.Open().EndLaunches(earlier, rig.Processes) && rig.Text == Record(), "launch joined: the older programs do not");
+        }
+        {
+            // The client starts a helper between the look at its job and the look at the process list, and the worker is lost before the next one.
+            var rig = new Rig();
+            var store = rig.Open();
+            var (started, joined) = store.Recorder(rig.Processes.Start(Worker));
+            var earlier = new HashSet<Guid> { rig.Begin(store) };
+            started(Worker);
+            rig.Processes.Start(Worker + 1, "claude.exe", Worker).Start(Worker + 2, "cmd.exe", Worker + 1);
+            joined([Worker + 1]);
+            foreach (uint pid in new[] { Worker, Worker + 1 }) rig.Processes.Stop(pid);
+            check(rig.Recorded is [_, { Pid: Worker + 1, Before: null }] && !rig.Open().EndLaunches(earlier, rig.Processes),
+                "launch joined: a helper that the job's list did not have yet is not taken for an older program");
+        }
+        {
+            var rig = new Rig();
+            var store = rig.Open();
+            var (started, joined) = store.Recorder(rig.Processes.Start(Worker).Start(Worker + 1, "cmd.exe"));
+            void Refuses<T>(string name) where T : Exception
+            {
+                string before = rig.Text;
+                check(Throws<T>(() => joined([Worker + 1])) && rig.Text == before, "launch joined: " + name + " is refused and the record stays as it was");
+            }
+            Refuses<InvalidDataException>("a process without a pending launch");
+            var beside = rig.Open();
+            beside.Recorder(rig.Processes);
+            var other = rig.Begin(beside);
+            Refuses<InvalidDataException>("a process for a launch that somebody else began");
+            beside.End(other, false);
+            rig.Begin(store);
+            started(Worker);
+            rig.Processes.Fault = new Win32Exception(5);
+            Refuses<Win32Exception>("a process while the process list cannot be read");
+            rig.Processes.Fault = null;
+            rig.Processes.Stop(Worker + 1);
+            rig.Processes.Start(Worker + 1, "");
+            Refuses<InvalidDataException>("a process without a usable name");
+            rig.Processes.Stop(Worker + 1);
+            rig.Processes.Start(Worker + 1, "cmd.exe");
+            joined([Worker + 1]);
+            rig.Processes.Stop(Worker + 1);
+            rig.Processes.Start(Worker + 1, "git.exe");
+            joined([Worker + 1]);
+            check(rig.Recorded!.SequenceEqual([new(Worker, Image), new(Worker + 1, "cmd.exe"), new(Worker + 1, "git.exe")]), "launch joined: a number that comes back as another program is kept under both names");
+        }
+    }
+
+    // When a job's processes are told. Nothing here may disturb the turn whose loop looks.
+    static void Watch(Action<bool, string> check)
+    {
+        uint[] job = [];
+        Exception? fault = null, refusal = null;
+        int lists = 0;
+        var told = new List<string>();
+        IReadOnlyCollection<uint> List() { lists++; return fault is null ? job : throw fault; }
+        void Joined(IReadOnlyCollection<uint> pids) { told.Add(string.Join(' ', pids)); if (refusal is not null) throw refusal; }
+        var watch = new SeatJobWatch(List, Joined);
+        void Looks(string name, uint[] now, string? expected)
+        {
+            (job, lists) = (now, 0);
+            told.Clear();
+            bool threw = Throws<Exception>(watch.Look);
+            check(!threw && lists == 1 && told.SequenceEqual(expected is null ? [] : [expected]), "launch watch: " + name);
+        }
+        Looks("the client is told first", [1], "1");
+        Looks("a new process is told with all the others", [1, 2], "1 2");
+        Looks("the same processes are told once", [2, 1], null);
+        Looks("a process that leaves is no news", [2], null);
+        Looks("a number that comes back is told again", [1, 2], "1 2");
+        refusal = new IOException("synthetic");
+        Looks("a refusal does not disturb the turn", [1, 2, 3], "1 2 3");
+        refusal = null;
+        Looks("what was refused is told with the next look", [1, 2, 3], "1 2 3");
+        fault = new Win32Exception(234);
+        Looks("a job that cannot be listed does not disturb the turn", [1, 2, 3, 4], null);
+        fault = null;
+        Looks("and is listed again with the next look", [1, 2, 3, 4], "1 2 3 4");
+        Looks("an empty job is no news", [], null);
+        lists = 0;
+        new SeatJobWatch(List, null).Look();
+        check(lists == 0, "launch watch: without a record nothing is listed");
     }
 
     static void Decision(Action<bool, string> check)
@@ -282,7 +454,7 @@ internal static class SeatLaunchChecks
         {
             var rig = new Rig();
             var store = rig.Open();
-            var recorder = store.Recorder(rig.Processes);
+            var (recorder, _) = store.Recorder(rig.Processes);
             var earlier = new HashSet<Guid> { rig.Begin(store), Guid.NewGuid() };
             foreach (uint pid in started) { rig.Processes.Start(pid); recorder(pid); }
             now(rig.Processes);
@@ -302,7 +474,7 @@ internal static class SeatLaunchChecks
         {
             var rig = new Rig();
             var store = rig.Open();
-            var recorder = store.Recorder(rig.Processes.Start(Worker));
+            var (recorder, _) = store.Recorder(rig.Processes.Start(Worker));
             var earlier = new HashSet<Guid> { rig.Begin(store) };
             recorder(Worker);
             rig.Processes.Stop(Worker);
@@ -345,7 +517,7 @@ internal static class SeatLaunchChecks
         rig.At(2);
         SeatUsageHoldFile.ClearWithoutUnendedLaunches(rig.Dir, rig.Key, new(rig.Key, rig.Clock.Now.AddMinutes(-1), false, rig.Clock.Now), rig.Clock);
         var store = rig.Open();
-        var started = store.Recorder(rig.Processes.Start(Worker));
+        var (started, _) = store.Recorder(rig.Processes.Start(Worker));
         rig.At(3);
         Guid lost = rig.Begin(store), limited = rig.Begin(store);
         started(Worker);
@@ -372,6 +544,23 @@ internal static class SeatLaunchChecks
         }
     }
 
+    // A worker that says nothing more until it is asked to, and is then gone.
+    sealed class SilentPipe(byte[] first, byte[] rest) : MemoryStream
+    {
+        readonly TaskCompletionSource go = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int at;
+        internal void Go() => go.TrySetResult();
+        public override async ValueTask<int> ReadAsync(Memory<byte> bytes, CancellationToken cancel = default)
+        {
+            byte[] all = [.. first, .. rest];
+            if (at >= first.Length) await go.Task.WaitAsync(cancel);
+            int count = Math.Min(bytes.Length, (at < first.Length ? first.Length : all.Length) - at);
+            all.AsMemory(at, count).CopyTo(bytes);
+            at += count;
+            return count;
+        }
+    }
+
     // A seat whose turns go through the broker's own exchange. Only the two ends of the pipe are stand-ins.
     sealed class SeatRig
     {
@@ -381,6 +570,8 @@ internal static class SeatLaunchChecks
         public uint? Authenticated = Worker;
         public Action? Before;
         public Action<uint>? Failure;
+        // Runs before the record takes what the worker reports.
+        public Action<IReadOnlyCollection<uint>>? Reported;
         public byte[] Answer = [];
         public WorkerPipe? Pipe;
         public int Exchanges;
@@ -389,13 +580,13 @@ internal static class SeatLaunchChecks
         public INativeSeat Build()
         {
             var hold = Rig.Open();
-            var recorder = hold.Recorder(Rig.Processes);
+            var (started, joined) = hold.Recorder(Rig.Processes);
             return NativeSeats.ForCheck(Activation, (turn, ct) =>
             {
                 Exchanges++;
                 Pipe = new WorkerPipe(Answer, () => { Steps.Add("sent"); AtArrival = Rig.Recorded; });
                 return SeatBroker.ExchangeAsync(() => { Steps.Add("authenticated"); Before?.Invoke(); return Task.FromResult(Authenticated); }, Pipe, turn, null,
-                    pid => { (Failure ?? recorder)(pid); Steps.Add("recorded"); }, ct);
+                    new(pid => { (Failure ?? started)(pid); Steps.Add("recorded"); }, pids => { Reported?.Invoke(pids); joined(pids); }), ct);
             }, hold);
         }
 
@@ -404,7 +595,9 @@ internal static class SeatLaunchChecks
 
     static async Task Broker(Action<bool, string> check)
     {
-        byte[] success = Wire.Encode(new TurnResult(TurnStatus.Success, "ok", null, null, [])), answer = Program.Frame(success.Length, success);
+        var ok = new TurnResult(TurnStatus.Success, "ok", null, null, []);
+        var unverified = new TurnResult(TurnStatus.Unknown, null, null, "runtime.cleanup_unverified", []);
+        byte[] answer = Reply(new([], ok));
         {
             var seat = new SeatRig { Answer = answer };
             seat.Rig.Processes.Start(Worker);
@@ -444,25 +637,102 @@ internal static class SeatLaunchChecks
             var r = await seat.Build().InvokeAsync(seat.Turn(), stop.Token);
             check(r.Status == TurnStatus.Cancelled && seat.Pipe!.Sent.Length == 0 && seat.Rig.Text == Record(), "launch broker: a turn that is stopped while its worker is recorded is cancelled, and nothing is sent");
         }
+        // What the worker reports of its client's job, and what a record that refuses it changes.
+        foreach (int refusals in new[] { 0, 1, 2, 3 })
+        {
+            var seat = new SeatRig { Answer = [.. Reply(new([Worker + 1], null)), .. Reply(new([Worker + 1, Worker + 2], null)), .. Reply(new([], unverified))] };
+            seat.Rig.Processes.Start(Worker).Start(Worker + 1, "claude.exe", Worker).Start(Worker + 2, "cmd.exe", Worker + 1);
+            var reports = new List<int>();
+            seat.Reported = pids => { reports.Add(pids.Count); if (reports.Count <= refusals) throw new IOException("synthetic"); };
+            var r = await seat.Build().InvokeAsync(seat.Turn(), default);
+            int kept = refusals == 3 ? 1 : 3;
+            check(r is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.cleanup_unverified" } && seat.Rig.Recorded!.Select(p => p.Pid).SequenceEqual(new[] { Worker, Worker + 1, Worker + 2 }.Take(kept)) &&
+                reports.SequenceEqual(refusals switch { 0 => [1, 2], 1 => [1, 2], _ => [1, 2, 2] }),
+                $"launch broker: the processes a worker reports are on record before its answer counts, also when the record refused {refusals} of 3 times{(kept == 1 ? "; then only the worker is" : "")}");
+        }
+        {
+            // The worker breaks off right after a report that the record refused.
+            var seat = new SeatRig { Answer = Reply(new([Worker + 1, Worker + 2], null)) };
+            seat.Rig.Processes.Start(Worker).Start(Worker + 1, "claude.exe", Worker).Start(Worker + 2, "cmd.exe", Worker + 1);
+            int reports = 0;
+            seat.Reported = _ => { if (++reports == 1) throw new IOException("synthetic"); };
+            var r = await seat.Build().InvokeAsync(seat.Turn(), default);
+            check(r.Status == TurnStatus.Unknown && reports == 2 && seat.Rig.Recorded!.Select(p => p.Pid).SequenceEqual([Worker, Worker + 1, Worker + 2]),
+                "launch broker: a refused report is tried once more when the worker has gone");
+        }
+        {
+            // The worker reports once and then says nothing. The turn goes on only when the refused report has been tried again by itself.
+            using var pipe = new SilentPipe(Reply(new([Worker + 1], null)), answer);
+            var told = new List<string>();
+            var waiting = SeatBroker.ReplyAsync(pipe, new(_ => { }, pids =>
+            {
+                told.Add(string.Join(' ', pids));
+                if (told.Count < 3) throw new IOException("synthetic");
+                pipe.Go();
+            }), TimeSpan.FromSeconds(20), default);
+            bool ended = await Task.WhenAny(waiting, Task.Delay(TimeSpan.FromSeconds(30))) == waiting;
+            check(ended && (await waiting).Status == TurnStatus.Success && told.SequenceEqual(Enumerable.Repeat($"{Worker + 1}", 3)),
+                "launch broker: a refused report is tried again while the worker is silent, and no more once the record has it");
+        }
+        {
+            var seat = new SeatRig { Answer = [.. Reply(new([Worker + 1], null)), .. answer], Reported = _ => throw new UnauthorizedAccessException("synthetic") };
+            seat.Rig.Processes.Start(Worker).Start(Worker + 1, "claude.exe", Worker);
+            var r = await seat.Build().InvokeAsync(seat.Turn(), default);
+            check(r is { Status: TurnStatus.Success, Answer: "ok" } && seat.Rig.Text == Record(), "launch broker: a record that refuses a reported process does not cost the turn its answer");
+        }
+        foreach (var (name, said) in new (string, string)[] {
+            ("neither processes nor a result", """{"processes":[],"result":null}"""),
+            ("process number 0", """{"processes":[0],"result":null}"""),
+            ("no list", """{"result":null}"""),
+            ("a bare result", """{"status":"success","answer":"ok","usage":null,"diagnosticCode":null,"disagreements":[],"reply":null}""") })
+        {
+            byte[] payload = Encoding.UTF8.GetBytes("{\"schemaVersion\":1,\"data\":" + said + "}");
+            var seat = new SeatRig { Answer = [.. Program.Frame(payload.Length, payload), .. answer] };
+            seat.Rig.Processes.Start(Worker);
+            var r = await seat.Build().InvokeAsync(seat.Turn(), default);
+            check(r is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.cleanup_unverified", Answer: null } && seat.Rig.Recorded is [{ Pid: Worker }],
+                "launch broker: a worker that says " + name + " leaves the turn Unknown and its launch pending");
+        }
+    }
+
+    static void Replies(Action<bool, string> check)
+    {
+        var result = new TurnResult(TurnStatus.Cancelled, null, null, "runtime.cancelled", []);
+        static bool Valid(SeatReply reply)
+        {
+            try { return Wire.Decode<SeatReply>(Wire.Encode(reply)) is var read && read.Processes.SequenceEqual(reply.Processes) && read.Result?.Status == reply.Result?.Status; }
+            catch (ContractException) { return false; }
+        }
+        static ImmutableArray<uint> Many(int count) => [.. Enumerable.Range(1, count).Select(i => (uint)i)];
+        foreach (var (name, reply, valid) in new (string, SeatReply, bool)[] {
+            ("processes alone", new([1, uint.MaxValue], null), true), ("a result alone", new([], result), true), ("as many processes as a job may have", new(Many(SeatReply.MaxProcesses), null), true),
+            ("nothing", new([], null), false), ("both", new([1], result), false), ("process 0", new([1, 0], null), false), ("too many processes", new(Many(SeatReply.MaxProcesses + 1), null), false),
+            ("no list", new(default, result), false), ("an invalid result", new([], result with { Answer = "x" }), false) })
+            check(Valid(reply) == valid, "launch reply: " + name + " is " + (valid ? "read back" : "refused"));
+        check(Throws<ArgumentOutOfRangeException>(() => new SeatLimits(Processes: SeatReply.MaxProcesses).Validate()), "launch reply: it has room for more processes than SeatLimits admits");
     }
 
     // The whole way of a turn whose worker is lost: Unknown, held after a restart, and free again only once the worker has gone.
     static async Task LostWorker(Action<bool, string> check)
     {
-        var seat = new SeatRig();
-        seat.Rig.Processes.Start(Worker);
+        var seat = new SeatRig { Answer = Reply(new([Worker + 1, Worker + 2], null)) };
+        seat.Rig.Processes.Start(Worker).Start(Worker + 1, "claude.exe", Worker).Start(Worker + 2, "cmd.exe", Worker + 1);
         var r = await seat.Build().InvokeAsync(seat.Turn(), default);
-        check(r is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.cleanup_unverified", Answer: null } && seat.Rig.Recorded is [{ Pid: Worker, Name: Image }],
-            "launch lost: a worker that breaks off after the turn was sent leaves it Unknown, and its launch pending with its process");
+        check(r is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.cleanup_unverified", Answer: null } && seat.Rig.Recorded is [{ Pid: Worker, Name: Image }, { Name: "claude.exe" }, { Name: "cmd.exe" }],
+            "launch lost: a worker that breaks off after the turn was sent leaves it Unknown, and its launch pending with its process and its client's");
         var restarted = seat.Build();
         var earlier = seat.Rig.Open().Read().Pending.Select(p => p.Launch).ToHashSet();
         check(earlier.Count == 1 && (await restarted.StatusAsync(default)).Code == NativeSeats.UnendedCode && !seat.Rig.Open().EndLaunches(earlier, seat.Rig.Processes) &&
             (await restarted.InvokeAsync(seat.Turn(), default)).DiagnosticCode == NativeSeats.UnendedCode && seat.Exchanges == 1,
             "launch lost: a restarted host starts nothing while the worker still runs");
         seat.Rig.Processes.Stop(Worker);
+        seat.Rig.Processes.Stop(Worker + 1);
+        check(!seat.Rig.Open().EndLaunches(earlier, seat.Rig.Processes) && (await restarted.StatusAsync(default)).Code == NativeSeats.UnendedCode,
+            "launch lost: nor once the worker and the client have gone, while a process below them is left");
+        seat.Rig.Processes.Stop(Worker + 2);
         check((await restarted.StatusAsync(default)).Code == NativeSeats.UnendedCode && seat.Rig.Open().EndLaunches(earlier, seat.Rig.Processes) && seat.Rig.Text == Record() &&
             (await restarted.StatusAsync(default)).Availability == NativeSeatAvailability.Ready && seat.Exchanges == 1,
-            "launch lost: the worker's end alone frees nothing; once the launch is ended in the record the seat is Ready, and nothing was sent again");
+            "launch lost: the end of its processes alone frees nothing; once the launch is ended in the record the seat is Ready, and nothing was sent again");
     }
 
     // Which seats take the recorder. AttendedSeats.Create runs on Windows only, where the attended drill looks at it.
@@ -479,16 +749,17 @@ internal static class SeatLaunchChecks
         {
             // Without this a client could run while the record shows that the launch has started nothing.
             var rig = new Rig();
-            rig.Processes.Start(Worker);
+            rig.Processes.Start(Worker).Start(Worker + 1, "claude.exe", Worker);
             SeatLaunchProcess[]? given = null;
-            var seat = NativeSeats.Activated(activation, rig.Open(), null, rig.Processes, (_, _, _, started, _) =>
+            var seat = NativeSeats.Activated(activation, rig.Open(), null, rig.Processes, (_, _, _, recorder, _) =>
             {
-                started?.Invoke(Worker);
+                recorder?.Started(Worker);
+                recorder?.Joined([Worker + 1]);
                 given = rig.Recorded;
                 return Task.FromResult(new TurnResult(TurnStatus.Success, "ok", null, null, []));
             });
             var r = await seat.InvokeAsync(NativeSeatChecks.Turn(activation.Seat.AgentId), default);
-            check(r.Status == TurnStatus.Success && given is [{ Pid: Worker, Name: Image }], "launch composition: the production seat hands its recorder to the Windows request of a turn");
+            check(r.Status == TurnStatus.Success && given is [{ Pid: Worker, Name: Image }, { Pid: Worker + 1, Name: "claude.exe" }], "launch composition: the production seat hands its recorder to the Windows request of a turn");
         }
         foreach (var (name, begin) in new (string, Func<ISeatUsageHold, Guid, Guid, bool>)[] {
             ("Grok", (hold, owner, launch) => new NativeSeats.GrokHoldView(hold).TryBegin(owner, launch) == Poe.Providers.Grok.GrokUsageAdmission.Admitted),

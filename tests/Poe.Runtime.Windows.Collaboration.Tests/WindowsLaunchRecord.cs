@@ -27,7 +27,20 @@ internal sealed class WindowsLaunchRecord : IDisposable
 
     internal SeatUsageHoldFile Open() => SeatUsageHoldFile.Open(Folder, key);
     internal SeatLaunchProcess[]? Processes => SeatLaunchChecks.Recorded(Folder, key);
-    internal bool Names(uint pid, string image) => Processes is [.., var last] && last.Pid == pid && last.Name.Equals(image, StringComparison.OrdinalIgnoreCase);
+    internal bool Names(uint pid, string image) => Processes?.Any(p => p.Pid == pid && p.Name.Equals(image, StringComparison.OrdinalIgnoreCase)) == true;
+
+    // The record follows the job by a moment. False if it does not name them all within the bound.
+    internal async Task<bool> NamesAsync(string image, params int[] pids)
+    {
+        for (var watch = Stopwatch.StartNew(); ;)
+        {
+            try { if (pids.All(pid => Names((uint)pid, image))) return true; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } // It is being written.
+            if (watch.Elapsed >= TimeSpan.FromSeconds(10)) return false;
+            await Task.Delay(50);
+        }
+    }
+
     HashSet<Guid> Pending => [.. Open().Read().Pending.Select(p => p.Launch)];
 
     // Whether a host that opened now would take the pending launch as ended.

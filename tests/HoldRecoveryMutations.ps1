@@ -25,6 +25,7 @@ $desktop = 'src/PoeWin/DesktopRoundtable.cs'
 $a02 = 'src/Poe.Runtime.Windows.Collaboration/SeatUsageHoldFile.cs'
 $launches = 'src/Poe.Runtime.Windows.Collaboration/SeatLaunches.cs'
 $launcher = 'src/Poe.Runtime.Windows.Collaboration/WindowsTurnLauncher.cs'
+$broker = 'src/Poe.Runtime.Windows.Collaboration/SeatBroker.cs'
 $contract = 'src/Poe.Collaboration.Engine/Peer/AlphaHolds.cs'
 function M($name, $file, $from, $to, $suites, $occurrence = 1, $count = 1) {
     [pscustomobject]@{ Name = $name; File = $file; From = $from; To = $to; Suites = $suites; Occurrence = $occurrence; Count = $count; At = -1 }
@@ -125,7 +126,7 @@ $mutations = @(
     # Seat runtime (A02): the route's clearance refuses any unended launch under the lock of its write
     M 'A02 erases a launch it was not asked to review' $a02 'if (!reviewed && r.Pending.Length != 0)' 'if (!reviewed && r.Pending.Length < 0)' @($R, $I)
     # Seat runtime: the worker of every turn is recorded before it has the turn
-    M 'production seat does not hand over its recorder' $launcher 'ForActivatedSeat(activation,clock,started,request)' 'ForActivatedSeat(activation,clock,null,request)' @($R)
+    M 'production seat does not hand over its recorder' $launcher 'ForActivatedSeat(activation,clock,recorder,request)' 'ForActivatedSeat(activation,clock,null,request)' @($R)
     # Seat runtime: what counts as an ended client, decided again under the lock that removes the launches
     M 'A02 ends a launch begun after the host opened' $a02 'r.Pending.All(p => earlier.Contains(p.Launch)) && r.Processes' 'r.Processes' @($R, $I)
     M 'A02 ends launches without the check' $a02 'if (!Ended(r, earlier, probe)) return false;' '' @($R, $I)
@@ -135,10 +136,24 @@ $mutations = @(
     M 'ended launches take the usage hold with them' $a02 'Write(r with { Pending = [], Processes = null });' 'Write(r with { Pending = [], Processes = null, Held = false, HeldUtc = null });' @($R, $I)
     M 'empty process list trusted' $launches 'running.Count != 0 && !running.Any' '!running.Any' @($R, $I)
     M 'failed process list trusted' $launches 'when (error is not OutOfMemoryException) { return false; }' 'when (error is not OutOfMemoryException) { return true; }' @($R, $I)
-    M 'client left behind by its worker not seen' $launches 'q.Pid == p.ParentPid && !running.Any(r => r.Pid == q.Pid)' 'false' @($R)
-    M 'child of another program taken for the client' $launches 'q.Pid == p.ParentPid && !running.Any(r => r.Pid == q.Pid)' 'q.Pid == p.ParentPid' @($R)
+    M 'client left behind by its worker not seen' $launches 'q.Pid == p.ParentPid && q.Before?.Contains(p.Pid) != true && !running.Any(r => r.Pid == q.Pid)' 'false' @($R)
+    M 'child of another program taken for the client' $launches 'q.Before?.Contains(p.Pid) != true && !running.Any(r => r.Pid == q.Pid)' 'q.Before?.Contains(p.Pid) != true' @($R)
+    M 'an older program under the same number taken for a child' $launches 'q.Before?.Contains(p.Pid) != true && ' '' @($R)
+    M 'a new helper of the client taken for an older program' $launches 'p.ParentPid == parent && earlier.Contains(p)' 'p.ParentPid == parent && !pids.Contains(p.Pid)' @($R)
     M 'process name not compared' $launches 'q.Pid == p.Pid && string.Equals(q.Name, p.Name, StringComparison.OrdinalIgnoreCase)' 'q.Pid == p.Pid' @($R, $I)
     M 'this host taken for the client under its number' $launches 'p.Pid != Environment.ProcessId' 'p.Pid != 0' @($R)
+    M 'a process of the job not told' $launches 'if (!told.IsSupersetOf(now)) joined(now);' '' @($R)
+    M 'a number that comes back to the job not told' $launches 'told = [.. now];' 'told.UnionWith(now);' @($R)
+    M 'a failed look ends the turn' $launches 'when (error is not OutOfMemoryException) { }' 'when (error is OutOfMemoryException) { }' @($R)
+    M 'reported processes not recorded' $broker 'try { recorder?.Joined(processes); processes=[]; }' 'try { processes=[]; }' @($R)
+    M 'a refused report forgotten' $broker 'try { recorder?.Joined(processes); processes=[]; }' 'try { var once=processes; processes=[]; recorder?.Joined(once); }' @($R)
+    M 'a refused report waits for the next one' $broker 'await Task.WhenAny(next,Task.Delay(RecordAgain,CancellationToken.None))!=next)Record();' 'false)Record();' @($R)
+    M 'a refused report lost with its worker' $broker 'finally { Record(); }' 'finally { }' @($R)
+    M 'a refused report costs the turn its answer' $broker 'catch(Exception e) when(e is not OutOfMemoryException) { }' 'catch(OutOfMemoryException) { }' @($R)
+    M 'processes recorded for a launch that another host began' $a02 '!r.Pending.Any(p => begun.Contains(p.Launch)) || r.Processes' 'r.Processes' @($R)
+    M 'a started process that is not listed accepted' $a02 'if (started && added.Length == 0) throw' 'if (false) throw' @($R)
+    M 'a full record refuses every further process' $a02 'if (!Fits(next)) next = r with { Processes = [.. next.Processes.Where(p => SeatLaunches.Shows(running, p))] };' '' @($R)
+    M 'a record written that cannot be read again' $a02 'if (!Fits(record)) throw new InvalidDataException("The usage hold record has no room.");' '' @($R)
     # Route (A01): only inside the operator-certificate group, with its Origin check
     M 'route outside the operator filter' $routes 'MapAccountHolds(group, host);' 'MapAccountHolds(endpoints.MapGroup(Prefix), host);' @($I)
     M 'sign-in answer accepted for Unknown' $routes 'reason != AlphaHoldReason.AuthRequired && input.SignInConfirmed is not null' 'reason == AlphaHoldReason.UsageLimited && input.SignInConfirmed is not null' @($I)

@@ -45,7 +45,7 @@ public static class AttendedSeats
         using var identity = WindowsIdentity.GetCurrent();
         string sid = identity.User?.Value ?? throw new InvalidOperationException("The operator account has no SID.");
         return Build(options, sid, usageHold, approval, credentialScreen, new WindowsAttendedPlatform(),
-            new WindowsAttendedRunner(started: (usageHold as SeatUsageHoldFile)?.Recorder(SeatLaunches.Probe)),
+            new WindowsAttendedRunner(recorder: (usageHold as SeatUsageHoldFile)?.Recorder(SeatLaunches.Probe)),
             AttendedQualification.Production, clock, AttendedQualification.ApprovalWait);
     }
 

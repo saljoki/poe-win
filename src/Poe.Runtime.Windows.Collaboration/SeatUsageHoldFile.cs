@@ -134,23 +134,27 @@ public sealed class SeatUsageHoldFile : ISeatUsageHold
         });
     }
 
-    // For the launch path of this seat: writes a process it has started, before that process can run a client. Any failure,
-    // also of a launch that the record no longer has, is thrown, and the caller then ends the launch instead.
-    internal Action<uint> Recorder(ISeatProcessProbe probe)
+    // For the launch path of this seat: writes the processes of its launch. Any failure, also of a launch that the record no longer
+    // has, is thrown. When the list is full, those that have ended make room.
+    internal SeatLaunchRecorder Recorder(ISeatProcessProbe probe)
     {
         ArgumentNullException.ThrowIfNull(probe);
         recording = true;
-        return pid =>
-        {
-            var process = SeatLaunches.Observe(probe, pid);
-            Locked(() => {
-                var r = ReadRecord();
-                if (!r.Pending.Any(p => begun.Contains(p.Launch)) || r.Processes is not { Length: < SeatLaunches.MaxProcesses } processes)
-                    throw new InvalidDataException("No pending launch takes a process.");
-                Write(r with { Processes = [.. processes, process] });
-                return 0;
-            });
-        };
+        IReadOnlyList<SeatProcess> earlier = [];
+        void Keep(IReadOnlyCollection<uint> pids, bool started) => Locked(() => {
+            var r = ReadRecord();
+            if (!r.Pending.Any(p => begun.Contains(p.Launch)) || r.Processes is not { } kept) throw new InvalidDataException("No pending launch takes a process.");
+            var running = probe.List();
+            if (started) earlier = running;
+            var added = SeatLaunches.Observe(running, pids, earlier);
+            // Without a name it could never be confirmed as ended.
+            if (started && added.Length == 0) throw new InvalidDataException("A started process is not in the process list.");
+            var next = r with { Processes = [.. kept, .. added.Where(a => !kept.Any(k => k.Pid == a.Pid && k.Name == a.Name))] };
+            if (!Fits(next)) next = r with { Processes = [.. next.Processes.Where(p => SeatLaunches.Shows(running, p))] };
+            if (!next.Processes.SequenceEqual(kept)) Write(next);
+            return 0;
+        });
+        return new(pid => Keep([pid], started: true), pids => Keep(pids, started: false));
     }
 
     // True when no launch is pending, or when every pending one was pending before (earlier: read when the host took its store's
@@ -234,8 +238,12 @@ public sealed class SeatUsageHoldFile : ISeatUsageHold
         return 0;
     });
 
+    static bool Fits(Record record) => record.Processes is not { Length: > SeatLaunches.MaxProcesses } && Encode(record).Length <= MaxBytes;
+
+    // A record that ReadRecord would refuse never takes the place of one that it reads.
     void Write(Record record, bool first = false)
     {
+        if (!Fits(record)) throw new InvalidDataException("The usage hold record has no room.");
         string temporary = path + ".tmp";
         using (var file = new FileStream(temporary, first ? FileMode.CreateNew : FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
         {
