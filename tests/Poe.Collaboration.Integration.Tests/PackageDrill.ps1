@@ -211,7 +211,7 @@ try {
         if ($process.HasExited) { throw "Packaged synthetic host exited with $($process.ExitCode)." }
         try {
             $workspace = $http.GetStringAsync("https://127.0.0.1:$port/api/v1/collaboration/workspace").GetAwaiter().GetResult() | ConvertFrom-Json
-        } catch [Net.Http.HttpRequestException] { Start-Sleep -Milliseconds 200 }
+        } catch [Net.Http.HttpRequestException], [Threading.Tasks.TaskCanceledException] { Start-Sleep -Milliseconds 200 }
     } until ($workspace -or [DateTime]::UtcNow -ge $until)
     if (!$workspace) { throw 'Packaged synthetic workspace did not start.' }
     $view = $workspace.data
