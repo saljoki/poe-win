@@ -83,14 +83,14 @@ internal static class SeatBroker
 
     [SupportedOSPlatform("windows")]
     internal static Task<TurnResult> RequestAsync(WindowsSeat seat,TurnRequest request,SeatTools? tools,
-        string brokerImage,Func<string,CancellationToken,Task> activate,CancellationToken ct,Action<uint>? started=null)=>
-        RequestAsync(seat.AccountSid,request,tools,brokerImage,activate,ct,started);
+        string brokerImage,Func<string,CancellationToken,Task> activate,Action<uint>? started,CancellationToken ct)=>
+        RequestAsync(seat.AccountSid,request,tools,brokerImage,activate,started,ct);
 
     // started is given the authenticated worker's process before anything is sent to it, so before it can start a client. The
-    // worker alone holds the client's kill-on-close job: when the worker is gone, Windows has ended the client.
+    // worker alone holds the client's kill-on-close job: when the worker goes, Windows ends the client.
     [SupportedOSPlatform("windows")]
     internal static async Task<TurnResult> RequestAsync(string accountSid,TurnRequest request,SeatTools? tools,
-        string brokerImage,Func<string,CancellationToken,Task> activate,CancellationToken ct,Action<uint>? started=null)
+        string brokerImage,Func<string,CancellationToken,Task> activate,Action<uint>? started,CancellationToken ct)
     {
         if((tools!=null)!=request.AllowedCapabilities.Contains(Capability.ReadOnlyTools))throw new ArgumentException("The room tools go with a request that allows them",nameof(tools));
         using var host=WindowsIdentity.GetCurrent();

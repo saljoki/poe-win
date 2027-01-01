@@ -120,7 +120,7 @@ Assert-SessionFixture ($selection.Count -eq 3 -and $selection.op -ceq 'enroll' -
 Complete-PoeRoundtableRequest
 Assert-SessionFixture (!$controls.PreviewSession.IsEnabled -and $controls.SessionStatus.Text -like '*No sign-in*') 'Recording a path implied readiness.'
 
-$heldNote = 'Held: a turn ended without a confirmed result, so Poe will not send it again. Cancel any paused review that uses this reviewer.'
+$heldNote = "Held: Poe could not confirm how this reviewer's last turn ended, and will not send it again. Cancel any paused review that uses this reviewer."
 Stage-SessionReply status ([pscustomobject]@{ ok = $true; history = @(); agents = @(
     New-SessionFixtureAgent claude 'Claude Code' -Ready $false -Held $true -Note $heldNote
     New-SessionFixtureAgent codex Codex
@@ -157,7 +157,8 @@ foreach ($case in @(
     Complete-PoeRoundtableRequest
     $rows = $controls.EnrollmentOptions.Children
     Assert-SessionFixture ($controls.Participants.Children.Count -eq 2 -and $rows.Count -eq 1 -and $controls.EnrollmentOptions.IsEnabled -and
-        $rows[0].Children[0].Content -ceq $case.Button -and $rows[0].Children[1].Text -clike $case.Label) "A hold was shown without its $($case.Op) button."
+        $rows[0].Children[0].Content -ceq $case.Button -and $rows[0].Children[1].Text -clike $case.Label -and
+        "Claude · $([Windows.Automation.AutomationProperties]::GetHelpText($rows[0].Children[0]))" -ceq $rows[0].Children[1].Text) "A hold was shown without its $($case.Op) button."
     Stage-SessionReply $case.Op ([pscustomobject]@{ ok = $false; error = 'The request was refused.' })
     Click-SessionFixture $rows[0].Children[0]
     Complete-PoeRoundtableRequest
@@ -313,6 +314,18 @@ Stage-SessionReply cancel (New-SessionFixtureRoom Cancelled 6 @() @($assessment)
 Click-SessionFixture $controls.CancelSession
 Complete-PoeRoundtableRequest
 Assert-SessionFixture (!$roundtable.Active -and $controls.SessionStatus.Text -eq 'Cancelled') 'Cancel left dispatch armed.'
+
+# The stopped review left a reviewer on hold. New review shows that and the release at once.
+Stage-SessionReply status ([pscustomobject]@{ ok = $true; history = @(); agents = @(
+    New-SessionFixtureAgent claude Claude -Ready $false -Held $true -Note 'Held: a turn stopped at a usage limit.' -Release ([pscustomobject]@{
+        op = 'releaseUsage'; id = $heldRoom; version = 8 })
+    New-SessionFixtureAgent codex Codex
+) })
+Click-SessionFixture $controls.NewSession
+Assert-SessionFixture ($sessionFixture.Requests[-1].op -ceq 'status' -and !$controls.PreviewSession.IsEnabled) 'New review did not ask for the reviewers again.'
+Complete-PoeRoundtableRequest
+Assert-SessionFixture ($null -eq $roundtable.Room -and $controls.SessionSetup.Visibility -eq 'Visible' -and !$controls.Participants.Children[0].IsEnabled -and
+    $controls.EnrollmentOptions.Children.Count -eq 1 -and $controls.EnrollmentOptions.IsEnabled) 'New review offered a held reviewer or hid its release.'
 
 $history = @([pscustomobject]@{ id = 'saved-room'; title = 'Saved review'; state = 'Paused' })
 Stage-SessionReply status ([pscustomobject]@{ ok = $true; agents = @(); history = $history })

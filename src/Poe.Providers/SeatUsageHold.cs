@@ -22,4 +22,5 @@ public enum SeatUsageAdmission { Admitted, Held, ForeignLaunch }
 
 public readonly record struct SeatPendingLaunch(Guid Launch, Guid Owner);
 
-public sealed record SeatUsageHoldState(bool Held, IReadOnlyCollection<SeatPendingLaunch> Pending);
+/// <summary>HeldUtc is when the usage hold was noted, for a store that keeps it.</summary>
+public sealed record SeatUsageHoldState(bool Held, IReadOnlyCollection<SeatPendingLaunch> Pending, DateTimeOffset? HeldUtc = null);

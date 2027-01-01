@@ -185,6 +185,8 @@ function Add-PoeHoldRelease {
     # The host releases only the hold shown here, for this reviewer.
     $confirm.Tag = @{ op = [string]$hold.op; agents = @([string]$Agent.id); id = [string]$hold.id; version = [long]$hold.version }
     $confirm.Content = $button
+    # The click acts at once, so a screen reader says with the button what it does.
+    [Windows.Automation.AutomationProperties]::SetHelpText($confirm, $explanation)
     $confirm.Margin = [Windows.Thickness]::new(14,0,0,0)
     [Windows.Controls.DockPanel]::SetDock($confirm, 'Right')
     $confirm.add_Click({ Send-PoeRoundtableRequest $this.Tag 'Releasing the hold…' })
@@ -517,7 +519,8 @@ $controls.NewSession.add_Click({
     $roundtable.Status = ''
     $controls.SessionMessages.ItemsSource = $null
     $controls.SteerText.Clear()
-    Update-PoeRoundtable
+    # The last review can have left a reviewer on hold, with a release that the setup must show.
+    Send-PoeRoundtableRequest @{ op = 'status' } 'Checking availability…'
 })
 $controls.RefreshParticipants.add_Click({ Send-PoeRoundtableRequest @{ op = 'status' } 'Checking availability…' })
 $controls.RefreshHistory.add_Click({ Send-PoeRoundtableRequest @{ op = 'status' } })

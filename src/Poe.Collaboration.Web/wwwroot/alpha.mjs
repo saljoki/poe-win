@@ -65,8 +65,12 @@ export const STUCK_REASONS = new Set(['peer.turnUnknown', 'engine.recoveredUnkno
 // Settlements that say something about the seats themselves: the seats stay unselectable in this session even if
 // the catalog still reports them available.
 export const SEAT_HOLD_REASONS = new Set(['peer.usageLimited', 'peer.authRequired']);
-// Settlements that leave a hold on the seat's account. Such a room links to the list on which the owner releases it.
-export const ACCOUNT_HOLD_REASONS = new Set([...SEAT_HOLD_REASONS, 'peer.turnUnknown', 'engine.recoveredUnknown']);
+// Settlements that leave a hold on the seat's account.
+const ACCOUNT_HOLD_REASONS = new Set([...SEAT_HOLD_REASONS, 'peer.turnUnknown', 'engine.recoveredUnknown']);
+// An open room that a hold on an account keeps back: it stopped on one, or the catalog lists one of its agents as held. It links to
+// the list on which the owner releases the hold.
+export const isOnHold = (room, agents) => !CLOSED.includes(room.state) && (room.state === 'paused' && ACCOUNT_HOLD_REASONS.has(room.reason) ||
+  room.participants.some(p => agents.some(a => key(a.id) === key(p.agentId) && a.quota === 'held')));
 // A paused room whose time ran out. The host takes a note for it, but no turn can follow.
 export const isExpired = room => room.state === 'paused' && !room.allowedActions.includes('resume') && room.deadlineUtc !== null &&
   Date.parse(room.deadlineUtc) <= Date.now();
@@ -373,7 +377,7 @@ export function releaseRequest(account, hold, { resetLocal = '', confirmed = fal
     if (!confirmed) return { error: 'Confirm that you checked the provider\'s plan page.' };
     fields.limitResetObservedUtc = reset.toISOString();
   } else if (hold.reason === 'unknown') {
-    if (!confirmed) return { error: 'Confirm that you accept an unknown result for this turn.' };
+    if (!confirmed) return { error: inSeat(hold) ? 'Confirm that you want to release the account.' : 'Confirm that you accept an unknown result for this turn.' };
   } else {
     if (!confirmed) return { error: 'Confirm that the seat account signed in again and the host was restarted.' };
     fields.signInConfirmed = true;
@@ -383,19 +387,20 @@ export function releaseRequest(account, hold, { resetLocal = '', confirmed = fal
 
 export const SEAT_TEXT = { ready: 'Ready', authRequired: 'Needs sign-in', usageHeld: 'On a usage hold', denied: 'Refused by policy',
   unavailable: 'Status unavailable', unknown: 'Outcome unknown' };
-export const USAGE_HOLD_TEXT = { held: 'seat record held', clear: 'seat record clear', unended: 'seat record has a launch without an end',
+export const USAGE_HOLD_TEXT = { held: 'seat record held', clear: 'seat record clear', unended: 'seat record shows a turn that started, with no end recorded yet',
   unreadable: 'seat record cannot be read' };
 export const HOLD_REASON_TEXT = { usageLimited: 'Usage limit', authRequired: 'Sign-in failure', unknown: 'Unknown outcome' };
 // The same as a name in a sentence: "Release the usage hold on …".
 export const HOLD_TEXT = { usageLimited: 'usage hold', authRequired: 'sign-in hold', unknown: 'unknown-outcome hold' };
 export const BLOCKED_TEXT = {
-  'hold.unknown': 'An unknown outcome keeps this account held, and it cannot be released here: an earlier build recorded it, no room did, or there is another hold beside it. The room recovery guide says more.',
-  'hold.legacy': 'An earlier build recorded a hold for this account. It is not released here; it needs the owner\'s incident process.',
-  'hold.multiple': 'This account has more than one current hold, so none of them is released here. It needs the owner\'s incident process.',
+  'hold.unknown': 'An unknown outcome keeps this account held, and this version of Poe cannot release it: an earlier build recorded it, no room did, or there is another hold beside it. Other accounts are not affected. See the room recovery guide.',
+  'hold.legacy': 'An earlier build recorded a hold for this account. This version of Poe cannot release it. Other accounts are not affected. See the room recovery guide.',
+  'hold.multiple': 'This account has more than one current hold, and this version of Poe cannot release them. Other accounts are not affected. See the room recovery guide.',
+  'seat.qualification_required': 'This version of Poe does not use real agents yet, so it does not release their accounts.',
   'hold.clock_behind': 'This computer\'s clock shows an earlier time than when the hold began. Correct the clock, then look here again.',
-  'seat.client_unconfirmed': 'Poe has not confirmed yet that the agent\'s program has stopped, so the hold stays. Restart Poe, then look here again. If that does not help, restart Windows: choose Restart, because Shut down may not end every program.',
+  'seat.client_unconfirmed': 'Poe has not confirmed yet that the agent\'s program has stopped, so the hold stays. Stop the host with Ctrl+C in its window, start it again, then look here. If that does not help, stop the host and restart Windows: choose Restart, because Shut down may not end every program. If this note is still here after that, this version of Poe cannot release the hold.',
   'seat.usage_hold_unreadable': 'The host cannot read the seat record. The hold stays until it can.',
-  'seat.unknown': 'A seat on this account reports an unknown outcome, so the hold stays. Restart Poe, then look here again.',
+  'seat.unknown': 'A seat on this account reports an unknown outcome, so the hold stays. Stop the host with Ctrl+C in its window, start it again, then look here.',
   'seat.unavailable': 'The host cannot read the status of a seat on this account. The hold stays until it can.',
   'seat.not_ready': 'A seat on this account is not Ready. Sign the seat account in again and restart the host first.'
 };
@@ -444,7 +449,7 @@ export const REASON_TEXT = {
   'engine.checkFailed': 'one of the host\'s own checks failed',
   'engine.invalidOutcome': 'its answer did not have a form that the host accepts',
   stuck: 'A turn did not settle successfully, so this room can only be cancelled.',
-  unknownHeld: 'Held after a turn with an unknown outcome, until the owner releases the account.',
+  unknownHeld: 'Held after a turn with an unknown outcome.',
   seatHeld: 'A recent room paused on this seat with a usage limit or sign-in problem. It is offered again once the host lists the owner\'s release of that hold.'
 };
 export const KIND_TEXT = { assessment: 'First view', peerRequest: 'Question', peerReply: 'Reply', synthesis: 'Answer', steer: 'Note' };

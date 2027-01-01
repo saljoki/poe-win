@@ -505,7 +505,7 @@ internal static class WindowsSeatDrill
         Task<TurnResult> execution;
         if(seat.Contained is {} contained)
             execution=ContainedDrill.Adapter(contained,ContainedTurnLauncher.ForBoundaryDrill(contained,
-                (turn,ct)=>SeatBroker.RequestAsync(contained.AccountSid,turn,null,broker,Activate,ct))).InvokeAsync(request,stop.Token);
+                (turn,ct)=>SeatBroker.RequestAsync(contained.AccountSid,turn,null,broker,Activate,null,ct))).InvokeAsync(request,stop.Token);
         else
         {
             var native=seat.Native!;
@@ -518,7 +518,7 @@ internal static class WindowsSeatDrill
                 recordedFirst=worker?.Id==(int)pid && record.Processes?.Length==1 && record.Names(pid,BrokerImage) && !record.Ended &&
                     !SeatLaunches.Probe.List().Any(p=>p.ParentPid==pid && p.Name.Equals(FixtureImage,StringComparison.OrdinalIgnoreCase));
             }
-            var launcher=WindowsTurnLauncher.ForBoundaryDrill(native,(turn,given,ct)=>SeatBroker.RequestAsync(native,turn,given,broker,Activate,ct,Started));
+            var launcher=WindowsTurnLauncher.ForBoundaryDrill(native,(turn,given,ct)=>SeatBroker.RequestAsync(native,turn,given,broker,Activate,Started,ct));
             if(tools!=null)launcher=launcher.WithRoomTools(tools.Open);
             execution=launcher.LaunchAsync(new AgentRegistration(native.AgentId,native.ProviderId,native.ModelId,capabilities,
                 "fixture."+native.FamilyName,true,Entitlement.Permitted),request,stop.Token);

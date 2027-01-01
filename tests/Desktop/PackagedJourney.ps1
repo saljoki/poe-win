@@ -234,7 +234,7 @@ try {
         $history.room.messages[-1].text -ceq $done.messages[-1].text -and
         $history.room.messages[0].text.Contains('limit.cs:1')) 'outcome reopens after restart without providers'
     Stop-SessionFixture
-    $lostNote = 'Held: a turn ended without a confirmed result, so Poe will not send it again.'
+    $lostNote = "Held: Poe could not confirm how this reviewer's last turn ended, and will not send it again."
     $nextNote = 'Cancel any paused review that uses this reviewer. Local Git review stays available.'
     foreach ($mode in 'auth','quota','unknown') {
         $client = Start-SessionFixture $mode $root.CreateSubdirectory($mode).FullName

@@ -22,13 +22,14 @@ internal static partial class DesktopRoundtableChecks
         // The stand-in for Windows' process list, and where a launch writes its client, as AttendedSeats.Create gives it to the real runner.
         internal readonly List<SeatProcess> Running = [new(4, 0, "System", null)];
         internal Action<uint>? Started;
-        internal SeatProcess Last = new(4700, 4, "codex.exe", null);
+        // Numbers that this process cannot have: Linux stays below them, and those of Windows are multiples of 4.
+        internal SeatProcess Last = new(4_194_301, 4, "codex.exe", null);
 
         public IReadOnlyList<SeatProcess> List() => [.. Running];
 
         SeatProcess Start()
         {
-            Last = Last with { Pid = Last.Pid + 1 };
+            Last = Last with { Pid = Last.Pid + 4 };
             Running.Add(Last);
             Started?.Invoke(Last.Pid);
             return Last;

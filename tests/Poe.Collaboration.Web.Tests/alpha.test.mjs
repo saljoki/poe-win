@@ -4,8 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApiError } from '../../src/Poe.Collaboration.Web/wwwroot/api.mjs';
 import {
-  ACCOUNT_HOLD_REASONS, AlphaAttempts, AlphaFeed, BLOCKED_TEXT, HOLDS_PATH, PROVIDER_TEXT, REASON_TEXT, RELEASE_ERROR_TEXT, RELEASE_PATH, SEAT_HOLD_REASONS, actionsOf, alphaPrefix, alphaRequest, alphaRoomPath,
-  canSelect, commandPath, fixed, inSeat, parseAccount, parseAccountHolds, parseMessage, parseReleaseReceipt, parseRoom, parseRoomList, parseStatus, releaseRequest,
+  AlphaAttempts, AlphaFeed, BLOCKED_TEXT, HOLDS_PATH, PROVIDER_TEXT, REASON_TEXT, RELEASE_ERROR_TEXT, RELEASE_PATH, SEAT_HOLD_REASONS, actionsOf, alphaPrefix, alphaRequest, alphaRoomPath,
+  canSelect, commandPath, fixed, inSeat, isOnHold, parseAccount, parseAccountHolds, parseMessage, parseReleaseReceipt, parseRoom, parseRoomList, parseStatus, releaseRequest,
   releasedRooms, stateText, titleFrom
 } from '../../src/Poe.Collaboration.Web/wwwroot/alpha.mjs';
 import { AGENTS, SIDS, alphaPath, alphaService, nativeCatalog, newStore, seatAccount, syntheticCatalog } from './alpha-fake.mjs';
@@ -371,10 +371,22 @@ test('account holds: an Unknown hold, and what only the seat\'s own record holds
     [leftover, { ...seatHold('unknown', 'hold.unknown'), releasable: true }]]) invalid(() => list(seat, ...holds));
   assert.deepEqual([seatHold('unknown'), seatHold('unknown', 'seat.client_unconfirmed'), seatHold('usageLimited'), seatHold('unknown', 'hold.unknown'), unknown()].map(inSeat),
     [true, true, true, false, false]);
-  // A room that stopped with a hold links to the list. An Unknown stop marks no other seat of its room.
-  for (const reason of ['peer.usageLimited', 'peer.authRequired', 'peer.turnUnknown', 'engine.recoveredUnknown']) assert.ok(ACCOUNT_HOLD_REASONS.has(reason), reason);
+  // An Unknown stop marks no other seat of its room.
   assert.deepEqual([...SEAT_HOLD_REASONS], ['peer.usageLimited', 'peer.authRequired']);
-  assert.ok(!ACCOUNT_HOLD_REASONS.has('peer.turnFailed') && !ACCOUNT_HOLD_REASONS.has('peer.timedOut'));
+});
+
+test('a room is on hold when it stopped on one, or when the catalog lists one of its agents as held', () => {
+  const agents = quota => [{ id: AGENTS.a, quota: 'available' }, { id: AGENTS.b.toUpperCase(), quota }];
+  const room = (state, reason, ...seats) => ({ state, reason, participants: seats.map(agentId => ({ agentId })) });
+  for (const reason of ['peer.usageLimited', 'peer.authRequired', 'peer.turnUnknown', 'engine.recoveredUnknown'])
+    assert.ok(isOnHold(room('paused', reason, AGENTS.a), agents('available')), reason);
+  for (const reason of ['peer.turnFailed', 'peer.timedOut', 'peer.operator']) {
+    assert.ok(!isOnHold(room('paused', reason, AGENTS.a, AGENTS.b), agents('available')), reason);
+    assert.ok(isOnHold(room('paused', reason, AGENTS.a, AGENTS.b), agents('held')), reason);
+    assert.ok(!isOnHold(room('paused', reason, AGENTS.a), agents('held')), 'another agent is held');
+  }
+  assert.ok(isOnHold(room('draft', null, AGENTS.b), agents('held')));
+  for (const closed of ['completed', 'cancelled', 'failed']) assert.ok(!isOnHold(room(closed, 'peer.usageLimited', AGENTS.b), agents('held')), closed);
 });
 
 test('release request: the operator attests a reset after the hold and not in the future, or a fresh sign-in', () => {
@@ -513,7 +525,7 @@ test('hold routes: a host without #199 hides the section; errors and fixed text'
   await assert.rejects(alphaRequest(RELEASE_PATH, {}, respond(403, { schemaVersion: 1, data: { code: 'denied', message: 'x' } })),
     e => e.code === 'denied' && !/key or token/.test(e.message));
   for (const code of ['denied', 'staleVersion', 'conflict', 'invalidState', 'notFound', 'unavailable', 'invalidInput']) assert.ok(RELEASE_ERROR_TEXT[code]);
-  for (const code of ['hold.unknown', 'hold.legacy', 'hold.multiple', 'hold.clock_behind', 'seat.client_unconfirmed', 'seat.usage_hold_unreadable', 'seat.unknown', 'seat.unavailable', 'seat.not_ready'])
+  for (const code of ['hold.unknown', 'hold.legacy', 'hold.multiple', 'hold.clock_behind', 'seat.qualification_required', 'seat.client_unconfirmed', 'seat.usage_hold_unreadable', 'seat.unknown', 'seat.unavailable', 'seat.not_ready'])
     assert.ok(BLOCKED_TEXT[code], code);
   assert.equal(Object.hasOwn(BLOCKED_TEXT, 'toString'), false);
 });
@@ -627,11 +639,13 @@ test('mock hold routes: fault after the seat clearance, sign-in, legacy and seat
     assert.equal((await h.call('POST', RELEASE_PATH, { idempotencyKey: h.id(), accountKey: view.accountKey, roomId: r, sequence: view.holds[0].sequence,
       reason: 'usageLimited', limitResetObservedUtc: new Date(Date.parse(view.holds[0].heldUtc) + 60000).toISOString() })).status, code, blocked);
   }
-  // A clock that went back behind a sign-in hold.
-  const clock = await holdHost({ heldBefore: -600000 });
-  await clock.stop('peer.authRequired');
-  clock.store.accounts[0].seat = { availability: 'ready', code: null, usageHold: 'clear' };
-  assert.equal((await clock.list())[0].holds[0].blockedReason, 'hold.clock_behind');
+  // A clock that went back behind the hold.
+  for (const reason of ['peer.authRequired', 'peer.usageLimited']) {
+    const clock = await holdHost({ heldBefore: -600000 });
+    await clock.stop(reason);
+    if (reason === 'peer.authRequired') clock.store.accounts[0].seat = { availability: 'ready', code: null, usageHold: 'clear' };
+    assert.equal((await clock.list())[0].holds[0].blockedReason, 'hold.clock_behind', reason);
+  }
   const old = await holdHost({ holdRoutes: false });
   assert.deepEqual(await old.call('GET', HOLDS_PATH), { status: 404, data: null });
 });

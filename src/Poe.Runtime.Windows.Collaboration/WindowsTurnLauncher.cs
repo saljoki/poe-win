@@ -58,13 +58,19 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
     public static WindowsTurnLauncher ForActivatedSeat(SeatActivation activation,TimeProvider? clock=null) => ForActivatedSeat(activation,clock,null);
 
     // started is given the worker's process before the turn is sent to it. If it throws, the turn is refused and nothing is sent.
-    static WindowsTurnLauncher ForActivatedSeat(SeatActivation activation,TimeProvider? clock,Action<uint>? started)
+    // Portable checks substitute request, to see what the production seat hands over.
+    static WindowsTurnLauncher ForActivatedSeat(SeatActivation activation,TimeProvider? clock,Action<uint>? started,SeatRequest? request=null)
     {
         ArgumentNullException.ThrowIfNull(activation);
-        return new(activation.Seat,clock,false,(turn,tools,ct)=>OperatingSystem.IsWindows()
-            ? SeatHost.RequestAsync(activation,turn,tools,started,ct)
-            : Task.FromResult(Stop(TurnStatus.Denied,"runtime.containment_unverified")));
+        return new(activation.Seat,clock,false,(turn,tools,ct)=>(request??Request)(activation,turn,tools,started,ct));
     }
+
+    internal delegate Task<TurnResult> SeatRequest(SeatActivation activation,TurnRequest turn,SeatTools? tools,Action<uint>? started,CancellationToken ct);
+
+    static Task<TurnResult> Request(SeatActivation activation,TurnRequest turn,SeatTools? tools,Action<uint>? started,CancellationToken ct)=>
+        OperatingSystem.IsWindows()
+            ? SeatHost.RequestAsync(activation,turn,tools,started,ct)
+            : Task.FromResult(Stop(TurnStatus.Denied,"runtime.containment_unverified"));
 
     public static NativeAdapter CreateActivatedAdapter(SeatActivation activation,AgentRegistration registration,bool paidFallback=false,TimeProvider? clock=null)
     {
@@ -72,8 +78,9 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
         return NativeAdapter.ForActivatedWindowsSeat(activation.Seat.Family,registration,ForActivatedSeat(activation,clock),paidFallback,clock);
     }
 
-    internal static NativeAdapter CreateActivatedAdapter(SeatActivation activation,AgentRegistration registration,Action<uint>? started,TimeProvider? clock) =>
-        NativeAdapter.ForActivatedWindowsSeat(activation.Seat.Family,registration,ForActivatedSeat(activation,clock,started),false,clock);
+    internal static NativeAdapter CreateActivatedAdapter(SeatActivation activation,AgentRegistration registration,Action<uint>? started,TimeProvider? clock,
+        SeatRequest? request=null) =>
+        NativeAdapter.ForActivatedWindowsSeat(activation.Seat.Family,registration,ForActivatedSeat(activation,clock,started,request),false,clock);
 
     // The activated adapter with the room tools. While SeatTools.LiveApproved is false it offers and accepts none.
     // The host's offline checks give a standIn for the Windows request. It starts no client, so it may have the tools.

@@ -86,7 +86,9 @@ internal sealed partial class DesktopRoundtable : IDisposable
             var agentId = seat.Seat.AgentId;
             try
             {
-                var entry = await registry.EnrollAsync(owner, agentId, ct);
+                // One that was not ready when it was enrolled is enabled once it is.
+                var entry = registry.List(owner, null, RoomApi.MaxPageSize).FirstOrDefault(a => a.AgentId == agentId) ??
+                    await registry.EnrollAsync(owner, agentId, ct);
                 if (entry.Revision == 1 && !entry.Enabled)
                     await registry.SetEnabledAsync(owner, agentId, entry.Revision, true, ct);
             }
@@ -147,6 +149,8 @@ internal sealed partial class DesktopRoundtable : IDisposable
         if (holds.Seat(agentId) is not { } account) throw new ContractException(ErrorCode.Denied);
         await holds.ReleaseAsync(owner, Guid.NewGuid(), new(account.Key.Id, roomId, sequence, reason,
             reason == AlphaHoldReason.UsageLimited ? clock.GetUtcNow() : null, reason == AlphaHoldReason.AuthRequired), ct);
+        // A reviewer that was held when this enrollment was first opened could not be enabled then.
+        await InitializeRegistryAsync(CancellationToken.None);
     }
 
     static NativeSeatAvailability Availability(AgentStatus? status) => status?.Health switch

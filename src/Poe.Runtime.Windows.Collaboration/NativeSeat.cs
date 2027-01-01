@@ -38,7 +38,12 @@ public static class NativeSeats
         UnendedCode = "seat.unended_launch", WrongAgentCode = "turn.wrong-agent", AuthCode = "seat.auth_required";
 
     // Claude Code / Codex through the unchanged #63/#64 activated seat.
-    public static INativeSeat Activated(SeatActivation activation, ISeatUsageHold usageHold, TimeProvider? clock = null)
+    public static INativeSeat Activated(SeatActivation activation, ISeatUsageHold usageHold, TimeProvider? clock = null) =>
+        Activated(activation, usageHold, clock, SeatLaunches.Probe, null);
+
+    // Portable checks substitute the process list and the Windows seat request.
+    internal static INativeSeat Activated(SeatActivation activation, ISeatUsageHold usageHold, TimeProvider? clock, ISeatProcessProbe processes,
+        WindowsTurnLauncher.SeatRequest? request)
     {
         ArgumentNullException.ThrowIfNull(activation);
         ArgumentNullException.ThrowIfNull(usageHold);
@@ -46,7 +51,7 @@ public static class NativeSeats
         if (usageHold is SeatUsageHoldFile file && file.Key != SeatHoldKey.For(activation))
             throw new ArgumentException("The usage hold belongs to another seat account or provider.");
         var adapter = WindowsTurnLauncher.CreateActivatedAdapter(activation, Registration(seat),
-            (usageHold as SeatUsageHoldFile)?.Recorder(SeatLaunches.Probe), clock);
+            (usageHold as SeatUsageHoldFile)?.Recorder(processes), clock, request);
         return new GatedSeat(seat.AgentId, Provider(seat.Family), SeatHoldKey.For(activation), adapter, usageHold, clock);
     }
 

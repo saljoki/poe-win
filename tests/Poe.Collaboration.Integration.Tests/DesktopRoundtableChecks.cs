@@ -23,6 +23,9 @@ internal static partial class DesktopRoundtableChecks
         await SignInHoldAsync();
         await UsageHoldAsync();
         await SeatLimitAsync();
+        await FirstOpenedNotReadyAsync();
+        await UsageClockAsync(inSeat: false);
+        await UsageClockAsync(inSeat: true);
         await UnknownHoldAsync();
         await LeftoverLaunchAsync(TurnStatus.UsageLimited, AlphaHoldReason.UsageLimited);
         await LeftoverLaunchAsync(TurnStatus.AuthRequired, AlphaHoldReason.AuthRequired);

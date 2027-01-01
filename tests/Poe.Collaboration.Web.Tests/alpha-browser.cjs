@@ -1824,8 +1824,9 @@ const design = process.env.POE_DESIGN;
     // confirmed that the client is gone: one explanation, one box, no time, no sign-in.
     const told = 'Poe has checked that the agent\'s program is no longer running. The turn may have been done, or have used part of your plan, without Poe seeing its result. ' +
       'Poe will not send it again. Release the hold to let this account take new turns.';
-    const notConfirmed = 'Poe has not confirmed yet that the agent\'s program has stopped, so the hold stays. Restart Poe, then look here again. ' +
-      'If that does not help, restart Windows: choose Restart, because Shut down may not end every program.';
+    const notConfirmed = 'Poe has not confirmed yet that the agent\'s program has stopped, so the hold stays. Stop the host with Ctrl+C in its window, start it again, then look here. ' +
+      'If that does not help, stop the host and restart Windows: choose Restart, because Shut down may not end every program. ' +
+      'If this note is still here after that, this version of Poe cannot release the hold.';
     const acceptUnknown = hold => hold.getByLabel('I accept that Poe does not know how this turn ended.');
     const releaseUnknown = hold => hold.getByRole('button', { name: 'Release unknown-outcome hold' });
     for (const width of [390, 1280]) {
@@ -1839,7 +1840,7 @@ const design = process.env.POE_DESIGN;
       assert.match(await hold.innerText(), /^Unknown outcome\s+In "Lost", event \d+, seat Reviewer fixture, held /);
       assert.ok((await hold.innerText()).endsWith(notConfirmed));
       assert.equal(await s.page.locator('#hold-accounts form').count(), 0);
-      assert.match(await s.page.locator('.agent-option').filter({ hasText: 'Reviewer fixture' }).innerText(), /\sHeld after a turn with an unknown outcome, until the owner releases the account\.$/);
+      assert.match(await s.page.locator('.agent-option').filter({ hasText: 'Reviewer fixture' }).innerText(), /\sHeld after a turn with an unknown outcome\.$/);
       assert.ok(await s.page.getByRole('checkbox', { name: 'Planner fixture' }).isEnabled(), 'the other seat of that room is free');
       if (width === 390) { await noOverflow(s.page); await fingerSized(s.page); }
       await shot(s.page, tag + '-14-unknown-not-confirmed');
@@ -1896,7 +1897,7 @@ const design = process.env.POE_DESIGN;
       assert.match(await holds.nth(0).innerText(), /^Unknown outcome\s+In "Lost at its limit", event /);
       assert.match(await holds.nth(1).innerText(), new RegExp('^Usage limit\\s+' + noRoom.replaceAll('.', '\\.')));
       const index = page.locator('article[data-account="claude-' + fake.SIDS.one + '"] .hold-list li');
-      assert.match(await index.innerText(), /^Unknown outcome\s+Recorded by an earlier build, with no room settlement\.\s+An unknown outcome keeps this account held, and it cannot be released here: an earlier build recorded it, no room did, or there is another hold beside it\. The room recovery guide says more\.$/);
+      assert.match(await index.innerText(), /^Unknown outcome\s+Recorded by an earlier build, with no room settlement\.\s+An unknown outcome keeps this account held, and this version of Poe cannot release it: an earlier build recorded it, no room did, or there is another hold beside it\. Other accounts are not affected\. See the room recovery guide\.$/);
       assert.equal(await index.locator('form').count(), 0);
       await shot(page, 'desktop-17-seat-record-beside');
       const limit = holds.filter({ hasText: noRoom });
@@ -1927,9 +1928,12 @@ const design = process.env.POE_DESIGN;
       assert.equal(await holds.innerText(), ['Unknown outcome', noRoom, notConfirmed].join('\n'));
       store.accounts[0].running = false;
       await tick(page);
-      assert.equal(await holds.locator('p:not(.release-error)').textContent(), told);
+      assert.equal(await holds.locator('p:not(.release-error)').textContent(), 'Poe has checked that the agent\'s program is no longer running. The seat record shows that a turn started, ' +
+        'but not that it ended. If it finished, its room has the answer. Release the hold to let this account take new turns.');
       await shot(page, 'desktop-18-seat-record-unknown');
-      await acceptUnknown(holds).check();
+      await releaseUnknown(holds).click();
+      await holds.locator('.release-error').getByText('Confirm that you want to release the account.').waitFor();
+      await holds.getByLabel('I have read this and want to release the account.').check();
       await releaseUnknown(holds).click();
       await page.locator('#notice').getByText('Released the unknown-outcome hold on the Codex seat account (Reviewer fixture). No room recorded it', { exact: false }).waitFor();
       assert.deepEqual([await holds.count(), await account(page).locator('.release-list li').count(), await index.count()], [0, 1, 1]);
@@ -1942,6 +1946,10 @@ const design = process.env.POE_DESIGN;
       Object.assign(waiting.service.agents.find(a => a.id === AGENTS.b), { quota: 'held', selectable: false, eligibility: 'blocked', authorization: 'unverified', reason: 'peer.turnUnknown' });
       await tick(waiting.page);
       assert.equal(await waiting.page.locator('#room-hold').textContent(), 'An unknown outcome holds Reviewer (Reviewer fixture). The room cannot resume until the owner clears it.');
+      Object.assign(waiting.service.store.accounts[0], { launch: 0, seat: { availability: 'unknown', code: null, usageHold: 'unended' } });
+      await tick(waiting.page);
+      await waiting.page.getByRole('button', { name: 'Review account holds' }).click();
+      assert.equal(await waiting.page.evaluate(() => document.activeElement.textContent), 'Codex seat account');
       await waiting.close();
       pass('hold recovery: what only the seat\'s record holds is released by itself, without a room or a history line, and an unexplained row stays');
     }

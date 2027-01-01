@@ -153,9 +153,8 @@ export function alphaService(options = {}) {
     if (seat.code === 'seat.unavailable') return ['seat.unavailable', 503, 'unavailable'];
     // A seat reports Unknown for as long as its record has the launch that the release ends first.
     if (unknown && seat.usageHold !== 'unended') return ['seat.unknown', 409, 'invalidState'];
-    if (hold.reason === 'usageLimited') return null;
-    if (!unknown && seat.availability !== 'ready') return ['seat.not_ready', 409, 'invalidState'];
-    return Date.parse(hold.heldUtc) > clock() ? ['hold.clock_behind', 409, 'invalidState'] : null;
+    if (hold.reason === 'authRequired' && !unknown && seat.availability !== 'ready') return ['seat.not_ready', 409, 'invalidState'];
+    return Date.parse(hold.heldUtc ?? account.limit) > clock() ? ['hold.clock_behind', 409, 'invalidState'] : null;
   }
   // What the seat's record holds without a hold in the store that its release would clear.
   function seatOnly(account, stored) {

@@ -349,7 +349,7 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
     {
         const string next = "Cancel any paused review that uses this reviewer. Local Git review stays available.";
         const string held = " " + next + " The hold stays in place in this version of Poe.";
-        const string unknown = "Held: a turn ended without a confirmed result, so Poe will not send it again. ";
+        const string unknown = "Held: Poe could not confirm how this reviewer's last turn ended, and will not send it again. ";
         const string limit = "Held: a turn stopped at a usage limit. ";
         switch (seat.ReleasableHold?.Reason)
         {
@@ -364,8 +364,11 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
             case NativeSeats.HoldUnreadableCode: return "Held: Poe could not verify the local usage record." + held;
             case AlphaHoldRecovery.ClientUnconfirmed or AlphaHoldRecovery.SeatUnknown or NativeSeats.UnendedCode:
                 return unknown + "Poe has not confirmed yet that this reviewer's program has stopped. Close and reopen Poe to check again. " +
-                    "If that does not help, restart Windows: choose Restart, because Shut down may not end every program. " + next;
+                    "If that does not help, restart Windows: choose Restart, because Shut down may not end every program. " +
+                    "If this note is still here after that, this version of Poe cannot release the hold. " + next;
             case NativeSeats.HoldCode: return limit.TrimEnd() + held;
+            case AlphaHoldRecovery.ClockBehind when seat.Availability == NativeSeatAvailability.UsageHeld:
+                return limit + "You can release it once this is resolved: " + Denial(seat.Diagnostic) + " " + next;
         }
         if (!seat.Held && seat.Availability == NativeSeatAvailability.Denied) return Denial(seat.Diagnostic);
         return (seat.Availability, seat.Held) switch

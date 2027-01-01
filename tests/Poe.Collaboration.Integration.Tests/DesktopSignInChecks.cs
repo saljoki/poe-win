@@ -232,6 +232,51 @@ internal static partial class DesktopRoundtableChecks
         await ReleaseAsync(host, bench, "a limit in the seat's record only", (Guid.Empty, 0), AlphaHoldReason.UsageLimited);
     }
 
+    // Poe enables a reviewer when it first opens with it, if it is ready then. Otherwise that waits for a later start.
+    static async Task FirstOpenedNotReadyAsync()
+    {
+        using var bench = new AttendedBench { Enrolled = false };
+        using (var first = await bench.OpenAsync())
+            Check(await Codex(first) is { Availability: NativeSeatAvailability.Denied, Held: false }, "a reviewer whose enrollment cannot be verified at the first start is not ready");
+        bench.Enrolled = true;
+        using var host = await bench.OpenAsync();
+        Check(await Codex(host) is { Availability: NativeSeatAvailability.Ready, Revision: 2 }, "that reviewer is enabled at the next start");
+        await bench.ReviewAsync(host, "that reviewer then completes a review");
+    }
+
+    // The click is the time of the reset, and a reset comes after its limit. With a clock set back before the limit the window
+    // therefore offers nothing that the host would refuse, and says why. In the seat's record only, or in the store too.
+    static async Task UsageClockAsync(bool inSeat)
+    {
+        using var bench = new AttendedBench();
+        (Guid Room, long Event) hold = default;
+        string limit = inSeat ? "a limit in the seat's record only" : "a usage limit";
+        if (inSeat)
+        {
+            var (record, launch) = (SeatUsageHoldFile.Open(bench.Fixture.DirectoryPath, bench.Fixture.Codex.HoldKey), Guid.NewGuid());
+            record.TryBegin(Guid.NewGuid(), launch);
+            record.End(launch, usageLimited: true);
+        }
+        else
+        {
+            bench.Client.Turn = _ => Task.FromResult(TurnStatus.UsageLimited);
+            using var first = await bench.OpenAsync();
+            var room = await bench.TurnAsync(first);
+            hold = (room.Room.RoomId, room.Events.Last(e => e.Status == TurnStatus.UsageLimited).Sequence);
+            bench.Client.Turn = null;
+        }
+        using (var early = await bench.OpenAsync(new EarlierClock()))
+        {
+            Check(await Codex(early) is { Held: true, Availability: NativeSeatAvailability.UsageHeld, ReleasableHold: null, Diagnostic: AlphaHoldRecovery.ClockBehind },
+                limit + ": a clock set back before it gets no offer, and the reason is the clock");
+            await Refused(() => early.ReleaseHoldAsync(Owner, bench.Agent, hold.Room, hold.Event, AlphaHoldReason.UsageLimited, default),
+                inSeat ? ErrorCode.InvalidState : ErrorCode.Denied, limit + ": a release dated before it is refused");
+            Check(bench.Record().Held, limit + ": the refused release leaves the seat held");
+        }
+        using var host = await bench.OpenAsync();
+        await ReleaseAsync(host, bench, limit + ", with the clock right again", hold, AlphaHoldReason.UsageLimited);
+    }
+
     // #176 owner decision of 1 January 2027: a lost turn holds the reviewer until Poe itself has confirmed that the client is no
     // longer running and the owner then releases it. The turn stays Unknown and is never sent again.
     static async Task UnknownHoldAsync()

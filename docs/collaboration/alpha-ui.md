@@ -114,10 +114,11 @@ A settled usage limit, sign-in failure or Unknown turn holds that seat's account
 releases it ([procedure](alpha-room-recovery.md#release-an-account-hold), #176/#199). The dashboard shows the host's list
 and sends the owner's release. The host decides what can be released and checks every guard again on release.
 
-- **Where.** The **Account holds** section of the start page. A room that stopped on `peer.usageLimited`, `peer.authRequired`,
-  `peer.turnUnknown` or `engine.recoveredUnknown` shows **Review account holds**, which opens the start page with focus
-  on that room's account. The list is read in the same validate-then-render cycle as the rest of the page. It is also
-  read while such a stopped room is open.
+- **Where.** The **Account holds** section of the start page. An open room shows **Review account holds** if it stopped on
+  `peer.usageLimited`, `peer.authRequired`, `peer.turnUnknown` or `engine.recoveredUnknown`, or if one of its agents is listed
+  as held, provided that the host lists an account of one of its agents. The button opens the start page with focus on that
+  room's account. The list is read in the same validate-then-render cycle as the rest of the page. It is also read while
+  such a room is open.
 - **Per account.** The provider, the seat's availability and its A02 seat record, and the agents on the account. The
   account key, which holds the Windows account's SID (`codex-S-1-5-21-…`), is folded under **Account ID**. Each current hold shows its reason, its room and event, the seat and when it began.
   A hold that only the seat's record has comes without a room, a seat and a time.
@@ -134,12 +135,13 @@ and sends the owner's release. The host decides what can be released and checks 
     If the list shows no start time for the hold, only the host checks that the reset came later.
   - **Sign-in failure.** Confirm that the seat account signed in again and that the host was restarted.
   - **Unknown turn.** Confirm that you accept an unknown result. The turn is never sent again, and may have used part of
-    the plan. The page does not send this confirmation: the host relies only on its own check that the client is no
+    the plan. For a hold that only the seat's record has, no turn is named, and you confirm only that you want to release
+    the account. The page does not send this confirmation: the host relies only on its own check that the client is no
     longer running.
   - Nothing is pre-filled, and nothing is sent until the attestation is complete. No provider is contacted.
 - **Blocked holds.** An earlier-build or second hold, a seat whose client the host has not confirmed as ended, one with an
   unreadable record or an Unknown or unavailable status, a sign-in seat that is not Ready, or a clock that is behind a
-  sign-in hold, gets fixed text and no control. An unrecognised code gets a neutral "cannot be released from the dashboard".
+  usage or sign-in hold, gets fixed text and no control. An unrecognised code gets a neutral "cannot be released from the dashboard".
 - **Keyboard.** If a refresh removes the form you are in, because the hold was released or changed elsewhere, focus moves
   to that account's heading, or to the **Account holds** heading if the account is gone as well. After a refused release
   that keeps the form, focus is back on its button, unless you have moved on meanwhile.

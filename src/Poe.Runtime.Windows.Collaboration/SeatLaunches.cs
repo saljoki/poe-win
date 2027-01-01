@@ -25,18 +25,21 @@ internal static class SeatLaunches
         return Valid(process) ? process : throw new InvalidDataException("A started process has no usable name.");
     }
 
-    // True only if the list was read and shows none of them. This process is never one of them: it opened the record after they began.
+    // True only if the list was read and shows none of them, and no child of one that has gone. Windows ends the client with the
+    // worker that held its job, but a process that a driver keeps from ending is still listed, under that worker's number. This
+    // process is never one of them: it opened the record after they began.
     internal static bool Ended(ISeatProcessProbe probe, IReadOnlyCollection<SeatLaunchProcess> processes)
     {
         IReadOnlyList<SeatProcess> running;
         try { running = probe.List(); }
         catch (Exception error) when (error is not OutOfMemoryException) { return false; }
-        return running.Count != 0 && !running.Any(p => p.Pid != Environment.ProcessId &&
-            processes.Any(q => q.Pid == p.Pid && string.Equals(q.Name, p.Name, StringComparison.OrdinalIgnoreCase)));
+        return running.Count != 0 && !running.Any(p => p.Pid != Environment.ProcessId && processes.Any(q =>
+            q.Pid == p.Pid && string.Equals(q.Name, p.Name, StringComparison.OrdinalIgnoreCase) ||
+            q.Pid == p.ParentPid && !running.Any(r => r.Pid == q.Pid)));
     }
 
     // No list outside Windows: nothing is confirmed there.
-    internal static ISeatProcessProbe Probe => OperatingSystem.IsWindows() ? new WindowsSeatProcessProbe() : Unlisted.Instance;
+    internal static ISeatProcessProbe Probe => OperatingSystem.IsWindows() ? WindowsSeatProcessProbe.Names : Unlisted.Instance;
 
     sealed class Unlisted : ISeatProcessProbe
     {

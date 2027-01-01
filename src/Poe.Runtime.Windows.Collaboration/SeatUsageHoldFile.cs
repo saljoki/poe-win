@@ -115,7 +115,7 @@ public sealed class SeatUsageHoldFile : ISeatUsageHold
 
     public SeatUsageHoldState Read() => Locked(() => {
         var r = ReadRecord();
-        return new SeatUsageHoldState(r.Held, [.. r.Pending.Select(p => new SeatPendingLaunch(p.Launch, p.Owner))]);
+        return new SeatUsageHoldState(r.Held, [.. r.Pending.Select(p => new SeatPendingLaunch(p.Launch, p.Owner))], r.HeldUtc);
     });
 
     public SeatUsageAdmission TryBegin(Guid owner, Guid launch)

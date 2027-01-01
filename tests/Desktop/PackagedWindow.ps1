@@ -370,7 +370,7 @@ try {
         $held = @($controls.Participants.Children | Where-Object { $_.Content.Text -clike 'Claude*' })
         $free = @($controls.Participants.Children | Where-Object { $_.Content.Text -clike 'Codex*' })
         Assert-Window ($held.Count -eq 1 -and $free.Count -eq 1 -and !$held[0].IsEnabled -and $free[0].IsEnabled -and
-            $held[0].Content.Text -clike "*Held: a turn ended without a confirmed result, so Poe will not send it again. Poe has checked that this reviewer's program is no longer running. You can release it below. Cancel any paused review that uses this reviewer. Local Git review stays available." -and
+            $held[0].Content.Text -clike "*Held: Poe could not confirm how this reviewer's last turn ended, and will not send it again. Poe has checked that this reviewer's program is no longer running. You can release it below. Cancel any paused review that uses this reviewer. Local Git review stays available." -and
             $controls.EnrollmentOptions.Children.Count -eq 1 -and $controls.EnrollmentOptions.Children[0].Children[0].Content -ceq 'Release Claude' -and
             [Windows.Automation.AutomationProperties]::GetName($held[0]) -ceq $held[0].Content.Text -and $free[0].Content.Text -cnotmatch 'Held' -and
             $controls.ParticipantStatus.Text -ceq 'A reviewer is held. Its note below explains why and what you can do. Local review is available.') 'held reviewer shown with its reason, next step and release, the other one still offered'
@@ -394,7 +394,6 @@ try {
             $controls.CancelSession.Visibility -eq 'Collapsed') 'the interrupted review is cancelled through the window'
 
         Invoke-WindowClick $controls.NewSession
-        Invoke-WindowClick $controls.RefreshParticipants
         Wait-Roundtable { $null -eq $roundtable.Request } 'the status after the cancel'
         $held = @($controls.Participants.Children | Where-Object { $_.Content.Text -clike 'Claude*' })
         $free = @($controls.Participants.Children | Where-Object { $_.Content.Text -clike 'Codex*' })
@@ -414,6 +413,7 @@ try {
             $launches -ceq "Claude InitialAssessment`nCodex InitialAssessment`nCodex Synthesis`n") 'the other reviewer completes a review alone and the lost turn is never sent again'
 
         Invoke-WindowClick $controls.NewSession
+        Wait-Roundtable { $null -eq $roundtable.Request } 'the status after the single review'
         Invoke-WindowClick $controls.EnrollmentOptions.Children[0].Children[0]
         Wait-Roundtable { $null -eq $roundtable.Request } 'the release'
         $freed = @($controls.Participants.Children | Where-Object { $_.Content.Text -clike 'Claude*' })

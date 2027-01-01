@@ -21,7 +21,7 @@ internal static class SeatLaunchChecks
         public List<SeatProcess> Running = [new(4, 0, "System", null), new(900, 4, Image, null)];
         public Exception? Fault;
         public int Reads;
-        public Listed Start(uint pid, string name = Image) { Running.Add(new(pid, 4, name, null)); return this; }
+        public Listed Start(uint pid, string name = Image, uint parent = 4) { Running.Add(new(pid, parent, name, null)); return this; }
         public void Stop(uint pid) => Running.RemoveAll(p => p.Pid == pid);
         public IReadOnlyList<SeatProcess> List() { Reads++; return Fault is null ? [.. Running] : throw Fault; }
     }
@@ -83,7 +83,7 @@ internal static class SeatLaunchChecks
         Ending(check);
         await Broker(check);
         await LostWorker(check);
-        Composition(check);
+        await Composition(check);
     }
 
     static void Format(Action<bool, string> check)
@@ -268,6 +268,10 @@ internal static class SeatLaunchChecks
             ("its number belongs to a program of the same name in capitals", [Worker], p => { p.Stop(Worker); p.Start(Worker, "POEWIN.EXE"); }, false),
             ("only one of two processes has gone", [Worker, Worker + 1], p => p.Stop(Worker), false),
             ("both processes have gone", [Worker, Worker + 1], p => { p.Stop(Worker); p.Stop(Worker + 1); }, true),
+            // The worker held the client's job, so Windows was ending the client when the worker went, and a driver can delay that.
+            ("the worker has gone, but its client is still listed", [Worker], p => { p.Start(Worker + 1, "claude.exe", Worker); p.Stop(Worker); }, false),
+            ("its number belongs to another program, which has a child", [Worker], p => { p.Stop(Worker); p.Start(Worker, "notepad.exe"); p.Start(Worker + 1, "child.exe", Worker); }, true),
+            ("this host was started under that number", [Worker], p => { p.Stop(Worker); p.Start(own, Image, Worker); }, true),
             ("the process list cannot be read", [Worker], p => { p.Stop(Worker); p.Fault = new Win32Exception(5); }, false),
             ("there is no process list", [Worker], p => { p.Stop(Worker); p.Fault = new PlatformNotSupportedException(); }, false),
             ("the process list is empty", [Worker], p => p.Running = [], false),
@@ -462,7 +466,7 @@ internal static class SeatLaunchChecks
     }
 
     // Which seats take the recorder. AttendedSeats.Create runs on Windows only, where the attended drill looks at it.
-    static void Composition(Action<bool, string> check)
+    static async Task Composition(Action<bool, string> check)
     {
         var activation = NativeSeatChecks.Activation(NativeFamily.Claude);
         {
@@ -471,6 +475,20 @@ internal static class SeatLaunchChecks
             NativeSeats.Activated(activation, hold);
             rig.Begin(hold);
             check(rig.Recorded is [], "launch composition: the production seat records its workers");
+        }
+        {
+            // Without this a client could run while the record shows that the launch has started nothing.
+            var rig = new Rig();
+            rig.Processes.Start(Worker);
+            SeatLaunchProcess[]? given = null;
+            var seat = NativeSeats.Activated(activation, rig.Open(), null, rig.Processes, (_, _, _, started, _) =>
+            {
+                started?.Invoke(Worker);
+                given = rig.Recorded;
+                return Task.FromResult(new TurnResult(TurnStatus.Success, "ok", null, null, []));
+            });
+            var r = await seat.InvokeAsync(NativeSeatChecks.Turn(activation.Seat.AgentId), default);
+            check(r.Status == TurnStatus.Success && given is [{ Pid: Worker, Name: Image }], "launch composition: the production seat hands its recorder to the Windows request of a turn");
         }
         foreach (var (name, begin) in new (string, Func<ISeatUsageHold, Guid, Guid, bool>)[] {
             ("Grok", (hold, owner, launch) => new NativeSeats.GrokHoldView(hold).TryBegin(owner, launch) == Poe.Providers.Grok.GrokUsageAdmission.Admitted),
