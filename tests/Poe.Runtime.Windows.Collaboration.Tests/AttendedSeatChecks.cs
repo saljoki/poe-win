@@ -95,6 +95,7 @@ internal static class AttendedSeatChecks
         public readonly Runner Runner;
         public readonly string Dir = NativeSeatChecks.NewDirectory();
         public readonly SeatHoldKey Key;
+        public SeatUsageHoldFile Record = null!;
         public CountingHold Hold = null!;
         public int Approvals;
         public readonly List<TurnRequest> Approved = [];
@@ -113,7 +114,8 @@ internal static class AttendedSeatChecks
 
         public INativeSeat Build()
         {
-            Hold = new CountingHold(SeatUsageHoldFile.Open(Dir, Key));
+            Record = SeatUsageHoldFile.Open(Dir, Key);
+            Hold = new CountingHold(Record);
             return AttendedSeats.ForCheck(new(Family, Agent, ProviderId, "operator-default", Executable, Authorization), Sid, Hold,
                 (request, cancellation) => { int n = Interlocked.Increment(ref Approvals); lock (Approved) Approved.Add(request); return Approve(n, request, cancellation); },
                 Screen, Platform, Runner, Qualification, Clock, ApprovalWait);
@@ -152,6 +154,7 @@ internal static class AttendedSeatChecks
             await ApprovalAndPrompt(check, family);
             await Probe(check, family);
             await TurnStops(check, family);
+            await Recording(check, family);
             await Transcript(check, family);
         }
         await ClaudeAccount(check);
@@ -793,6 +796,43 @@ internal static class AttendedSeatChecks
     }
 
     // The runner's turn path is NativeTranscript.CaptureAsync over the child's pipes; these feed it the bytes a client could write.
+    // #176: the Windows runner gives every client to the seat's record while it is still suspended, and refuses the launch when the
+    // record does not take it (the attended drill). Here a stand-in does the same: what it meets on either side is the seat itself.
+    static async Task Recording(Action<bool, string> check, NativeFamily family)
+    {
+        string f = Name(family);
+        foreach (var failing in new AttendedLaunchKind?[] { null, AttendedLaunchKind.Probe, AttendedLaunchKind.Turn })
+        {
+            var rig = new Rig(family); var seat = rig.Build();
+            var processes = new SeatLaunchChecks.Listed();
+            var started = rig.Record.Recorder(processes);
+            var seen = new List<string>();
+            var (probe, turn) = (rig.Runner.Probe, rig.Runner.Turn);
+            async Task<T> Run<T>(AttendedLaunch launch, uint pid, Func<Task<T>> client, Func<TurnResult, T> refused)
+            {
+                if (launch.Kind != failing) processes.Start(pid, f + ".exe");
+                try { started(pid); }
+                catch (InvalidDataException) { return refused(Stopped(TurnStatus.Denied, "runtime.attestation_failed")); }
+                seen.Add(launch.Kind + ": " + string.Join(",", SeatLaunchChecks.Recorded(rig.Dir, rig.Key)!.Select(p => p.Pid + " " + p.Name)));
+                var said = await client();
+                processes.Stop(pid);
+                return said;
+            }
+            rig.Runner.Probe = (launch, ct) => Run(launch, 5001, () => probe(launch, ct), AttendedProbeOutput.Stopped);
+            rig.Runner.Turn = (launch, ct) => Run(launch, 5002, () => turn(launch, ct), r => r);
+            var r = await seat.InvokeAsync(Turn(rig.Agent), default);
+            if (failing is null)
+                check(r.Status == TurnStatus.Success && seen.SequenceEqual([$"Probe: 5001 {f}.exe", $"Turn: 5001 {f}.exe,5002 {f}.exe"]) && rig.Clear &&
+                    SeatLaunchChecks.Recorded(rig.Dir, rig.Key) is null,
+                    f + " attended: the launch is pending before the login probe, so the record takes the probe's client and then the turn's, and keeps neither afterwards");
+            else
+                check(r is { Status: TurnStatus.Denied, DiagnosticCode: "runtime.attestation_failed", Answer: null } && seen.Count == (failing == AttendedLaunchKind.Turn ? 1 : 0) &&
+                    rig.Runner.Probes == 1 && rig.Runner.Turns == (failing == AttendedLaunchKind.Turn ? 1 : 0) && rig.Clear &&
+                    (await seat.StatusAsync(default)).Availability == NativeSeatAvailability.Ready,
+                    f + " attended: a " + failing.ToString()!.ToLowerInvariant() + " client that the record does not take refuses the turn once; nothing more starts and the seat is free");
+        }
+    }
+
     static async Task Transcript(Action<bool, string> check, NativeFamily family)
     {
         string f = Name(family);

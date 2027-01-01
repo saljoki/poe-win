@@ -39,7 +39,7 @@ internal static class NativeSeatChecks
         Environment(check);
     }
 
-    static SeatActivation Activation(NativeFamily family)
+    internal static SeatActivation Activation(NativeFamily family)
     {
         string name = family == NativeFamily.Claude ? "claude" : "codex";
         var seat = new WindowsSeat(family, Guid.NewGuid(), Guid.NewGuid(), "stand-in", SeatSid, @"C:\Program Files\Stand-in\" + name + ".exe",
@@ -48,7 +48,7 @@ internal static class NativeSeatChecks
             new("PoeRooms-Seat-" + (family == NativeFamily.Claude ? "Claude" : "Codex"), @"C:\Program Files\PoeWin\rooms-seat-" + name, Image, HostSid));
     }
 
-    static TurnRequest Turn(Guid agent, double seconds = 120, Capability[]? caps = null) => new(Guid.NewGuid(), Guid.NewGuid(), agent, 1,
+    internal static TurnRequest Turn(Guid agent, double seconds = 120, Capability[]? caps = null) => new(Guid.NewGuid(), Guid.NewGuid(), agent, 1,
         TurnPurpose.InitialAssessment, RoomMode.Roundtable, "reviewer", new([], false, null), DateTimeOffset.UtcNow.AddSeconds(seconds),
         [.. caps ?? [Capability.StructuredResponse]]);
 
@@ -537,7 +537,7 @@ internal static class NativeSeatChecks
         public void End(Guid launch, bool usageLimited) { Ends++; if (endThrows) throw new IOException("end"); }
     }
 
-    sealed class StepClock(DateTimeOffset now) : TimeProvider
+    internal sealed class StepClock(DateTimeOffset now) : TimeProvider
     {
         public DateTimeOffset Now = now;
         public override DateTimeOffset GetUtcNow() => Now;
