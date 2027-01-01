@@ -10,7 +10,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 25
     steps:
-      # Run 1. The two drills of PR #253 alone, which the full job reports only after 20 more minutes.
+      # Run 2. The two drills of PR #253 alone, which the full job reports only after 20 more minutes.
       - uses: actions/checkout@v4
         with:
           ref: claude/176-unknown-hold-release
