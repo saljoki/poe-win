@@ -1896,7 +1896,7 @@ const design = process.env.POE_DESIGN;
       assert.match(await holds.nth(0).innerText(), /^Unknown outcome\s+In "Lost at its limit", event /);
       assert.match(await holds.nth(1).innerText(), new RegExp('^Usage limit\\s+' + noRoom.replaceAll('.', '\\.')));
       const index = page.locator('article[data-account="claude-' + fake.SIDS.one + '"] .hold-list li');
-      assert.match(await index.innerText(), /^Unknown outcome\s+Recorded by an earlier build, with no room settlement\.\s+An unknown outcome keeps this account held, and it cannot be released here: either no room recorded it, or there is another hold beside it\. The room recovery guide says more\.$/);
+      assert.match(await index.innerText(), /^Unknown outcome\s+Recorded by an earlier build, with no room settlement\.\s+An unknown outcome keeps this account held, and it cannot be released here: an earlier build recorded it, no room did, or there is another hold beside it\. The room recovery guide says more\.$/);
       assert.equal(await index.locator('form').count(), 0);
       await shot(page, 'desktop-17-seat-record-beside');
       const limit = holds.filter({ hasText: noRoom });
@@ -1934,6 +1934,15 @@ const design = process.env.POE_DESIGN;
       await page.locator('#notice').getByText('Released the unknown-outcome hold on the Codex seat account (Reviewer fixture). No room recorded it', { exact: false }).waitFor();
       assert.deepEqual([await holds.count(), await account(page).locator('.release-list li').count(), await index.count()], [0, 1, 1]);
       await s.close();
+      // A room that was paused between turns waits for such a hold, and says that it is not a usage limit.
+      const waiting = await open(1280, holdOptions({ holdAt: undefined }));
+      await createRoom(waiting.page, { title: 'Waiting', brief: 'Check a paused room.', seats: two });
+      await start(waiting.page).click();
+      await waiting.page.getByRole('button', { name: 'Pause' }).click();
+      Object.assign(waiting.service.agents.find(a => a.id === AGENTS.b), { quota: 'held', selectable: false, eligibility: 'blocked', authorization: 'unverified', reason: 'peer.turnUnknown' });
+      await tick(waiting.page);
+      assert.equal(await waiting.page.locator('#room-hold').textContent(), 'An unknown outcome holds Reviewer (Reviewer fixture). The room cannot resume until the owner clears it.');
+      await waiting.close();
       pass('hold recovery: what only the seat\'s record holds is released by itself, without a room or a history line, and an unexplained row stays');
     }
 
@@ -1978,7 +1987,13 @@ const design = process.env.POE_DESIGN;
       await synthetic.page.locator('#alpha-holds > summary').click();
       assert.equal(await synthetic.page.locator('#hold-accounts').innerText(), 'No native seat accounts are enrolled on this host, so there is no hold to release here.');
       await synthetic.close();
-      pass('hold recovery: hidden on a host without the routes; a synthetic host lists no accounts');
+      // A practice agent has no account in the list, so its room does not point there.
+      const practice = await open(1280, { holdAt: 1, holdReason: 'peer.turnUnknown' });
+      await stopOnHold(practice.page, 'Practice');
+      await tick(practice.page);
+      assert.ok(await practice.page.locator('#room-recovery').isHidden());
+      await practice.close();
+      pass('hold recovery: hidden on a host without the routes; a synthetic host lists no accounts, and its rooms do not point to them');
     }
     }
     console.log('alpha browser: ' + passed + ' passed');

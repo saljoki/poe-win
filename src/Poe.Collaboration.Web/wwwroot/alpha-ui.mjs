@@ -83,7 +83,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   // never dropped.
   let generation = 0, queued = false;
   // Account holds (#177/#199): the last validated list, or null when withheld, not read yet or not mapped by the host.
-  let holds = null, holdsSupported = null, holdsShown = null;
+  let holds = null, holdsShown = null;
   const holdForms = new Map();
   const attempts = new AlphaAttempts();
   const initialEmptyText = el('empty').textContent;
@@ -609,8 +609,9 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('room-agents').textContent = RUNTIME_TAG[room.execution] + ' agents'; el('room-agents').dataset.runtime = room.execution; el('room-agents').hidden = false;
     const lines = trouble(room);
     prose(el('room-hold'), lines); el('stopped').hidden = !lines; el('stopped-title').textContent = stateText(room);
-    // A room stopped with a hold on an account links to that account's recovery when the host offers it (#199).
-    el('room-recovery').hidden = !(room.state === 'paused' && ACCOUNT_HOLD_REASONS.has(room.reason) && holdsSupported === true);
+    // A room stopped with a hold on an account links to the host's list (#199) if that has an account of its agents. A practice agent has none.
+    el('room-recovery').hidden = !(room.state === 'paused' && ACCOUNT_HOLD_REASONS.has(room.reason) &&
+      holds?.some(a => a.agentIds.some(id => seatOf(room, id) >= 0)));
 
     // Like the list, built again only when it changed.
     const controls = el('actions'), wanted = [...['start', 'resume', 'pause', 'cancel'].filter(a => actions.includes(a)), closed && 'again'].filter(Boolean);
@@ -730,7 +731,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       // queued its own refresh.
       if (generation !== started) return;
       if (accounts !== undefined) {
-        holdsSupported = accounts !== null; holds = accounts;
+        holds = accounts;
         if (accounts) applyReleases(accounts);
       }
       for (const r of [...list, ...(room ? [room] : [])]) markHeld(r);

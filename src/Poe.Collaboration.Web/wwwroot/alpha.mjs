@@ -389,7 +389,7 @@ export const HOLD_REASON_TEXT = { usageLimited: 'Usage limit', authRequired: 'Si
 // The same as a name in a sentence: "Release the usage hold on …".
 export const HOLD_TEXT = { usageLimited: 'usage hold', authRequired: 'sign-in hold', unknown: 'unknown-outcome hold' };
 export const BLOCKED_TEXT = {
-  'hold.unknown': 'An unknown outcome keeps this account held, and it cannot be released here: either no room recorded it, or there is another hold beside it. The room recovery guide says more.',
+  'hold.unknown': 'An unknown outcome keeps this account held, and it cannot be released here: an earlier build recorded it, no room did, or there is another hold beside it. The room recovery guide says more.',
   'hold.legacy': 'An earlier build recorded a hold for this account. It is not released here; it needs the owner\'s incident process.',
   'hold.multiple': 'This account has more than one current hold, so none of them is released here. It needs the owner\'s incident process.',
   'hold.clock_behind': 'This computer\'s clock shows an earlier time than when the hold began. Correct the clock, then look here again.',
