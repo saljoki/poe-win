@@ -4,9 +4,9 @@
 // message and catalog entry held, in the page and in memory.
 import { ApiError, validId } from './api.mjs';
 import {
-  ACTION_TEXT, AUTHORIZATION_TEXT, AlphaAttempts, AlphaFeed, BLOCKED_GENERIC, BLOCKED_TEXT, CLOSED, ELIGIBILITY_TEXT, ENROLLMENT_TEXT, FIRST_SENTENCE,
-  HOLDS_PATH, HOLD_REASON_TEXT, KIND_TEXT, LIMITS, LIST_MARK, NATIVE_TEXT, PROVIDER_TEXT, QUOTA_TEXT, REASON_TEXT, RELEASE_ERROR_TEXT, RELEASE_PATH, RUNTIME_TAG, RUNTIME_TEXT,
-  SEAT_HOLD_REASONS, SEAT_TEXT, STUCK_REASONS, USAGE_HOLD_TEXT, actionsOf, alphaRequest, alphaRoomPath, canSelect, commandPath, fixed, humanize, isPrompt,
+  ACCOUNT_HOLD_REASONS, ACTION_TEXT, AUTHORIZATION_TEXT, AlphaAttempts, AlphaFeed, BLOCKED_GENERIC, BLOCKED_TEXT, CLOSED, ELIGIBILITY_TEXT, ENROLLMENT_TEXT, FIRST_SENTENCE,
+  HOLDS_PATH, HOLD_REASON_TEXT, HOLD_TEXT, KIND_TEXT, LIMITS, LIST_MARK, NATIVE_TEXT, PROVIDER_TEXT, QUOTA_TEXT, REASON_TEXT, RELEASE_ERROR_TEXT, RELEASE_PATH, RUNTIME_TAG, RUNTIME_TEXT,
+  SEAT_HOLD_REASONS, SEAT_TEXT, STUCK_REASONS, USAGE_HOLD_TEXT, actionsOf, alphaRequest, alphaRoomPath, canSelect, commandPath, fixed, humanize, inSeat, isPrompt,
   isExpired, isStopped, parseAccountHolds, parseReleaseReceipt, parseRoom, parseRoomList, parseStatus, releaseRequest, releasedRooms, stateText, titleFrom,
   turnKey, utf8Bytes
 } from './alpha.mjs';
@@ -181,7 +181,9 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   const agentLine = a => [a.modelId, status.runtime === 'mixed' && RUNTIME_TAG[a.mode]].filter(Boolean).join(', ');
   function guidance(a) {
     if (selectable(a)) return '';
-    const codes = [isHeld(a.id) ? 'seatHeld' : null, a.reason, a.enrollment === 'eligible' ? 'enrollmentRequired' : null, a.quota === 'held' ? 'usageHeld' : null].filter(Boolean);
+    const unknown = a.reason === 'peer.turnUnknown'; // its quota is listed as held too, but no limit was met
+    const codes = [isHeld(a.id) ? 'seatHeld' : null, unknown ? 'unknownHeld' : a.reason, a.enrollment === 'eligible' ? 'enrollmentRequired' : null,
+      a.quota === 'held' && !unknown ? 'usageHeld' : null].filter(Boolean);
     if (codes.length) return [...new Set(codes)].map(c => fixed(REASON_TEXT, c)).join(' ');
     // The host gave no reason, so the signals that block the seat are all there is to say.
     const signals = [a.enrollment !== 'enrolled' && ENROLLMENT_TEXT[a.enrollment], a.eligibility !== 'eligible' && ELIGIBILITY_TEXT[a.eligibility],
@@ -254,6 +256,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
         li.append(node('small', ['In ' + roomName(r.roomId), 'event ' + r.holdSequence, 'seat ' + agentName(r.agentId), 'held ' + when(r.heldUtc)].join(', ')));
         li.append(node('small', r.reason === 'usageLimited'
           ? 'You saw the limit reset at ' + when(r.limitResetObservedUtc) + '. The host cleared the seat hold at ' + when(r.seatHoldClearedUtc) + '.'
+          : r.reason === 'unknown' ? 'Poe confirmed at ' + when(r.clientEndedUtc) + ' that the agent\'s program was no longer running. The turn was not sent again.'
           : 'You confirmed the seat signed in again. The host saw it Ready at ' + when(r.readyObservedUtc) + '.'));
         return li;
       }));
@@ -264,7 +267,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
   function holdView(a, h, id, kept) {
     const li = node('li', ''); li.dataset.room = h.roomId.toLowerCase(); li.dataset.hold = String(h.sequence);
     li.append(node('strong', fixed(HOLD_REASON_TEXT, h.reason)));
-    li.append(node('small', h.sequence === 0 ? 'Recorded by an earlier build, with no room settlement.'
+    li.append(node('small', inSeat(h) ? 'Poe noted this for the account itself. No room recorded it.'
+      : h.sequence === 0 ? 'Recorded by an earlier build, with no room settlement.'
       : ['In ' + roomName(h.roomId), 'event ' + h.sequence, 'seat ' + agentName(h.agentId), 'held ' + when(h.heldUtc)].join(', ')));
     if (!h.releasable) {
       li.append(node('small', Object.hasOwn(BLOCKED_TEXT, h.blockedReason) ? BLOCKED_TEXT[h.blockedReason] : BLOCKED_GENERIC, 'guidance'));
@@ -272,27 +276,34 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     }
     const formKey = [a.accountKey, h.roomId.toLowerCase(), h.sequence, h.reason].join('|');
     const form = holdForms.get(formKey) ?? releaseForm(a, h, id);
-    form.setAttribute('aria-label', (h.reason === 'usageLimited' ? 'Release the usage hold on ' : 'Release the sign-in hold on ') + accountName(a));
+    form.setAttribute('aria-label', 'Release the ' + HOLD_TEXT[h.reason] + ' on ' + accountName(a));
     form.onsubmit = event => { event.preventDefault(); void submitRelease(form, a, h); };
     kept.set(formKey, form);
     li.append(form);
     return li;
   }
   function releaseForm(a, h, id) {
-    const usage = h.reason === 'usageLimited';
+    const usage = h.reason === 'usageLimited', unknown = h.reason === 'unknown';
     const form = document.createElement('form'); form.className = 'release-form'; form.noValidate = true;
     if (usage) {
       const input = document.createElement('input'); input.type = 'datetime-local'; input.name = 'reset'; input.id = 'release-reset-' + id; input.step = '60';
-      input.min = localMinute(Math.floor(Date.parse(h.heldUtc) / 60000) * 60000 + 60000);
+      if (h.heldUtc !== null) input.min = localMinute(Math.floor(Date.parse(h.heldUtc) / 60000) * 60000 + 60000);
       const label = node('label', 'When you saw the limit reset on the provider\'s plan page (your local time)'); label.htmlFor = input.id;
       form.append(label, input);
     }
     const box = document.createElement('input'); box.type = 'checkbox'; box.name = 'confirm'; box.id = 'release-confirm-' + id;
+    if (unknown) {
+      const told = node('p', 'Poe has checked that the agent\'s program is no longer running. The turn may have been done, or have used part of your plan, without Poe seeing its result. ' +
+        'Poe will not send it again. Release the hold to let this account take new turns.');
+      told.id = 'release-told-' + id; box.setAttribute('aria-describedby', told.id);
+      form.append(told);
+    }
     const attest = document.createElement('label'); attest.className = 'attest'; attest.htmlFor = box.id;
     attest.append(box, document.createTextNode(usage ? 'I checked the provider\'s plan page and the limit has reset.'
+      : unknown ? 'I accept that Poe does not know how this turn ended.'
       : 'I signed this seat\'s Windows account in to its provider again and restarted the host.'));
     const error = node('p', '', 'release-error'); error.setAttribute('role', 'alert');
-    const button = node('button', usage ? 'Release usage hold' : 'Release sign-in hold', 'primary'); button.type = 'submit';
+    const button = node('button', 'Release ' + HOLD_TEXT[h.reason], 'primary'); button.type = 'submit';
     const row = node('div', '', 'submit-row'); row.append(node('span', 'No provider is contacted.'), button);
     form.append(attest, error, row);
     return form;
@@ -322,8 +333,9 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
         renderRoster();
         accountHeading(account.accountKey)?.focus();
       }
-      notice('Released the ' + (hold.reason === 'usageLimited' ? 'usage' : 'sign-in') + ' hold on ' + accountName(account) +
-        '. The room that stopped on it stays cancel-only: cancel it, then create a new room.');
+      notice('Released the ' + HOLD_TEXT[hold.reason] + ' on ' + accountName(account) + (inSeat(hold) ? '. No room recorded it, so the release history does not list it.'
+        : '. The room that stopped on it stays cancel-only: cancel it, then create a new room.') +
+        (receipt.account.holds.length ? ' The account has another hold, listed below.' : ''));
       void refresh();
     } catch (e) {
       attempts.settle(signature, e);
@@ -461,8 +473,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       // Already said above. A turn that failed says nothing of a hold.
       if (named && SEAT_HOLD_REASONS.has(room.reason) && same(at.agentId, p.agentId)) continue;
       if (a?.quota === 'held') {
-        const label = 'Usage hold on ' + seatName(room, p.agentId) + '.';
-        lines.push(stopped ? label : label + ' The room cannot resume until the owner clears it; there is no paid fallback.');
+        const unknown = a.reason === 'peer.turnUnknown', label = (unknown ? 'An unknown outcome holds ' : 'Usage hold on ') + seatName(room, p.agentId) + '.';
+        lines.push(stopped ? label : label + ' The room cannot resume until the owner clears it' + (unknown ? '.' : '; there is no paid fallback.'));
       } else if (!stopped && a && !selectable(a)) lines.push(seatName(room, p.agentId) + ' is not ready: ' + guidance(a));
     }
     return lines.join(' ');
@@ -597,8 +609,8 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
     el('room-agents').textContent = RUNTIME_TAG[room.execution] + ' agents'; el('room-agents').dataset.runtime = room.execution; el('room-agents').hidden = false;
     const lines = trouble(room);
     prose(el('room-hold'), lines); el('stopped').hidden = !lines; el('stopped-title').textContent = stateText(room);
-    // A room stopped on a usage or sign-in hold links to its account's recovery when the host offers it (#199).
-    el('room-recovery').hidden = !(room.state === 'paused' && SEAT_HOLD_REASONS.has(room.reason) && holdsSupported === true);
+    // A room stopped with a hold on an account links to that account's recovery when the host offers it (#199).
+    el('room-recovery').hidden = !(room.state === 'paused' && ACCOUNT_HOLD_REASONS.has(room.reason) && holdsSupported === true);
 
     // Like the list, built again only when it changed.
     const controls = el('actions'), wanted = [...['start', 'resume', 'pause', 'cancel'].filter(a => actions.includes(a)), closed && 'again'].filter(Boolean);
@@ -710,7 +722,7 @@ export async function bootAlpha({ workspace, startV1, fetcher = fetch, interval 
       // Account holds are read for the overview, and for a room stopped on a hold so it can link to its recovery. A 404
       // (a host without #199) hides the section; anything else invalid withholds the page like every other read.
       let accounts;
-      if (!view || (room?.state === 'paused' && SEAT_HOLD_REASONS.has(room.reason))) {
+      if (!view || (room?.state === 'paused' && ACCOUNT_HOLD_REASONS.has(room.reason))) {
         const data = await read(HOLDS_PATH);
         accounts = data === null ? null : parseAccountHolds(data, nextStatus);
       }

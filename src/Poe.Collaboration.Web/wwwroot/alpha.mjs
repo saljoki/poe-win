@@ -65,6 +65,8 @@ export const STUCK_REASONS = new Set(['peer.turnUnknown', 'engine.recoveredUnkno
 // Settlements that say something about the seats themselves: the seats stay unselectable in this session even if
 // the catalog still reports them available.
 export const SEAT_HOLD_REASONS = new Set(['peer.usageLimited', 'peer.authRequired']);
+// Settlements that leave a hold on the seat's account. Such a room links to the list on which the owner releases it.
+export const ACCOUNT_HOLD_REASONS = new Set([...SEAT_HOLD_REASONS, 'peer.turnUnknown', 'engine.recoveredUnknown']);
 // A paused room whose time ran out. The host takes a note for it, but no turn can follow.
 export const isExpired = room => room.state === 'paused' && !room.allowedActions.includes('resume') && room.deadlineUtc !== null &&
   Date.parse(room.deadlineUtc) <= Date.now();
@@ -216,7 +218,6 @@ const PROVIDERS = new Set(Object.keys(PROVIDER_TEXT));
 const SEAT_AVAILABILITY = new Set(['ready', 'authRequired', 'usageHeld', 'denied', 'unavailable', 'unknown']);
 const USAGE_HOLD = new Set(['held', 'clear', 'unended', 'unreadable']);
 const HOLD_REASONS = new Set(['usageLimited', 'authRequired', 'unknown']);
-const RELEASE_REASONS = new Set(['usageLimited', 'authRequired']);
 // SeatHoldKey.Id (A02, #175): the provider, then the local account SID. Mirrors AlphaAccounts.IsHoldKey.
 const HOLD_KEY = new RegExp('^(?:' + [...PROVIDERS].join('|') + ')-S-1-5-21-(?:[1-9][0-9]{0,9}-){3}[1-9][0-9]{0,9}$');
 const exactly = (o, names) => isObject(o) && Object.keys(o).length === names.length && names.every(n => Object.hasOwn(o, n));
@@ -235,43 +236,50 @@ function instant(v) {
   return (BigInt(ms) - BigInt(offset) * 60000n) * 10000n + BigInt((m[7] ?? '').padEnd(7, '0'));
 }
 const holdId = (roomId, sequence) => key(roomId) + '#' + sequence;
+// A hold with sequence 0 has no room, seat or time. Only the seat's own record has it: a usage limit noted for a turn that was
+// stopped, or a launch from an earlier run whose end was not saved. The one other row with sequence 0 is an index row that no
+// retained settlement explains. Nothing can release that one, and its blocked reason tells the two apart.
+export const inSeat = h => h.sequence === 0 && h.blockedReason !== 'hold.unknown';
 
-function parseHold(h, account) {
+function parseHold(h) {
   need(exactly(h, ['roomId', 'sequence', 'reason', 'agentId', 'heldUtc', 'releasable', 'blockedReason']) && int(h.sequence, 0, Number.MAX_SAFE_INTEGER) &&
     HOLD_REASONS.has(h.reason) && typeof h.releasable === 'boolean' && optCode(h.blockedReason) && h.releasable === (h.blockedReason === null));
-  // Sequence 0 is a legacy index row that no retained settlement explains: always Unknown, with no seat or time.
-  if (h.sequence === 0) need(h.reason === 'unknown' && h.agentId === null && h.heldUtc === null && (h.roomId === ZERO_ID || validId(h.roomId)));
+  if (h.sequence === 0) need(h.roomId === ZERO_ID && h.agentId === null && h.heldUtc === null && (h.reason === 'unknown' || h.reason === 'usageLimited' && inSeat(h)));
   else need(validId(h.roomId) && validId(h.agentId) && instant(h.heldUtc) !== null);
-  // The host offers a release only for the account's one current, explained, non-Unknown hold.
-  if (h.releasable) need(h.reason !== 'unknown' && h.sequence > 0 && account.holds.length === 1 && seatAllows(h.reason, account.seat));
   return h;
 }
 
 // Codex review of #205, finding 3: what a releasable row implies about the seat the host reports with it. The host decides
 // both from one observation (AlphaHoldRecovery.SeatBlocked) and shows the most limiting seat: Unknown, then a status it could
-// not read ('seat.unavailable', its own code), then any other that is not Ready. A usage hold needs a readable seat record
-// with no unended launch and no Unknown seat; a sign-in hold needs every seat Ready.
+// not read ('seat.unavailable', its own code), then any other that is not Ready. Every release needs a readable seat record, and
+// an Unknown needs no more than that here. A usage hold needs no Unknown seat, and a sign-in hold needs every seat Ready. But a
+// seat also reports Unknown while its record has a launch without an end, and the release ends that launch first.
 function seatAllows(reason, seat) {
+  if (seat.usageHold === 'unreadable') return false;
+  if (reason === 'unknown') return true;
   if (seat.availability === 'unavailable' && seat.code === 'seat.unavailable') return false;
-  return reason === 'usageLimited' ? (seat.usageHold === 'held' || seat.usageHold === 'clear') && seat.availability !== 'unknown'
-    : seat.availability === 'ready';
+  return seat.availability === 'unknown' ? seat.usageHold === 'unended' : reason === 'usageLimited' || seat.availability === 'ready';
 }
 
 function parseRelease(r, previous) {
   need(exactly(r, ['sequence', 'roomId', 'holdSequence', 'reason', 'agentId', 'heldUtc', 'releasedUtc', 'limitResetObservedUtc',
-    'seatHoldClearedUtc', 'signInConfirmed', 'readyObservedUtc']) && int(r.sequence, previous + 1, Number.MAX_SAFE_INTEGER) && validId(r.roomId) &&
-    int(r.holdSequence, 1, Number.MAX_SAFE_INTEGER) && RELEASE_REASONS.has(r.reason) && validId(r.agentId) && typeof r.signInConfirmed === 'boolean');
+    'seatHoldClearedUtc', 'signInConfirmed', 'readyObservedUtc', 'clientEndedUtc']) && int(r.sequence, previous + 1, Number.MAX_SAFE_INTEGER) && validId(r.roomId) &&
+    int(r.holdSequence, 1, Number.MAX_SAFE_INTEGER) && HOLD_REASONS.has(r.reason) && validId(r.agentId) && typeof r.signInConfirmed === 'boolean');
   const held = instant(r.heldUtc), released = instant(r.releasedUtc);
   need(held !== null && released !== null);
   // Each release carries exactly the attestation and evidence of its reason (alpha-room-recovery.md), in the order the store
   // writes them (AlphaHoldPersistence, Codex review of #205, finding 2). Usage: the hold, then the attested reset, then the
-  // seat hold cleared, then the release. Sign-in: Ready seen between the hold and the release.
+  // seat hold cleared, then the release. Sign-in: Ready seen between the hold and the release. Unknown: the client confirmed as
+  // ended, then the release; the hold may have a later time, because the host's clock may have been ahead when it began.
   if (r.reason === 'usageLimited') {
     const reset = instant(r.limitResetObservedUtc), cleared = instant(r.seatHoldClearedUtc);
-    need(!r.signInConfirmed && r.readyObservedUtc === null && reset !== null && cleared !== null && held < reset && reset <= cleared && cleared <= released);
+    need(!r.signInConfirmed && r.readyObservedUtc === null && r.clientEndedUtc === null && reset !== null && cleared !== null && held < reset && reset <= cleared && cleared <= released);
+  } else if (r.reason === 'unknown') {
+    const ended = instant(r.clientEndedUtc);
+    need(r.limitResetObservedUtc === null && r.seatHoldClearedUtc === null && !r.signInConfirmed && r.readyObservedUtc === null && ended !== null && ended <= released);
   } else {
     const ready = instant(r.readyObservedUtc);
-    need(r.limitResetObservedUtc === null && r.seatHoldClearedUtc === null && r.signInConfirmed && ready !== null && held <= ready && ready <= released);
+    need(r.limitResetObservedUtc === null && r.seatHoldClearedUtc === null && r.signInConfirmed && r.clientEndedUtc === null && ready !== null && held <= ready && ready <= released);
   }
   return r;
 }
@@ -286,7 +294,13 @@ export function parseAccount(a, status = null) {
   need(exactly(a.seat, ['availability', 'code', 'usageHold']) && SEAT_AVAILABILITY.has(a.seat.availability) && optCode(a.seat.code) && USAGE_HOLD.has(a.seat.usageHold));
   need(Array.isArray(a.holds) && a.holds.length <= 64 && Array.isArray(a.releases) && a.releases.length <= 1024);
   const current = new Set();
-  for (const h of a.holds) { parseHold(h, a); need(!current.has(holdId(h.roomId, h.sequence))); current.add(holdId(h.roomId, h.sequence)); }
+  for (const h of a.holds) { parseHold(h); if (h.sequence > 0) { need(!current.has(holdId(h.roomId, h.sequence))); current.add(holdId(h.roomId, h.sequence)); } }
+  // The seat's record adds one hold at most, which its state must show: a limit beside holds of another kind, or an Unknown alone.
+  const own = a.holds.filter(inSeat), others = a.holds.filter(h => !inSeat(h));
+  need(own.length <= 1 && own.every(h => h.reason === 'usageLimited' ? ['held', 'unended'].includes(a.seat.usageHold) && others.every(o => o.reason !== h.reason)
+    : a.seat.usageHold === 'unended' && !others.length));
+  // The host offers a release for that one, and for any other hold only if the account has no second one.
+  for (const h of a.holds) if (h.releasable) need((inSeat(h) || others.length === 1) && seatAllows(h.reason, a.seat));
   let previous = 0;
   for (const r of a.releases) {
     parseRelease(r, previous); previous = r.sequence;
@@ -311,12 +325,18 @@ export function parseAccountHolds(data, status = null) {
 
 // POST /account-holds/release → {release, account}. The receipt must answer the request that was sent, for the hold the
 // operator acted on: the same account, room, turn, reason, seat and hold time; the same record in the account's history, with
-// the attestation that was sent; and the hold no longer current (Codex review of #205, finding 2).
+// the attestation that was sent; and the hold no longer current (Codex review of #205, finding 2). For a hold that only the
+// seat's record had there is no record of the release: it is null, and the hold is gone from the list.
 export function parseReleaseReceipt(data, request, hold, status = null) {
-  need(exactly(data, ['release', 'account']) &&
-    exactly(data.release, ['sequence', 'roomId', 'holdSequence', 'reason', 'agentId', 'heldUtc', 'releasedUtc']));
+  need(exactly(data, ['release', 'account']));
   const r = data.release;
-  need(int(r.sequence, 1, Number.MAX_SAFE_INTEGER) && validId(r.roomId) && int(r.holdSequence, 1, Number.MAX_SAFE_INTEGER) && RELEASE_REASONS.has(r.reason) &&
+  if (request.sequence === 0) {
+    need(r === null && isObject(hold) && inSeat(hold) && hold.reason === request.reason);
+    need(parseAccount(data.account, status).accountKey === request.accountKey && !data.account.holds.some(h => inSeat(h) && h.reason === request.reason));
+    return data;
+  }
+  need(exactly(r, ['sequence', 'roomId', 'holdSequence', 'reason', 'agentId', 'heldUtc', 'releasedUtc']));
+  need(int(r.sequence, 1, Number.MAX_SAFE_INTEGER) && validId(r.roomId) && int(r.holdSequence, 1, Number.MAX_SAFE_INTEGER) && HOLD_REASONS.has(r.reason) &&
     validId(r.agentId) && instant(r.heldUtc) !== null && instant(r.releasedUtc) !== null);
   need(key(r.roomId) === key(request.roomId) && r.holdSequence === request.sequence && r.reason === request.reason);
   need(isObject(hold) && validId(hold.agentId) && key(hold.roomId) === key(r.roomId) && hold.sequence === r.holdSequence && hold.reason === r.reason &&
@@ -327,7 +347,7 @@ export function parseReleaseReceipt(data, request, hold, status = null) {
   need(x !== undefined && key(x.roomId) === key(r.roomId) && x.holdSequence === r.holdSequence && x.reason === r.reason && key(x.agentId) === key(r.agentId) &&
     instant(x.heldUtc) === instant(r.heldUtc) && instant(x.releasedUtc) === instant(r.releasedUtc));
   if (r.reason === 'usageLimited') need(instant(x.limitResetObservedUtc) === instant(request.limitResetObservedUtc));
-  else need(request.signInConfirmed === true);
+  else need(r.reason === 'unknown' || request.signInConfirmed === true);
   return data;
 }
 
@@ -339,17 +359,21 @@ export function releasedRooms(accounts) {
 }
 
 // The operator's attestation for one releasable hold, checked before anything is sent. The reset time is the operator's
-// local time from a datetime-local input; it must be after the hold and not in the future, and is sent as UTC.
+// local time from a datetime-local input; it must be after the hold and not in the future, and is sent as UTC. A limit that only
+// the seat's record has shows no time, so there the host alone checks that the reset came after it. An Unknown is released on
+// the host's own confirmation, so the operator's is asked for and not sent.
 export function releaseRequest(account, hold, { resetLocal = '', confirmed = false } = {}, now = Date.now()) {
-  if (!hold.releasable || !RELEASE_REASONS.has(hold.reason)) return { error: 'This hold cannot be released from the dashboard.' };
+  if (!hold.releasable || !HOLD_REASONS.has(hold.reason)) return { error: 'This hold cannot be released from the dashboard.' };
   const fields = { accountKey: account.accountKey, roomId: key(hold.roomId), sequence: hold.sequence, reason: hold.reason };
   if (hold.reason === 'usageLimited') {
     const reset = typeof resetLocal === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?$/.test(resetLocal) ? new Date(resetLocal) : null;
     if (!reset || !Number.isFinite(reset.valueOf())) return { error: 'Enter the time you saw the limit reset on the provider\'s plan page.' };
-    if (BigInt(reset.valueOf()) * 10000n <= instant(hold.heldUtc)) return { error: 'The reset must be later than the time the hold began.' };
+    if (hold.heldUtc !== null && BigInt(reset.valueOf()) * 10000n <= instant(hold.heldUtc)) return { error: 'The reset must be later than the time the hold began.' };
     if (reset.valueOf() > now) return { error: 'The reset time cannot be in the future.' };
     if (!confirmed) return { error: 'Confirm that you checked the provider\'s plan page.' };
     fields.limitResetObservedUtc = reset.toISOString();
+  } else if (hold.reason === 'unknown') {
+    if (!confirmed) return { error: 'Confirm that you accept an unknown result for this turn.' };
   } else {
     if (!confirmed) return { error: 'Confirm that the seat account signed in again and the host was restarted.' };
     fields.signInConfirmed = true;
@@ -359,22 +383,25 @@ export function releaseRequest(account, hold, { resetLocal = '', confirmed = fal
 
 export const SEAT_TEXT = { ready: 'Ready', authRequired: 'Needs sign-in', usageHeld: 'On a usage hold', denied: 'Refused by policy',
   unavailable: 'Status unavailable', unknown: 'Outcome unknown' };
-export const USAGE_HOLD_TEXT = { held: 'seat record held', clear: 'seat record clear', unended: 'seat record shows a launch that has not ended',
+export const USAGE_HOLD_TEXT = { held: 'seat record held', clear: 'seat record clear', unended: 'seat record has a launch without an end',
   unreadable: 'seat record cannot be read' };
 export const HOLD_REASON_TEXT = { usageLimited: 'Usage limit', authRequired: 'Sign-in failure', unknown: 'Unknown outcome' };
+// The same as a name in a sentence: "Release the usage hold on …".
+export const HOLD_TEXT = { usageLimited: 'usage hold', authRequired: 'sign-in hold', unknown: 'unknown-outcome hold' };
 export const BLOCKED_TEXT = {
-  'hold.unknown': 'An Unknown outcome holds this account. It is never released here; it needs the owner\'s incident process.',
+  'hold.unknown': 'An unknown outcome keeps this account held, and it cannot be released here: either no room recorded it, or there is another hold beside it. The room recovery guide says more.',
   'hold.legacy': 'An earlier build recorded a hold for this account. It is not released here; it needs the owner\'s incident process.',
   'hold.multiple': 'This account has more than one current hold, so none of them is released here. It needs the owner\'s incident process.',
-  'seat.unended_launch': 'The seat record shows a launch that has not ended. That is an Unknown outcome and needs the owner\'s incident process.',
+  'hold.clock_behind': 'This computer\'s clock shows an earlier time than when the hold began. Correct the clock, then look here again.',
+  'seat.client_unconfirmed': 'Poe has not confirmed yet that the agent\'s program has stopped, so the hold stays. Restart Poe, then look here again. If that does not help, restart Windows: choose Restart, because Shut down may not end every program.',
   'seat.usage_hold_unreadable': 'The host cannot read the seat record. The hold stays until it can.',
-  'seat.unknown': 'A seat on this account reports an Unknown outcome, so the hold stays.',
+  'seat.unknown': 'A seat on this account reports an unknown outcome, so the hold stays. Restart Poe, then look here again.',
   'seat.unavailable': 'The host cannot read the status of a seat on this account. The hold stays until it can.',
   'seat.not_ready': 'A seat on this account is not Ready. Sign the seat account in again and restart the host first.'
 };
 export const BLOCKED_GENERIC = 'This hold cannot be released from the dashboard.';
 export const RELEASE_ERROR_TEXT = {
-  denied: 'The host refused this release. The reset must be after the hold and not in the future, and Unknown, earlier-build or unended-launch holds are never released here.',
+  denied: 'The host refused this release. A reset time must be after the hold and not in the future. A hold from an earlier build, or an unknown outcome beside another hold, is not released here.',
   staleVersion: 'The holds changed. Review the refreshed list before acting again.',
   conflict: 'The holds changed. Review the refreshed list before acting again.',
   invalidState: 'The holds changed. Review the refreshed list before acting again.',
@@ -417,6 +444,7 @@ export const REASON_TEXT = {
   'engine.checkFailed': 'one of the host\'s own checks failed',
   'engine.invalidOutcome': 'its answer did not have a form that the host accepts',
   stuck: 'A turn did not settle successfully, so this room can only be cancelled.',
+  unknownHeld: 'Held after a turn with an unknown outcome, until the owner releases the account.',
   seatHeld: 'A recent room paused on this seat with a usage limit or sign-in problem. It is offered again once the host lists the owner\'s release of that hold.'
 };
 export const KIND_TEXT = { assessment: 'First view', peerRequest: 'Question', peerReply: 'Reply', synthesis: 'Answer', steer: 'Note' };
