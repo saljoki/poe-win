@@ -167,8 +167,9 @@ internal sealed class AlphaHoldRecovery
                 try { ended = group[0].EndLaunches(earlier[request.AccountKey]); }
                 catch (Exception error) when (error is not OutOfMemoryException) { throw new ContractException(ErrorCode.Unavailable); }
                 if (!ended) throw new ContractException(ErrorCode.InvalidState);
-                // A fresh read must show that no launch is left. What the seats report without it decides the rest.
-                observed = await ObserveAsync(group, ct);
+                // A fresh read must show that no launch is left. What the seats report without it decides the rest. From here on the
+                // release is finished even if the request goes away: the seat's record has changed.
+                observed = await ObserveAsync(group, CancellationToken.None);
                 if (observed.Usage == "unended") throw new ContractException(ErrorCode.Unavailable);
                 if (SeatBlocked(hold, observed) is { } still) throw new ContractException(still.Code);
             }
@@ -182,14 +183,13 @@ internal sealed class AlphaHoldRecovery
                 catch (ArgumentException) { throw new ContractException(ErrorCode.Denied); }
                 catch (Exception error) when (error is not OutOfMemoryException) { throw new ContractException(ErrorCode.Unavailable); }
                 // Release the store hold only after a fresh read proves the seat hold is clear.
-                if (Read(seat) is not { Held: false, Pending.Count: 0 }) throw new ContractException(ErrorCode.Unavailable);
+                if ((await ObserveAsync(group, CancellationToken.None)).Usage != "clear") throw new ContractException(ErrorCode.Unavailable);
                 evidence = new(SeatHoldClearedUtc: cleared);
             }
             // No launch is pending any more, and the store pre-check required the owner's sign-in confirmation for a sign-in hold,
             // where every seat was just observed Ready.
             else evidence = hold.Reason == AlphaHoldReason.Unknown ? new(ClientEndedUtc: clock.GetUtcNow()) : new(ReadyObservedUtc: clock.GetUtcNow());
             if (seatOnly) return (null, await ViewAsync(group, CancellationToken.None));
-            // After the seat-side write, finish the store write even if the request goes away.
             var release = await rooms.ReleaseHoldAsync(owner, key, request, evidence, CancellationToken.None);
             return (release, await ViewAsync(group, CancellationToken.None));
         }
@@ -201,17 +201,10 @@ internal sealed class AlphaHoldRecovery
         var stored = await rooms.GetAccountHoldsAsync(owner, accountOf(group[0].Key.Id), ct);
         var hold = SeatOnly(stored, await ObserveAsync(group, ct)) ?? throw new ContractException(ErrorCode.StaleVersion);
         if (request.Reason != hold.Reason) throw new ContractException(ErrorCode.Denied);
-        if (request.SignInConfirmed || request.LimitResetObservedUtc is not null != (hold.Reason == AlphaHoldReason.UsageLimited))
+        if (request.SignInConfirmed || request.LimitResetObservedUtc is not null != (hold.Reason == AlphaHoldReason.UsageLimited) ||
+            request.LimitResetObservedUtc is { Offset.Ticks: not 0 })
             throw new ContractException(ErrorCode.InvalidInput);
         return hold;
-    }
-
-    static SeatUsageHoldState Read(IAlphaSeatAccount seat)
-    {
-        SeatUsageHoldState? state;
-        try { state = seat.ReadUsageHold(); }
-        catch (Exception error) when (error is not OutOfMemoryException) { throw new ContractException(ErrorCode.Unavailable); }
-        return state is { Pending: not null } ? state : throw new ContractException(ErrorCode.Unavailable);
     }
 
     // What the key's A02 record and each of its seats report now. Left: every unended launch is from before this host opened.
@@ -229,12 +222,11 @@ internal sealed class AlphaHoldRecovery
         {
             if (group[0].ReadUsageHold() is { Pending: { } pending } state)
             {
-                (limited, left) = (state.Held ? state.HeldUtc ?? DateTimeOffset.UnixEpoch : null, pending.All(p => before.Contains(p.Launch)));
-                ended = pending.Count == 0 || left && group[0].LaunchesEnded(before);
-                usage = pending.Count != 0 ? "unended" : state.Held ? "held" : "clear";
+                (usage, limited, left, ended) = (pending.Count != 0 ? "unended" : state.Held ? "held" : "clear",
+                    state.Held ? state.HeldUtc ?? DateTimeOffset.UnixEpoch : null, pending.All(p => before.Contains(p.Launch)), group[0].LaunchesEnded(before));
             }
         }
-        catch (Exception error) when (error is not OutOfMemoryException) { (usage, limited, left, ended) = ("unreadable", null, false, false); }
+        catch (Exception error) when (error is not OutOfMemoryException) { }
         var statuses = ImmutableArray.CreateBuilder<NativeSeatStatus?>();
         foreach (var seat in group)
         {
