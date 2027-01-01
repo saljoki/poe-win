@@ -149,7 +149,8 @@ internal static class AlphaHostHoldChecks
     // The process list of the fixture machine. The seat worker of every recorded launch is in it until a check ends it.
     internal sealed class FixtureProcesses : ISeatProcessProbe
     {
-        public const uint Worker = 4712;
+        // No number that this test process can have, which would count as ended: Linux stays below it, and those of Windows are multiples of 4.
+        public const uint Worker = 4_194_305;
         public readonly List<SeatProcess> Running = [new(4, 0, "System", null), new(Worker, 4, "poe-seat-worker.exe", null)];
         public bool Fails;
         public IReadOnlyList<SeatProcess> List() => Fails ? throw new IOException("Fixture process list fault.") : [.. Running];
@@ -1140,8 +1141,8 @@ internal static class AlphaHostHoldChecks
         }
     }
 
-    // An Unknown beside another hold keeps the account held, whichever of them a request names: a second Unknown, an index row that no
-    // settlement explains, or a hold from before the seat was bound to its key. Their clients have all ended.
+    // An Unknown beside another hold keeps the account held, whichever of them a request names: a second Unknown, or a hold from before
+    // the seat was bound to its key. So does an index row that no settlement explains. Their clients have all ended.
     static async Task CheckUnknownBesideAnotherAsync(X509Certificate2 server, X509Certificate2 peer)
     {
         Guid partner = AlphaRooms.FixtureAgent(1);
@@ -1180,12 +1181,12 @@ internal static class AlphaHostHoldChecks
                 var (two, unexplained) = (await Shown(CodexKey), await Shown(OtherKey));
                 List<int> answers = [];
                 foreach (var hold in two) answers.Add((await Send(listener, peer, Release, Named(CodexKey, hold, bench.Clock.GetUtcNow()))).Status);
-                answers.Add((await Send(listener, peer, Release, Named(OtherKey, unexplained.Single(), bench.Clock.GetUtcNow()))).Status);
+                var row = await Send(listener, peer, Release, Named(OtherKey, unexplained.Single(), bench.Clock.GetUtcNow()));
                 Check(two.Length == 2 && two.All(h => h is { Reason: "unknown", Releasable: false, BlockedReason: AlphaHoldRecovery.Unknown }) &&
-                    answers.SequenceEqual([403, 403, 409]) && (await Shown(CodexKey)).SequenceEqual(two),
+                    answers.SequenceEqual([403, 403]) && (await Shown(CodexKey)).SequenceEqual(two),
                     "hold recovery (unknown): two lost turns on one account keep it held, and neither can be released");
                 Check(unexplained.Single() is { Sequence: 0, AgentId: null, HeldUtc: null, Reason: "unknown", Releasable: false, BlockedReason: AlphaHoldRecovery.Unknown } &&
-                    (await Shown(OtherKey)).SequenceEqual(unexplained) && bound.All(s => s.Ends == 0 && s.Record().Pending.Count == 1),
+                    row.Status == 409 && (await Shown(OtherKey)).SequenceEqual(unexplained) && bound.All(s => s.Ends == 0 && s.Record().Pending.Count == 1),
                     "hold recovery (unknown): an index row that no lost turn explains is listed and can never be released");
                 await app.StopAsync();
             }
