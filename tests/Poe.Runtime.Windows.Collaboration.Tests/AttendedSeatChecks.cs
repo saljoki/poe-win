@@ -795,9 +795,8 @@ internal static class AttendedSeatChecks
         }
     }
 
-    // The runner's turn path is NativeTranscript.CaptureAsync over the child's pipes; these feed it the bytes a client could write.
     // #176: the Windows runner gives every client to the seat's record while it is still suspended, and refuses the launch when the
-    // record does not take it (the attended drill). Here a stand-in does the same: what it meets on either side is the seat itself.
+    // record does not take it (the attended drill). Here a stand-in runner does the same between the real seat and its real record.
     static async Task Recording(Action<bool, string> check, NativeFamily family)
     {
         string f = Name(family);
@@ -833,6 +832,7 @@ internal static class AttendedSeatChecks
         }
     }
 
+    // The runner's turn path is NativeTranscript.CaptureAsync over the child's pipes; these feed it the bytes a client could write.
     static async Task Transcript(Action<bool, string> check, NativeFamily family)
     {
         string f = Name(family);

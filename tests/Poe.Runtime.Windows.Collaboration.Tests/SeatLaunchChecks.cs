@@ -12,7 +12,8 @@ namespace Poe.Rooms.BoundaryFixture;
 internal static class SeatLaunchChecks
 {
     const string Sid = "S-1-5-21-1111-2222-3333-1042", Image = "PoeWin.exe";
-    const uint Worker = 4321;
+    // No number that this process can have, which would count as ended: Linux stays below it, and those of Windows are multiples of 4.
+    const uint Worker = 4_194_305;
 
     // The process list. It always shows another PoeWin.
     internal sealed class Listed : ISeatProcessProbe
