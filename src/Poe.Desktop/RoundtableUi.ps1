@@ -175,7 +175,7 @@ function Add-PoeHoldRelease {
     $button, $explanation = switch -CaseSensitive ([string]$hold.op) {
         'confirmSignIn' { "I have signed in to $provider", 'Confirm after you have signed in outside Poe. Poe checks the sign-in before it sends a turn.' }
         'releaseUsage' { "My $provider limit has reset", "Choose this only after your plan's page shows that the limit has reset. Poe takes the moment you choose it as the time of the reset." }
-        'releaseUnknown' { "Release $provider", 'Poe has checked that the program is no longer running. The lost turn will not be sent again, but it may have used part of your plan.' }
+        'releaseUnknown' { "Release $provider", 'Poe has checked that the program is no longer running. Its last turn will not be sent again, but it may have used part of your plan.' }
     }
     if (!$button) { return }
     $row = [Windows.Controls.DockPanel]::new()
@@ -187,7 +187,7 @@ function Add-PoeHoldRelease {
     $confirm.Content = $button
     $confirm.Margin = [Windows.Thickness]::new(14,0,0,0)
     [Windows.Controls.DockPanel]::SetDock($confirm, 'Right')
-    $confirm.add_Click({ Send-PoeRoundtableRequest $this.Tag 'Saving your confirmation…' })
+    $confirm.add_Click({ Send-PoeRoundtableRequest $this.Tag 'Releasing the hold…' })
     [void]$row.Children.Add($confirm)
     $label = [Windows.Controls.TextBlock]::new()
     $label.TextWrapping = 'Wrap'
@@ -449,7 +449,7 @@ function Complete-PoeRoundtableRequest {
                 }
                 'releaseUnknown' {
                     Set-PoeRoundtableStatus $response
-                    $roundtable.Status = 'The hold for the lost turn is released. Poe will not send that turn again.'
+                    $roundtable.Status = 'The hold is released. Poe will not send the turn again.'
                 }
                 'preview' { Set-PoeRoundtablePreview $response.preview $request }
                 default { Set-PoeRoundtableRoom $response.room $request.Op }

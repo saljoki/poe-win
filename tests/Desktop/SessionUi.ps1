@@ -145,8 +145,8 @@ foreach ($case in @(
         Label = "Claude · Choose this only after your plan's page shows that the limit has reset.*"
         Done = 'The hold for the usage limit is released. Poe cannot see the limit itself.*' }
     @{ Op = 'releaseUnknown'; Id = [guid]::Empty.ToString(); Version = 0; Button = 'Release Claude'
-        Label = 'Claude · Poe has checked that the program is no longer running. The lost turn will not be sent again*'
-        Done = 'The hold for the lost turn is released. Poe will not send that turn again.' }
+        Label = 'Claude · Poe has checked that the program is no longer running. Its last turn will not be sent again*'
+        Done = 'The hold is released. Poe will not send the turn again.' }
 )) {
     Stage-SessionReply status ([pscustomobject]@{ ok = $true; history = @(); agents = @(
         New-SessionFixtureAgent claude Claude -Ready $false -Held $true -Note 'Held: the host says why.' -Release ([pscustomobject]@{

@@ -417,7 +417,7 @@ try {
         Invoke-WindowClick $controls.EnrollmentOptions.Children[0].Children[0]
         Wait-Roundtable { $null -eq $roundtable.Request } 'the release'
         $freed = @($controls.Participants.Children | Where-Object { $_.Content.Text -clike 'Claude*' })
-        Assert-Window ($controls.SessionStatus.Text -ceq 'The hold for the lost turn is released. Poe will not send that turn again.' -and
+        Assert-Window ($controls.SessionStatus.Text -ceq 'The hold is released. Poe will not send the turn again.' -and
             $controls.EnrollmentOptions.Children.Count -eq 0 -and $freed.Count -eq 1 -and $freed[0].IsEnabled -and
             $freed[0].Content.Text -cnotmatch 'Held' -and (Get-Launches) -eq 3) 'the released reviewer can be chosen again, and the release starts nothing'
         Close-Window
