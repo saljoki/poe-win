@@ -155,6 +155,7 @@ const design = process.env.POE_DESIGN;
         const r = await route.fetch(), b = await r.json(); Object.assign(b.data.find(a => a.id === AGENTS.a), { eligibility: 'blocked', reason: 'unavailable', selectable: false });
         await route.fulfill({ response: r, json: b });
       };
+      await idle(page); // the read that opening this page started must not take the answer meant for the next one
       await page.route('**/api/v2/collaboration/agents', away, { times: 1 });
       await tick(page);
       assert.ok(await planner.isDisabled());

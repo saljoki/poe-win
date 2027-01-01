@@ -117,6 +117,8 @@ From the independent security audit of the build. None of these is reachable whi
 4. **Claude's empty `--setting-sources` value is undocumented.** The vector now also passes the documented `--restricted`. Neither has been run against a real client.
 5. **Rows still unverified in `providers.md`:** Codex skill tools reached other than through cloud skills, and the Guardian reviewer tools.
 
+**Status on 1 January 2027.** Items 1 and 3 are closed in code: the worker refuses the turn on `codex.system_config_parent` and `codex.home_env_file`. For items 4 and 5, both pinned clients have since run on Windows with these arguments, offline and without a sign-in ([captures](../collaboration/desktop-providers.md#65-windows-capture-of-the-admitted-build)). Claude Code accepted both flags and declared no tool, and Codex declared neither kind of tool. The same run confirmed item 2: an `apply_patch` read the canary file. What is left is the owner's: accept item 2 in writing, and confirm the tool list with a signed-in client in the drill (#64).
+
 #### Revision 2: PR 3b as it will be built (4 December 2026)
 
 PR 3b above stands. This section adds what the reviews of #67 and #71 and the security audit of #71 handed to it, and settles the points it left open. It is built in two changes. **3b-1** is everything needed for a room with two stand-in seats to run through the production path on a disposable Windows runner. **3b-2** is the operator drill and the operator documents. This section specifies 3b-1.
