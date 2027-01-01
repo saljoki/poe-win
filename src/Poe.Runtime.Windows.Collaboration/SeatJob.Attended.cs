@@ -214,7 +214,7 @@ internal static partial class SeatJob
         var child = StartSuspended(launch.Executable, [launch.Executable, .. launch.Arguments], job, scratch, environment, input, output, error);
         using var process = child.Process;
         using var thread = child.Thread;
-        var watch = new SeatJobWatch(() => Processes(job), recorder?.Joined);
+        using var watch = new SeatJobWatch(new ClientJob(job), recorder?.Joined);
         var exit = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         Task? writing = null;
         Task<T>? reading = null;

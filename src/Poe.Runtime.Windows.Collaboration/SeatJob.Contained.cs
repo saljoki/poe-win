@@ -83,15 +83,20 @@ internal static partial class SeatJob
         var child=StartSuspended(seat.Executable,[seat.Executable,..plan.Arguments],job,scratch,environment,input,output,error);
         using var process=child.Process;
         using var thread=child.Thread;
+        using var watch=new SeatJobWatch(new ClientJob(job),null); // No contained launch is recorded: none is ever confirmed as ended.
         bool resumed=false,stopped=false;
         async Task<bool> StopAsync()
         {
             stopped=true;
             // Terminate even after a normal exit: a descendant can still hold a pipe or the scratch.
-            return await StopTreeAsync(job,null,measured,unproven); // No contained launch is recorded: none is ever confirmed as ended.
+            return await StopTreeAsync(job,watch,measured,unproven);
         }
         // A look that fails leaves the exit unknown. The tree is ended with the conversation or at the deadline.
-        int? Exited()=>WaitForSingleObject(process,0)==0 && GetExitCodeProcess(process,out uint code)?unchecked((int)code):null;
+        int? Exited()
+        {
+            watch.Look();
+            return WaitForSingleObject(process,0)==0 && GetExitCodeProcess(process,out uint code)?unchecked((int)code):null;
+        }
         TurnResult result;
         try
         {

@@ -394,116 +394,150 @@ internal static class SeatLaunchChecks
         }
     }
 
-    // When a job's processes are told. Nothing here may disturb the turn whose loop looks.
-    static void Watch(Action<bool, string> check)
+    // A job as Windows shows it. It counts and lists a process that is ending by itself, but none any more that was terminated with a job.
+    sealed class JobStandIn : ISeatJob
     {
-        uint[] job = [];
-        Exception? fault = null, refusal = null;
-        int lists = 0;
-        var told = new List<string>();
-        IReadOnlyCollection<uint> List() { lists++; return fault is null ? job : throw fault; }
-        void Joined(IReadOnlyCollection<uint> pids) { told.Add(string.Join(' ', pids)); if (refusal is not null) throw refusal; }
-        var watch = new SeatJobWatch(List, Joined);
-        void Looks(string name, uint[] now, string? expected)
+        internal sealed class Member(JobStandIn job, uint pid, int takes) : ISeatJobProcess
         {
-            (job, lists) = (now, 0);
-            told.Clear();
-            bool threw = Throws<Exception>(() => watch.Look());
-            check(!threw && lists == 1 && told.SequenceEqual(expected is null ? [] : [expected]), "launch watch: " + name);
+            internal uint Pid => pid;
+            internal bool Listed = true, Gone, Killed;
+            internal int Open;
+            int left = takes; // How many more looks at it until it has ended, once it is ending. Below 0: never.
+            internal void End() => Gone = true;
+            public bool Ended
+            {
+                get
+                {
+                    if (Killed && !Gone && left-- == 0) Gone = true;
+                    if (Gone && job.Joins is { } next && next.Parent == pid) { job.Joins = null; job.Add(next.Pid, 0); }
+                    return Gone;
+                }
+            }
+            public void Terminate() => Killed = true;
+            public void Dispose() => Open--;
         }
-        Looks("the client is told first", [1], "1");
-        Looks("a new process is told with all the others", [1, 2], "1 2");
-        Looks("the same processes are told once", [2, 1], null);
-        Looks("a process that leaves is no news", [2], null);
-        Looks("a number that comes back is told again", [1, 2], "1 2");
-        refusal = new IOException("synthetic");
-        Looks("a refusal does not disturb the turn", [1, 2, 3], "1 2 3");
-        refusal = null;
-        Looks("what was refused is told with the next look", [1, 2, 3], "1 2 3");
-        fault = new Win32Exception(234);
-        Looks("a job that cannot be listed does not disturb the turn", [1, 2, 3, 4], null);
-        fault = null;
-        Looks("and is listed again with the next look", [1, 2, 3, 4], "1 2 3 4");
-        Looks("an empty job is no news", [], null);
-        told.Clear();
-        watch.Look([4, 5]);
-        check(told.SequenceEqual(["4 5"]), "launch watch: what is left of a job that lists nothing any more is told");
-        lists = 0;
-        new SeatJobWatch(List, null).Look();
-        check(lists == 0, "launch watch: without a record nothing is listed");
-    }
 
-    // A job as Windows shows it: once terminated it counts and lists nothing, and each process ends in its own time.
-    sealed class JobStandIn(params (uint Pid, int Ends)[] processes) : ISeatJobTree
-    {
-        readonly List<string> steps = [];
-        int looks, open;
-        bool terminated;
+        internal readonly List<Member> All = [];
+        internal readonly List<string> Told = [];
+        internal (uint Parent, uint Pid)? Joins; // A process that its parent was still creating when it was ended.
         internal string? Refuses;
-        internal uint Counted;
-        internal string Steps => string.Join(' ', steps);
-        internal bool AllClosed => open == 0;
-        void Step(string name)
-        {
-            steps.Add(name);
-            if (name == Refuses) throw new Win32Exception(5, name);
-        }
-        public void Seal() => Step("seal");
-        public IReadOnlyCollection<uint> Processes() { Step("list"); return terminated ? [] : [.. processes.Select(p => p.Pid)]; }
+        internal Exception? Refusal;
+        internal uint Extra;
+        internal int Lists;
+        internal bool Terminated;
+        internal Member Add(uint pid, int takes) { var added = new Member(this, pid, takes); All.Add(added); return added; }
+        internal Member this[uint pid] => All.Last(m => m.Pid == pid);
+        IEnumerable<Member> Counted => All.Where(m => m.Listed && !m.Gone);
+        void Step(string name) { if (name == Refuses) throw new Win32Exception(5, name); }
+        public IReadOnlyCollection<uint> Processes() { Lists++; Step("list"); return [.. Counted.Select(m => m.Pid)]; }
         public ISeatJobProcess? Open(uint pid)
         {
             Step("open" + pid);
-            int ends = processes.Single(p => p.Pid == pid).Ends;
-            if (ends < 0) return null;
-            open++;
-            return new Member(this, ends);
+            if (Counted.FirstOrDefault(m => m.Pid == pid) is not { } member) return null;
+            member.Open++;
+            return member;
         }
-        public void Terminate() { terminated = true; Step("terminate"); }
-        public uint Active() { looks++; if (Refuses == "count") throw new Win32Exception(5, "count"); return Counted; }
-        // Ends: how many looks later it has ended. -1: it had gone before it could be opened.
-        sealed class Member(JobStandIn job, int ends) : ISeatJobProcess
+        public uint Active() { Step("count"); return (uint)Counted.Count() + Extra; }
+        public void Terminate()
         {
-            public bool Ended => job.terminated && job.looks > ends;
-            public void Dispose() => job.open--;
+            Terminated = true;
+            foreach (var member in All) { member.Listed = false; member.Killed = true; }
+            Step("end");
         }
+        internal void Joined(IReadOnlyCollection<uint> pids) { Told.Add(string.Join(' ', pids.Order())); if (Refusal is { } refusal) throw refusal; }
     }
 
-    // The proof that a client's tree has ended, and what is told and recorded without one.
+    // When a job's processes are told. Nothing here may disturb the turn whose loop looks.
+    static void Watch(Action<bool, string> check)
+    {
+        var job = new JobStandIn();
+        var watch = new SeatJobWatch(job, job.Joined);
+        void Looks(string name, string? expected)
+        {
+            job.Lists = 0;
+            job.Told.Clear();
+            bool threw = Throws<Exception>(watch.Look);
+            check(!threw && job.Lists == 1 && job.Told.SequenceEqual(expected is null ? [] : [expected]), $"launch watch: {name} ({string.Join(", ", job.Told)})");
+        }
+        job.Add(1, 0);
+        Looks("the client is told first", "1");
+        job.Add(2, 0);
+        Looks("a new process is told with all the others", "1 2");
+        Looks("the same processes are told once", null);
+        job[1].End();
+        Looks("a process that has ended is no news", null);
+        check(job[1].Open == 0 && job[2].Open == 1, "launch watch: a process stays open only until it has ended");
+        job.Add(1, 0);
+        Looks("a number that comes back is told again", "1 2");
+        job.Add(3, 0);
+        job.Refusal = new IOException("synthetic");
+        Looks("a refusal does not disturb the turn", "1 2 3");
+        job.Refusal = null;
+        Looks("what was refused is told with the next look", "1 2 3");
+        job.Add(4, 0);
+        job.Refuses = "list";
+        Looks("a job that cannot be listed does not disturb the turn", null);
+        job.Refuses = "open4";
+        Looks("a process that cannot be opened is told all the same", "1 2 3 4");
+        job.Refuses = null;
+        Looks("and is opened with the next look", null);
+        check(job[4].Open == 1, "launch watch: that process is open now");
+        job[2].Listed = false; // The client has terminated it through a job of its own.
+        job.Add(5, 0);
+        Looks("a process that the job has forgotten before it has ended is still told", "1 2 3 4 5");
+        foreach (var member in job.All) member.End();
+        Looks("an empty job is no news", null);
+        job.Add(6, 0);
+        new SeatJobWatch(job, null).Look();
+        check(job.Told.Count == 0 && job[6].Open == 1, "launch watch: without a record nothing is told, but the process is opened");
+    }
+
+    // The proof that a client's tree has ended, and what is done, told and reported without one.
     static async Task Tree(Action<bool, string> check)
     {
-        const int Never = int.MaxValue;
-        const string Whole = "seal list open1 open2 terminate";
-        static JobStandIn Job(int first, int second) => new((1, first), (2, second));
-        static JobStandIn Refusing(string step, int first = 0) => new((1, first), (2, 0)) { Refuses = step };
-        foreach (var (name, job, steps, missed, told) in new (string, JobStandIn, string, SeatCleanup?, string?)[] {
-            ("both processes end at once", Job(0, 0), Whole, null, null),
-            ("one process ends after the job has emptied", Job(0, 40), Whole, null, null),
-            ("one process had gone before it could be opened", Job(0, -1), Whole, null, null),
-            ("the job is empty", new(), "seal list terminate", null, null),
-            // #176: the job says nothing about it.
-            ("one process does not end, and the job does not count it", Job(0, Never), Whole, new("wait for the job's last process", 0), "2"),
-            ("no process ends", Job(Never, Never), Whole, new("wait for the job's last process", 0), "1 2"),
-            ("the job still counts one that was not listed", new((1, 0)) { Counted = 1 }, "seal list open1 terminate", new("wait for the job's last process", 0), null),
-            ("the job takes new processes", Refusing("seal"), Whole, new("seal", 5), null),
-            ("the job cannot be listed", Refusing("list"), "seal list terminate", new("list", 5), null),
-            ("one process cannot be opened", Refusing("open2"), Whole, new("open2", 5), "2"),
-            ("one process cannot be opened and the other does not end", Refusing("open2", Never), Whole, new("open2", 5), "1 2"),
-            ("the job cannot be ended", Refusing("terminate"), Whole, new("terminate", 5), "1 2"),
-            ("the job cannot be counted", Refusing("count"), Whole, new("count", 5), "1 2") })
+        const int Never = -1;
+        var wait = new SeatCleanup("wait for the job's last process", 0);
+        static SeatCleanup Refused(string step) => new(step, 5);
+        // second: how long the client's child takes to end. then: what has happened by the time of the stop.
+        foreach (var (name, looked, second, then, missed, told) in new (string, bool, int, Action<JobStandIn>?, SeatCleanup?, string?)[] {
+            ("both processes end at once", true, 0, null, null, null),
+            ("one process takes its time", true, 40, null, null, null),
+            ("nobody looked during the turn", false, 3, null, null, null),
+            ("both processes had ended", true, 0, j => { j[1].End(); j[2].End(); }, null, null),
+            ("the client alone had ended", true, 0, j => j[1].End(), null, null),
+            ("one process was still creating another when it was ended", true, 0, j => j.Joins = (2, 3), null, null),
+            ("one process does not end", true, Never, null, wait, null),
+            ("one process does not end, and nobody looked during the turn", false, Never, null, wait, "2"),
+            // #176: the client has ended, and with it a job of its own.
+            ("one process does not end, and the job has forgotten it", true, Never, j => { j[1].End(); j[2].Listed = false; }, wait, null),
+            ("the job counts a process that it does not list", true, 0, j => j.Extra = 1, wait, null),
+            ("the job cannot be listed", false, 0, j => j.Refuses = "list", Refused("list"), null),
+            ("one process cannot be opened", false, 0, j => j.Refuses = "open2", Refused("open2"), "1 2"),
+            ("the job cannot be counted", true, 0, j => j.Refuses = "count", Refused("count"), null),
+            ("one process does not end, and the job cannot be ended", true, Never, j => j.Refuses = "end", wait, null) })
         {
+            var job = new JobStandIn();
             var clock = new RevisionChecks.LeapingClock();
-            var left = new List<string>();
             SeatCleanup? reported = null;
-            bool proven = await SeatEnding.StopTreeAsync(job, new SeatJobWatch(() => [], pids => left.Add(string.Join(' ', pids))), step => reported = step, clock).WaitAsync(TimeSpan.FromSeconds(20));
-            check(proven == (missed is null) && reported == missed && left.SequenceEqual(told is null ? [] : [told]),
-                $"job end: {name}: {(missed is null ? "proven" : "not proven")} ({reported?.Step ?? "no step missed"}; left: {string.Join(", ", left)})");
-            check(job.Steps == steps && job.AllClosed, $"job end: {name}: the job was ended after each process had been opened, and nothing stays open");
-            check((clock.Passed >= SeatEnding.TreeGrace || missed?.Step.StartsWith("wait", StringComparison.Ordinal) != true) && clock.Passed < SeatEnding.TreeGrace + TimeSpan.FromSeconds(1),
+            bool proven;
+            using (var watch = new SeatJobWatch(job, job.Joined))
+            {
+                job.Add(1, 0);
+                job.Add(2, second);
+                if (looked) watch.Look();
+                job.Told.Clear();
+                then?.Invoke(job);
+                proven = await watch.StopAsync(step => reported = step, clock).WaitAsync(TimeSpan.FromSeconds(20));
+            }
+            check(proven == (missed is null) && reported == missed && job.Told.SequenceEqual(told is null ? [] : [told]),
+                $"job end: {name}: {(missed is null ? "proven" : "not proven")} ({reported?.Step ?? "no step missed"}; told: {string.Join(", ", job.Told)})");
+            check(job.Terminated == !proven && job.All.All(m => m.Open == 0 && (m.Killed || m.Gone)) && (!proven || job.All.All(m => m.Gone)),
+                $"job end: {name}: every process was told to end, the job as a whole only without the proof, and none stays open");
+            check((clock.Passed >= SeatJobWatch.Grace || missed != wait) && clock.Passed < SeatJobWatch.Grace + TimeSpan.FromSeconds(1),
                 $"job end: {name}: the wait is bounded ({clock.Passed.TotalSeconds:0.0} s)");
         }
-        var alone = Job(0, Never);
-        check(!await SeatEnding.StopTreeAsync(alone, null, null, new RevisionChecks.LeapingClock()).WaitAsync(TimeSpan.FromSeconds(20)) && alone.AllClosed, "job end: without a record and a listener the answer is the same");
-        check(SeatEnding.TreeGrace + SeatEnding.ReleaseGrace <= SeatBroker.StopVerification - TimeSpan.FromSeconds(2), "job end: the longest stop fits into the broker's wait");
+        check(SeatJobWatch.Grace + SeatEnding.ReleaseGrace <= SeatBroker.StopVerification - TimeSpan.FromSeconds(2),
+            "job end: when the client itself is ended at once, the longest wait for its tree and its folder fits into the broker's");
     }
 
     static void Decision(Action<bool, string> check)

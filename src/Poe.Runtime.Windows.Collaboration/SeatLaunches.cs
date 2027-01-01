@@ -19,26 +19,6 @@ public sealed record SeatLaunchProcess(uint Pid, string Name,
 // client's job, each time there is a new one. A process that Windows no longer lists by then has ended.
 internal sealed record SeatLaunchRecorder(Action<uint> Started, Action<IReadOnlyCollection<uint>> Joined);
 
-// Tells joined about a job's processes as they appear, the client included. A look that fails, or that joined does not take, disturbs
-// nothing: the next one has the same processes again.
-internal sealed class SeatJobWatch(Func<IReadOnlyCollection<uint>> list, Action<IReadOnlyCollection<uint>>? joined)
-{
-    HashSet<uint> told = [];
-
-    // left: processes that the job no longer lists although they have not ended.
-    internal void Look(IReadOnlyCollection<uint>? left = null)
-    {
-        if (joined is null) return;
-        try
-        {
-            uint[] now = [.. list().Union(left ?? [])];
-            if (!told.IsSupersetOf(now)) joined(now);
-            told = [.. now]; // A number that has left the job can come back as another process.
-        }
-        catch (Exception error) when (error is not OutOfMemoryException) { }
-    }
-}
-
 internal static class SeatLaunches
 {
     internal const int MaxProcesses = 128, MaxNameLength = 260;

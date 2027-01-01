@@ -170,7 +170,7 @@ internal static partial class SeatJob
         if(record!=null){record.ClientCreated=true;record.Output=new NativeOutput();}
         using var process=child.Process;
         using var thread=child.Thread;
-        var watch=new SeatJobWatch(()=>Processes(job),joined);
+        using var watch=new SeatJobWatch(new ClientJob(job),joined);
         var exit=new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         Task? writing=null;
         Task<TurnResult>? capture=null;
@@ -234,66 +234,56 @@ internal static partial class SeatJob
         return unchecked((int)code);
     }
 
-    // The processes that Windows counts in the job and its child jobs. One that is ending is counted until it has gone or the job is terminated.
-    static IReadOnlyCollection<uint> Processes(SafeFileHandle job)
+    static async Task<bool> StopTreeAsync(SafeFileHandle job,SeatJobWatch watch,Action<SeatMetrics>? measured,Action<SeatCleanup>? unproven)
     {
-        const int Kind=3,Ids=8; // JobObjectBasicProcessIdList: two DWORD counts, then ULONG_PTR numbers.
-        var data=new byte[Ids+SeatReply.MaxProcesses*sizeof(ulong)];
-        Require(QueryProcesses(job,Kind,data,data.Length,0),"list the job's processes");
-        return [..Enumerable.Range(0,BitConverter.ToInt32(data,4)).Select(i=>(uint)BitConverter.ToUInt64(data,Ids+i*sizeof(ulong))).Where(pid=>pid!=0)];
-    }
-
-    static async Task<bool> StopTreeAsync(SafeFileHandle job,SeatJobWatch? watch,Action<SeatMetrics>? measured,Action<SeatCleanup>? unproven)
-    {
-        if(!await SeatEnding.StopTreeAsync(new JobTree(job),watch,unproven))return false;
+        if(!await watch.StopAsync(unproven))return false;
         if(measured!=null && QueryAccounting(job,1,out var stats,Marshal.SizeOf<Accounting>(),0) && QueryLimits(job,9,out var limits,Marshal.SizeOf<JobLimits>(),0))
             measured(new SeatMetrics(stats.Total,checked((long)limits.PeakJob),checked((long)limits.PeakProcess)));
         return true;
     }
 
-    sealed class JobTree(SafeFileHandle job) : ISeatJobTree
+    sealed class ClientJob(SafeFileHandle job) : ISeatJob
     {
-        // At its limit of processes, Windows ends a new one and does not take it into the job.
-        public void Seal()
+        // Its child jobs included. One that is ending by itself is still among them.
+        public IReadOnlyCollection<uint> Processes()
         {
-            Require(QueryLimits(job,9,out var limits,Marshal.SizeOf<JobLimits>(),0),"read the job's limits");
-            limits.Basic.Active=1;
-            Require(SetInformationJobObject(job,9,ref limits,Marshal.SizeOf<JobLimits>()),"close the job to new processes");
+            const int Kind=3,Ids=8; // JobObjectBasicProcessIdList: two DWORD counts, then ULONG_PTR numbers.
+            var data=new byte[Ids+SeatReply.MaxProcesses*sizeof(ulong)];
+            Require(QueryProcesses(job,Kind,data,data.Length,0),"list the job's processes");
+            return [..Enumerable.Range(0,BitConverter.ToInt32(data,4)).Select(i=>(uint)BitConverter.ToUInt64(data,Ids+i*sizeof(ulong))).Where(pid=>pid!=0)];
         }
-
-        public IReadOnlyCollection<uint> Processes()=>SeatJob.Processes(job);
 
         public ISeatJobProcess? Open(uint pid)
         {
-            const uint Access=0x00101000; // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+            const uint Access=0x00101001; // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
             const int NoProcess=87;
             var process=OpenProcess(Access,false,pid);
+            bool kept=false;
             try
             {
                 if(process.IsInvalid && Marshal.GetLastPInvokeError()==NoProcess)return null;
                 Require(!process.IsInvalid,"open a process of the job");
                 Require(IsProcessInJob(process,job,out bool inside),"check a process of the job");
-                if(!inside)return null;
-                var opened=new JobProcess(process);
-                process=null;
-                return opened;
+                kept=inside;
+                return inside?new ClientProcess(process):null;
             }
-            finally {process?.Dispose();}
+            finally {if(!kept)process.Dispose();}
         }
-
-        public void Terminate()=>Require(TerminateJobObject(job,1),"end the job");
 
         public uint Active()
         {
             Require(QueryAccounting(job,1,out var stats,Marshal.SizeOf<Accounting>(),0),"count the job's processes");
             return stats.Active;
         }
+
+        public void Terminate()=>Require(TerminateJobObject(job,1),"end the job");
     }
 
-    // Windows sets a process handle only when the process has ended. To wait for that is its documented way to be sure of it (TerminateProcess).
-    sealed class JobProcess(SafeProcessHandle process) : ISeatJobProcess
+    sealed class ClientProcess(SafeProcessHandle process) : ISeatJobProcess
     {
         public bool Ended=>WaitForSingleObject(process,0)==0;
+        // It fails for a process that is ending already. Whether it has ended is another question.
+        public void Terminate()=>_=TerminateProcess(process,1);
         public void Dispose()=>process.Dispose();
     }
 }

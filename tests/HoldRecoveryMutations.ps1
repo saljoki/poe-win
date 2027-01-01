@@ -26,7 +26,7 @@ $a02 = 'src/Poe.Runtime.Windows.Collaboration/SeatUsageHoldFile.cs'
 $launches = 'src/Poe.Runtime.Windows.Collaboration/SeatLaunches.cs'
 $launcher = 'src/Poe.Runtime.Windows.Collaboration/WindowsTurnLauncher.cs'
 $broker = 'src/Poe.Runtime.Windows.Collaboration/SeatBroker.cs'
-$ending = 'src/Poe.Runtime.Windows.Collaboration/SeatEnding.cs'
+$watch = 'src/Poe.Runtime.Windows.Collaboration/SeatJobWatch.cs'
 $contract = 'src/Poe.Collaboration.Engine/Peer/AlphaHolds.cs'
 function M($name, $file, $from, $to, $suites, $occurrence = 1, $count = 1) {
     [pscustomobject]@{ Name = $name; File = $file; From = $from; To = $to; Suites = $suites; Occurrence = $occurrence; Count = $count; At = -1 }
@@ -143,20 +143,21 @@ $mutations = @(
     M 'a new helper of the client taken for an older program' $launches 'p.ParentPid == parent && earlier.Contains(p)' 'p.ParentPid == parent && !pids.Contains(p.Pid)' @($R)
     M 'process name not compared' $launches 'q.Pid == p.Pid && string.Equals(q.Name, p.Name, StringComparison.OrdinalIgnoreCase)' 'q.Pid == p.Pid' @($R, $I)
     M 'this host taken for the client under its number' $launches 'p.Pid != Environment.ProcessId' 'p.Pid != 0' @($R)
-    M 'a process of the job not told' $launches 'if (!told.IsSupersetOf(now)) joined(now);' '' @($R)
-    M 'a number that comes back to the job not told' $launches 'told = [.. now];' 'told.UnionWith(now);' @($R)
-    M 'a failed look ends the turn' $launches 'when (error is not OutOfMemoryException) { }' 'when (error is OutOfMemoryException) { }' @($R)
+    M 'a process of the job not told' $watch 'if (!told.IsSupersetOf(now)) joined(now);' '' @($R)
+    M 'a number that comes back to the job not told' $watch 'told = [.. now];' 'told.UnionWith(now);' @($R)
+    M 'a failed look ends the turn' $watch 'when (e is not OutOfMemoryException) { }' 'when (e is OutOfMemoryException) { }' @($R)
     M 'reported processes not recorded' $broker 'try { recorder?.Joined(processes); processes=[]; }' 'try { processes=[]; }' @($R)
     M 'a refused report forgotten' $broker 'try { recorder?.Joined(processes); processes=[]; }' 'try { var once=processes; processes=[]; recorder?.Joined(once); }' @($R)
     M 'a refused report waits for the next one' $broker 'await Task.WhenAny(next,Task.Delay(RecordAgain,CancellationToken.None))!=next)Record();' 'false)Record();' @($R)
     M 'a refused report lost with its worker' $broker 'finally { Record(); }' 'finally { }' @($R)
-    M 'an emptied job taken as proof' $ending 'left.Values.All(p => p is null)' 'true' @($R)
-    M 'an end proven although the job still counts' $ending 'active == 0 && left.Values' 'left.Values' @($R)
-    M 'a process that could not be opened forgotten' $ending 'catch (Win32Exception e) { missed ??= SeatCleanup.Of(e); return false; }' 'catch (Win32Exception) { return false; }' @($R)
-    M 'processes opened while the job takes new ones' $ending 'Done(job.Seal);' '' @($R)
-    M 'what is left of a tree not told' $ending 'watch?.Look(left.Keys);' '' @($R)
-    M 'what is left of a tree ignored by the last look' $launches 'list().Union(left ?? [])' 'list()' @($R)
-    M 'a wait for the tree without an end' $ending 'if (clock.GetElapsedTime(since) >= TreeGrace)' 'if (clock.GetElapsedTime(since) >= 9 * TreeGrace)' @($R)
+    M 'an empty count taken as proof' $watch 'left.Count == 0 && job.Active() == 0' 'job.Active() == 0' @($R)
+    M 'an end proven although the job still counts' $watch 'left.Count == 0 && job.Active() == 0' 'left.Count == 0' @($R)
+    M 'a process forgotten when its job forgets it' $watch 'if (process is { Ended: true })' 'if (process is { Ended: true } || process is not null && !job.Processes().Contains(pid))' @($R)
+    M 'a process that could not be opened forgotten' $watch 'else left.Remove(pid); }' 'else left.Remove(pid); } catch (Win32Exception) when (left.Remove(pid)) { }' @($R)
+    M 'processes not ended by their own handle' $watch 'foreach (var process in left.Values) process!.Terminate();' '' @($R)
+    M 'an unproven job left running' $watch 'try { job.Terminate(); } catch (Win32Exception e) { Refused(e); }' '' @($R)
+    M 'what is left of a tree not told' $watch 'Tell(); // Before' '// Before' @($R)
+    M 'a wait for the tree without an end' $watch 'if (clock.GetElapsedTime(since) >= Grace)' 'if (clock.GetElapsedTime(since) >= 9 * Grace)' @($R)
     M 'a refused report costs the turn its answer' $broker 'catch(Exception e) when(e is not OutOfMemoryException) { }' 'catch(OutOfMemoryException) { }' @($R)
     M 'processes recorded for a launch that another host began' $a02 '!r.Pending.Any(p => begun.Contains(p.Launch)) || r.Processes' 'r.Processes' @($R)
     M 'a started process that is not listed accepted' $a02 'if (started && added.Length == 0) throw' 'if (false) throw' @($R)

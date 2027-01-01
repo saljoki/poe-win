@@ -55,6 +55,7 @@ internal static partial class SeatJob
     [DllImport("kernel32",SetLastError=true)] static extern bool TerminateJobObject(SafeFileHandle job,uint code);
     [DllImport("kernel32",SetLastError=true)] static extern uint ResumeThread(SafeFileHandle thread);
     [DllImport("kernel32",SetLastError=true)] static extern SafeProcessHandle OpenProcess(uint access,bool inherit,uint pid);
+    [DllImport("kernel32",SetLastError=true)] static extern bool TerminateProcess(SafeProcessHandle process,uint code);
     [DllImport("kernel32",SetLastError=true)] static extern uint WaitForSingleObject(SafeProcessHandle process,uint milliseconds);
     [DllImport("kernel32",SetLastError=true)] static extern bool GetExitCodeProcess(SafeProcessHandle process,out uint code);
     [DllImport("kernel32",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]

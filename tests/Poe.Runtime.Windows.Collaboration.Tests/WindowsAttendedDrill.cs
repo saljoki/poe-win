@@ -387,8 +387,10 @@ internal static class WindowsAttendedDrill
             finally { if (!host.HasExited) host.Kill(entireProcessTree: true); }
         }
 
-        // 6d. Windows cannot finish ending a descendant whose client has gone. The turn is Unknown, and the launch stays until the descendant has gone too.
-        using (var plant = new Plant(stage, fixture, "hold"))
+        // 6d. Windows cannot finish ending a descendant whose client has gone. The turn is Unknown, and the launch stays until the descendant has
+        // gone too. hold: the turn is cancelled. own-job: the client answers and exits, and Windows ends the descendant with the client's own job.
+        foreach (string scenario in new[] { "hold", "own-job" })
+        using (var plant = new Plant(stage, fixture, scenario))
         using (var record = new WindowsLaunchRecord(NativeSeatProvider.Claude, sid))
         {
             using var cts = new CancellationTokenSource();
@@ -396,7 +398,7 @@ internal static class WindowsAttendedDrill
             var steps = new List<SeatCleanup>();
             var recorder = hold.Recorder(SeatLaunches.Probe);
             Process? client = null;
-            // The record refuses the client's processes while the client runs. So only the last look, after the stop, can bring the descendant in.
+            // The record refuses the client's processes while the client runs. So only a look after its end can bring the descendant in.
             var recording = new WindowsAttendedRunner(ordinaryTokenOnly: false, steps.Add, recorder with { Joined = pids =>
             {
                 if (client is not { HasExited: true }) throw new IOException("synthetic record failure");
@@ -420,15 +422,15 @@ internal static class WindowsAttendedDrill
             bool refused = !record.Names((uint)seen.Child, "claude.exe");
             using (var stuck = await StuckProcess.HoldAsync(seen.Child))
             {
-                cts.Cancel();
+                if (scenario == "hold") cts.Cancel();
                 var result = await running.WaitAsync(TimeSpan.FromSeconds(60));
                 Require(result is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.cleanup_unverified", Answer: null } && stuck.Stuck && Exited(seen.Pid) &&
                     steps.FirstOrDefault()?.Step == "wait for the job's last process",
-                    $"attended drill: a descendant that Windows cannot finish ending leaves the turn {result.Status} ({result.DiagnosticCode ?? "ok"}); reported: {string.Join("; ", steps.Select(s => $"{s.Step}, Win32 {s.Code}"))}");
+                    $"attended drill/{scenario}: a descendant that Windows cannot finish ending leaves the turn {result.Status} ({result.DiagnosticCode ?? "ok"}); reported: {string.Join("; ", steps.Select(s => $"{s.Step}, Win32 {s.Code}"))}");
                 Require(refused && record.Names((uint)seen.Child, "claude.exe") && !record.Ended && !await record.EndAsync(TimeSpan.FromSeconds(1)),
-                    "attended drill: the last look brought that descendant into the record, and its launch cannot be ended although the client has gone");
+                    $"attended drill/{scenario}: a look after the client's end brought that descendant into the record, and its launch cannot be ended although the client has gone");
             }
-            Require(descendant.WaitForExit(5000) && await record.EndAsync(TimeSpan.FromSeconds(30)), "attended drill: once the descendant has gone the launch can be ended");
+            Require(descendant.WaitForExit(5000) && await record.EndAsync(TimeSpan.FromSeconds(30)), $"attended drill/{scenario}: once the descendant has gone the launch can be ended");
             if (Directory.Exists(seen.Cwd)) await WindowsLaunchRecord.RemoveAsync(() => Directory.Delete(seen.Cwd, true));
         }
 
