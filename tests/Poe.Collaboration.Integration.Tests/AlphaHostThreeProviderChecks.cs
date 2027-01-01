@@ -232,7 +232,7 @@ internal static partial class AlphaHostNativeChecks
         var release = await AlphaHostHoldChecks.Send(listener, peer, AlphaHostHoldChecks.Release,
             AlphaHostHoldChecks.Request(Guid.NewGuid(), bench.Key(provider), hold, bench.Clock.GetUtcNow(), reason: "usageLimited"));
         Check(hold.Reason == AlphaHoldReason.Unknown && listed.GetProperty("seat").GetProperty("usageHold").GetString() == "unended" &&
-            shown.GetProperty("blockedReason").GetString() == "hold.unknown" && release.Status == 403 && bench.Records()[provider].Pending.Count == 1,
+            shown.GetProperty("blockedReason").GetString() == "seat.client_unconfirmed" && release.Status == 403 && bench.Records()[provider].Pending.Count == 1,
             $"{provider}: an unknown ending leaves the launch unended, and the list shows it without a release");
         await CompletedAsync(bench, host, owner, [NativeSeatProvider.Claude, NativeSeatProvider.Codex]);
     }

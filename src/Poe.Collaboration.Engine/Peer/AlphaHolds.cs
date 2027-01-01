@@ -4,8 +4,9 @@ using System.Text.RegularExpressions;
 
 namespace Poe.Collaboration.Engine.Peer;
 
-// #176 owner decision (13 Dec 2026): a usage limit or a failed sign-in holds an account until the owner releases that
-// specific hold; Unknown is never released here. These are host-internal service values, not wire contracts.
+// #176 owner decisions. 13 December 2026: a usage limit or a failed sign-in holds an account until the owner releases that
+// specific hold. 1 January 2027: so does an Unknown turn, and its release needs the host's own confirmation that the client is no
+// longer running. These are host-internal service values, not wire contracts.
 
 public enum AlphaHoldReason { UsageLimited = 2, AuthRequired = 3, Unknown = 4 }
 
@@ -19,8 +20,10 @@ public sealed record AlphaHoldReleaseRequest(string AccountKey, Guid RoomId, lon
     DateTimeOffset? LimitResetObservedUtc = null, bool SignInConfirmed = false);
 
 // What the host itself observed before asking the store to record the release: when the A02 seat hold was cleared
-// (UsageLimited) or when the seat last reported Ready (AuthRequired).
-public sealed record AlphaHoldEvidence(DateTimeOffset? SeatHoldClearedUtc = null, DateTimeOffset? ReadyObservedUtc = null);
+// (UsageLimited), when the seat last reported Ready (AuthRequired), or when the host confirmed that no client of the seat was
+// still running (Unknown). Exactly one is set, the one for the hold's reason.
+public sealed record AlphaHoldEvidence(DateTimeOffset? SeatHoldClearedUtc = null, DateTimeOffset? ReadyObservedUtc = null,
+    DateTimeOffset? ClientEndedUtc = null);
 
 // The append-only audit record. History is never edited: the hold's settlement stays in its room and this record
 // names it by (RoomId, Sequence).

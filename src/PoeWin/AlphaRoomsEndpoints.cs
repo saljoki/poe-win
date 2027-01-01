@@ -126,7 +126,7 @@ internal static class AlphaRoomsEndpoints
         MapAccountHolds(group, host);
     }
 
-    // #176: the owner's verified release of one usage or sign-in hold. Only in this group, so it has the same loopback,
+    // #176: the owner's verified release of one hold. Only in this group, so it has the same loopback,
     // Host, operator-certificate, Origin and X-Poe-Operator checks as every other Alpha command. The body carries the
     // owner's attestation; the host supplies the seat key, the clearance, the evidence and every check.
     static void MapAccountHolds(RouteGroupBuilder group, AlphaRooms host)
@@ -140,10 +140,12 @@ internal static class AlphaRoomsEndpoints
             {
                 "usageLimited" => AlphaHoldReason.UsageLimited,
                 "authRequired" => AlphaHoldReason.AuthRequired,
+                "unknown" => AlphaHoldReason.Unknown,
                 _ => throw new ContractException(ErrorCode.InvalidInput)
             };
             if (input.IdempotencyKey == Guid.Empty || input.RoomId == Guid.Empty || input.Sequence is < 1 or > Wire.MaxExactInteger ||
-                (reason == AlphaHoldReason.UsageLimited ? input.SignInConfirmed is not null : input.LimitResetObservedUtc is not null))
+                reason != AlphaHoldReason.AuthRequired && input.SignInConfirmed is not null ||
+                reason != AlphaHoldReason.UsageLimited && input.LimitResetObservedUtc is not null)
                 throw new ContractException(ErrorCode.InvalidInput);
             var (release, account) = await host.Holds.ReleaseAsync(Actor(h), input.IdempotencyKey,
                 new(input.AccountKey, input.RoomId, input.Sequence, reason, input.LimitResetObservedUtc, input.SignInConfirmed ?? false),

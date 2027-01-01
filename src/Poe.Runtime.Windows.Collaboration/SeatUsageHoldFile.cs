@@ -48,6 +48,8 @@ public sealed class SeatUsageHoldFile : ISeatUsageHold
     readonly string path, lockPath;
     readonly TimeProvider clock;
     static readonly object processGate = new();
+    readonly HashSet<Guid> begun = [];
+    bool recording;
 
     public SeatHoldKey Key { get; }
 
@@ -124,9 +126,51 @@ public sealed class SeatUsageHoldFile : ISeatUsageHold
             if (r.Held) return SeatUsageAdmission.Held;
             if (r.Pending.Any(p => p.Owner != owner)) return SeatUsageAdmission.ForeignLaunch;
             if (r.Pending.Length >= MaxPending || r.Pending.Any(p => p.Launch == launch)) throw new InvalidDataException("Usage hold record full or duplicate launch.");
-            Write(r with { Pending = [.. r.Pending, new PendingRecord(launch, owner, clock.GetUtcNow())] });
+            // A launch path that records its processes starts an empty list. Any other leaves none, and none is never confirmed.
+            Write(r with { Pending = [.. r.Pending, new PendingRecord(launch, owner, clock.GetUtcNow())],
+                Processes = r.Pending.Length == 0 ? recording ? [] : null : recording ? r.Processes : null });
+            begun.Add(launch);
             return SeatUsageAdmission.Admitted;
         });
+    }
+
+    // For the launch path of this seat: writes a process it has started, before that process can run a client. Any failure,
+    // also of a launch that the record no longer has, is thrown, and the caller then ends the launch instead.
+    internal Action<uint> Recorder(ISeatProcessProbe probe)
+    {
+        ArgumentNullException.ThrowIfNull(probe);
+        recording = true;
+        return pid =>
+        {
+            var process = SeatLaunches.Observe(probe, pid);
+            Locked(() => {
+                var r = ReadRecord();
+                if (!r.Pending.Any(p => begun.Contains(p.Launch)) || r.Processes is not { Length: < SeatLaunches.MaxProcesses } processes)
+                    throw new InvalidDataException("No pending launch takes a process.");
+                Write(r with { Processes = [.. processes, process] });
+                return 0;
+            });
+        };
+    }
+
+    // True when no launch is pending, or when every pending one was pending before (earlier: read when the host took its store's
+    // lock, so whoever began them has gone) and every process recorded for them has ended.
+    internal bool LaunchesEnded(IReadOnlySet<Guid> earlier, ISeatProcessProbe probe) => Ended(Locked(ReadRecord), earlier, probe);
+
+    // The same decision under the lock of the write, which removes only the launches. A usage hold and its times stay.
+    internal bool EndLaunches(IReadOnlySet<Guid> earlier, ISeatProcessProbe probe) => Locked(() => {
+        var r = ReadRecord();
+        if (!Ended(r, earlier, probe)) return false;
+        if (r.Pending.Length != 0) Write(r with { Pending = [], Processes = null });
+        return true;
+    });
+
+    static bool Ended(Record r, IReadOnlySet<Guid> earlier, ISeatProcessProbe probe)
+    {
+        ArgumentNullException.ThrowIfNull(earlier);
+        ArgumentNullException.ThrowIfNull(probe);
+        return r.Pending.Length == 0 || r.Pending.All(p => earlier.Contains(p.Launch)) && r.Processes is { } processes &&
+            SeatLaunches.Ended(probe, processes);
     }
 
     public void End(Guid launch, bool usageLimited) => Locked(() => {
@@ -135,7 +179,9 @@ public sealed class SeatUsageHoldFile : ISeatUsageHold
         // backwards when the clock does; an ordinary end keeps the hold and its time. Clear requires a reset after HeldUtc.
         var now = clock.GetUtcNow();
         var heldUtc = usageLimited ? (r.HeldUtc is { } previous && previous > now ? previous : now) : r.HeldUtc;
-        Write(r with { Held = r.Held || usageLimited, HeldUtc = heldUtc, Pending = [.. r.Pending.Where(p => p.Launch != launch)] });
+        PendingRecord[] pending = [.. r.Pending.Where(p => p.Launch != launch)];
+        Write(r with { Held = r.Held || usageLimited, HeldUtc = heldUtc, Pending = pending, Processes = pending.Length == 0 ? null : r.Processes });
+        begun.Remove(launch);
         return 0;
     });
 
@@ -149,8 +195,11 @@ public sealed class SeatUsageHoldFile : ISeatUsageHold
     }
 
     internal sealed record PendingRecord(Guid Launch, Guid Owner, DateTimeOffset BegunUtc);
+    // Processes is written only while a launch is pending, so at rest the file is what an earlier build wrote. An earlier build
+    // that meets it reads the record as malformed and holds the seat.
     internal sealed record Record(int Version, NativeSeatProvider Provider, string AccountSid, bool Held, DateTimeOffset? HeldUtc,
-        PendingRecord[] Pending, DateTimeOffset? ClearedUtc);
+        PendingRecord[] Pending, DateTimeOffset? ClearedUtc,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SeatLaunchProcess[]? Processes = null);
 
     static readonly JsonSerializerOptions Strict = new() {
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false, RespectNullableAnnotations = true,
@@ -171,7 +220,8 @@ public sealed class SeatUsageHoldFile : ISeatUsageHold
             record.Held != record.HeldUtc.HasValue || record.HeldUtc is { Offset.Ticks: not 0 } ||
             record.Pending is null || record.Pending.Length > MaxPending ||
             record.Pending.Any(p => p is null || p.Launch == Guid.Empty || p.Owner == Guid.Empty || p.BegunUtc.Offset != TimeSpan.Zero) ||
-            record.Pending.Select(p => p.Launch).Distinct().Count() != record.Pending.Length)
+            record.Pending.Select(p => p.Launch).Distinct().Count() != record.Pending.Length ||
+            record.Processes is { } processes && (record.Pending.Length == 0 || processes.Length > SeatLaunches.MaxProcesses || !processes.All(SeatLaunches.Valid)))
             throw new InvalidDataException("Usage hold record invalid or for another seat.");
         return record;
     }

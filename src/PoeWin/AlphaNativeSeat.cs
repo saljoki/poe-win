@@ -19,7 +19,7 @@ internal sealed class AlphaNativeSeat : IProviderAdapter, IAlphaSeatAccount
     readonly bool qualified;
 
     AlphaNativeSeat(AgentRegistration approved, SeatHoldKey key, ImmutableArray<string> acceptedRisks, INativeSeat runtime, string directory,
-        TimeProvider clock, bool qualified)
+        TimeProvider clock, bool qualified, ISeatProcessProbe? processes)
     {
         if (runtime.AgentId != approved.AgentId || runtime.HoldKey != key || runtime.Provider != key.Provider)
             throw new InvalidDataException("The Alpha runtime seat does not match its enrollment.");
@@ -27,7 +27,7 @@ internal sealed class AlphaNativeSeat : IProviderAdapter, IAlphaSeatAccount
         this.acceptedRisks = acceptedRisks;
         this.runtime = runtime;
         this.qualified = qualified;
-        account = new(runtime, directory, clock);
+        account = new(runtime, directory, clock, processes);
     }
 
     public Guid AgentId => runtime.AgentId;
@@ -75,12 +75,14 @@ internal sealed class AlphaNativeSeat : IProviderAdapter, IAlphaSeatAccount
             var hold = SeatUsageHoldFile.Open(directory, SeatHoldKey.For(activation), clock);
             var runtime = fixture is null ? NativeSeats.Activated(activation, hold, clock) : fixture.CreateSeat(activation, hold, clock);
             // The two-seat production qualification is still pending. Only the offline broker is selectable.
-            seats.Add(new(NativeSeats.Registration(activation.Seat), hold.Key, activation.AcceptedRisks, runtime, directory, clock, fixture?.Qualified == true));
+            seats.Add(new(NativeSeats.Registration(activation.Seat), hold.Key, activation.AcceptedRisks, runtime, directory, clock, fixture?.Qualified == true,
+                fixture?.Processes));
         }
         foreach (var other in fixture?.Others ?? [])
         {
             var hold = SeatUsageHoldFile.Open(directory, other.Key, clock);
-            seats.Add(new(other.Approved, hold.Key, [], other.CreateSeat(hold, clock), directory, clock, fixture!.Qualified));
+            seats.Add(new(other.Approved, hold.Key, [], other.CreateSeat(hold, clock), directory, clock, fixture!.Qualified,
+                fixture.Processes));
         }
         return seats.ToImmutable();
     }
@@ -115,6 +117,9 @@ internal sealed class AlphaNativeSeat : IProviderAdapter, IAlphaSeatAccount
         account.ClearUsageHold(clearance);
     }
 
+    public bool LaunchesEnded(IReadOnlySet<Guid> earlier) => account.LaunchesEnded(earlier);
+    public bool EndLaunches(IReadOnlySet<Guid> earlier) => qualified && account.EndLaunches(earlier);
+
     public Task<TurnResult> InvokeAsync(TurnRequest request, CancellationToken ct) => qualified
         ? runtime.InvokeAsync(request, ct)
         : Task.FromResult(new TurnResult(TurnStatus.Denied, null, null, QualificationRequired, []));
@@ -133,7 +138,7 @@ internal sealed class AlphaNativeSeat : IProviderAdapter, IAlphaSeatAccount
 
 internal sealed record AlphaNativeFixture(string HoldDirectory,
     Func<SeatActivation, SeatUsageHoldFile, TimeProvider, INativeSeat> CreateSeat, bool Qualified = true,
-    IReadOnlyList<AlphaStandInSeat>? Others = null);
+    IReadOnlyList<AlphaStandInSeat>? Others = null, ISeatProcessProbe? Processes = null);
 
 // A Grok or Antigravity stand-in beside the enrolled pair, for the offline checks only. Production composes no fixture, and
 // no configuration can name such a seat: a third native seat needs the owner's approval (#174).

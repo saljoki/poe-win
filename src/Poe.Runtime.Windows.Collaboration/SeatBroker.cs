@@ -83,11 +83,14 @@ internal static class SeatBroker
 
     [SupportedOSPlatform("windows")]
     internal static Task<TurnResult> RequestAsync(WindowsSeat seat,TurnRequest request,SeatTools? tools,
-        string brokerImage,Func<string,CancellationToken,Task> activate,CancellationToken ct)=>RequestAsync(seat.AccountSid,request,tools,brokerImage,activate,ct);
+        string brokerImage,Func<string,CancellationToken,Task> activate,CancellationToken ct,Action<uint>? started=null)=>
+        RequestAsync(seat.AccountSid,request,tools,brokerImage,activate,ct,started);
 
+    // started is given the authenticated worker's process before anything is sent to it, so before it can start a client. The
+    // worker alone holds the client's kill-on-close job: when the worker is gone, Windows has ended the client.
     [SupportedOSPlatform("windows")]
     internal static async Task<TurnResult> RequestAsync(string accountSid,TurnRequest request,SeatTools? tools,
-        string brokerImage,Func<string,CancellationToken,Task> activate,CancellationToken ct)
+        string brokerImage,Func<string,CancellationToken,Task> activate,CancellationToken ct,Action<uint>? started=null)
     {
         if((tools!=null)!=request.AllowedCapabilities.Contains(Capability.ReadOnlyTools))throw new ArgumentException("The room tools go with a request that allows them",nameof(tools));
         using var host=WindowsIdentity.GetCurrent();
@@ -116,13 +119,14 @@ internal static class SeatBroker
             // read without administrator rights (decision 16).
             if(!string.Equals(ClientImage(pid),brokerImage,StringComparison.OrdinalIgnoreCase))
                 return WindowsTurnLauncher.Stop(TurnStatus.Denied,"runtime.attestation_failed");
+            started?.Invoke(pid);
             sent=true;
             await WriteAsync(pipe,request,ct);
             if(tools!=null)await WriteAsync(pipe,tools,ct);
             return await ReplyAsync(pipe,StopVerification,ct);
         }
         catch(Exception ex) when(ex is IOException or OperationCanceledException or UnauthorizedAccessException or
-            InvalidOperationException or ArgumentException or Win32Exception or ContractException)
+            InvalidOperationException or ArgumentException or Win32Exception or ContractException or InvalidDataException)
         {
             if(sent) return Unverified();
             if(ct.IsCancellationRequested) throw new OperationCanceledException(ct);

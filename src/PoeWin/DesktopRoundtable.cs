@@ -26,6 +26,7 @@ internal sealed partial class DesktopRoundtable : IDisposable
     readonly Dictionary<Guid, SeatBinding> seats;
     readonly AgentInventory registry;
     readonly AlphaRoomService service;
+    readonly AlphaHoldRecovery holds;
 
     DesktopRoundtable(Caller owner, SqliteRoomStore store, SqliteConnection registryDatabase,
         IEnumerable<DesktopSeatEnrollment> enrollments, Func<DesktopSnapshotSource, CancellationToken, Task<DesktopSnapshot>> recapture,
@@ -36,7 +37,8 @@ internal sealed partial class DesktopRoundtable : IDisposable
         this.registryDatabase = registryDatabase;
         this.recapture = recapture;
         this.clock = clock;
-        seats = enrollments.Select(BindEnrollment).ToDictionary(s => s.Seat.AgentId);
+        DesktopSeatEnrollment[] enrolled = [.. enrollments];
+        seats = enrolled.Select(BindEnrollment).ToDictionary(s => s.Seat.AgentId);
         if (seats.Count > 2 || seats.Values.Select(s => s.Seat.Provider).Distinct().Count() != seats.Count ||
             seats.Values.Select(s => s.Approved.ProviderId).Distinct().Count() != seats.Count)
             throw new ContractException(ErrorCode.Denied);
@@ -45,6 +47,8 @@ internal sealed partial class DesktopRoundtable : IDisposable
             minParticipants: 1);
         service = new AlphaRoomService(store, new DesktopPolicy(), BindAgents, SecretScan.Matches, clock,
             Schedule, AuthorizeStartAsync, HasUnsuccessfulSettlement, AlphaAccounts.FromDesktopHoldKey);
+        // The store is open, so its lock is this host's: a launch that is pending now was begun by a host that has gone.
+        holds = new(owner, service, clock, enrolled.Select(e => e.Account).OfType<IAlphaSeatAccount>(), _ => null, AlphaAccounts.FromDesktopHoldKey);
     }
 
     internal static async Task<DesktopRoundtable> OpenAsync(string privateDirectory, Caller owner,
@@ -125,15 +129,33 @@ internal sealed partial class DesktopRoundtable : IDisposable
                 if (only.HeldUtc <= clock.GetUtcNow()) releasable = only;
                 else diagnostic = ClockBehind;
             }
+            else if (hold is TurnStatus.UsageLimited or TurnStatus.Unknown && holds.Seat(seat.Seat.AgentId) is not null)
+            {
+                var (current, blocked) = await holds.CurrentAsync(owner, seat.Seat.AgentId, ct);
+                if (blocked is null) releasable = current;
+                else diagnostic = blocked;
+            }
             result.Add(new(seat.Seat.AgentId, seat.Approved.ProviderId, seat.Approved.ModelId, seat.Seat.Provider,
                 status?.Entry.Revision ?? 0, availability, held, diagnostic, seat.VerifyEnrollment is not null, releasable));
         }
         return result.ToImmutable();
     }
 
+    // #176 owner decisions: a usage limit or a turn without a result must not remove an account permanently either. The owner
+    // names the one hold the window showed. For a usage limit, the confirmation is that the limit has reset by now. For an
+    // unknown result it says nothing about the client: this host itself confirms that the client is no longer running.
+    internal async Task ReleaseHoldAsync(Caller caller, Guid agentId, Guid roomId, long sequence, AlphaHoldReason reason, CancellationToken ct)
+    {
+        RequireOwner(caller);
+        if (reason is not (AlphaHoldReason.UsageLimited or AlphaHoldReason.Unknown) || holds.Seat(agentId) is not { } account)
+            throw new ContractException(ErrorCode.Denied);
+        await holds.ReleaseAsync(owner, Guid.NewGuid(), new(account.Key.Id, roomId, sequence, reason,
+            reason == AlphaHoldReason.UsageLimited ? clock.GetUtcNow() : null), ct);
+    }
+
     // #176 owner decision: a failed sign-in must not remove an account permanently. The owner confirms a new sign-in and that
     // one hold is released. The seat reports Ready again only after a restart, and no status starts a client, so the
-    // sign-in itself is checked before the next turn. Usage limits and unknown results are not released here.
+    // sign-in itself is checked before the next turn.
     internal async Task ConfirmSignInAsync(Caller caller, Guid agentId, Guid roomId, long sequence, CancellationToken ct)
     {
         RequireOwner(caller);
@@ -360,7 +382,7 @@ internal sealed partial class DesktopRoundtable : IDisposable
 
     static SeatBinding BindEnrollment(DesktopSeatEnrollment enrollment)
     {
-        var (seat, approved, fingerprint, verifyEnrollment) = enrollment;
+        var (seat, approved, fingerprint, verifyEnrollment, _) = enrollment;
         var provider = seat.Provider switch
         {
             NativeSeatProvider.Claude => "claude",

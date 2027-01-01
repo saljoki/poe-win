@@ -45,7 +45,8 @@ public static class NativeSeats
         var seat = activation.Seat;
         if (usageHold is SeatUsageHoldFile file && file.Key != SeatHoldKey.For(activation))
             throw new ArgumentException("The usage hold belongs to another seat account or provider.");
-        var adapter = WindowsTurnLauncher.CreateActivatedAdapter(activation, Registration(seat), false, clock);
+        var adapter = WindowsTurnLauncher.CreateActivatedAdapter(activation, Registration(seat),
+            (usageHold as SeatUsageHoldFile)?.Recorder(SeatLaunches.Probe), clock);
         return new GatedSeat(seat.AgentId, Provider(seat.Family), SeatHoldKey.For(activation), adapter, usageHold, clock);
     }
 

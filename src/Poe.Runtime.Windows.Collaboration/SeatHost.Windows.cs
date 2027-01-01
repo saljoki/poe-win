@@ -11,13 +11,14 @@ namespace Poe.Runtime.Windows.Collaboration;
 [SupportedOSPlatform("windows")]
 internal static class SeatHost
 {
-    internal static async Task<TurnResult> RequestAsync(SeatActivation activation,TurnRequest turn,SeatTools? tools,CancellationToken ct)
+    internal static async Task<TurnResult> RequestAsync(SeatActivation activation,TurnRequest turn,SeatTools? tools,
+        Action<uint>? started,CancellationToken ct)
     {
         string ticket=Path.Combine(activation.Settings.TicketDirectory,SeatEnrollment.TicketName);
         try
         {
             return await SeatBroker.RequestAsync(activation.Seat,turn,tools,activation.Settings.BrokerImage,
-                (pipe,token)=>ActivateAsync(activation.Settings,ticket,pipe,token),ct);
+                (pipe,token)=>ActivateAsync(activation.Settings,ticket,pipe,token),ct,started);
         }
         finally
         {

@@ -44,7 +44,8 @@ public static class AttendedSeats
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Attended seats run on Windows.");
         using var identity = WindowsIdentity.GetCurrent();
         string sid = identity.User?.Value ?? throw new InvalidOperationException("The operator account has no SID.");
-        return Build(options, sid, usageHold, approval, credentialScreen, new WindowsAttendedPlatform(), new WindowsAttendedRunner(),
+        return Build(options, sid, usageHold, approval, credentialScreen, new WindowsAttendedPlatform(),
+            new WindowsAttendedRunner(started: (usageHold as SeatUsageHoldFile)?.Recorder(SeatLaunches.Probe)),
             AttendedQualification.Production, clock, AttendedQualification.ApprovalWait);
     }
 

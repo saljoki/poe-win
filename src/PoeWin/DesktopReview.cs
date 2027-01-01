@@ -13,8 +13,9 @@ internal sealed record DesktopSnapshotSource(string RepositoryPath, DesktopSnaps
 // The trusted local snapshot reader supplies a fingerprint that includes Git state relevant to the selection.
 // Context is the exact reviewed outbound text, including any omission markers inserted by the snapshot reader.
 internal sealed record DesktopSnapshot(DesktopSnapshotSource Source, string Fingerprint, string Context);
+// Account reaches the seat's own hold record. Without it the owner can release no usage or Unknown hold of the seat.
 internal sealed record DesktopSeatEnrollment(INativeSeat Seat, AgentRegistration Approved, string EnrollmentFingerprint,
-    Func<bool>? VerifyEnrollment = null);
+    Func<bool>? VerifyEnrollment = null, IAlphaSeatAccount? Account = null);
 internal sealed record DesktopReviewedSeat(Participant Participant, long Revision, Guid ProviderId, string ModelId,
     string ExecutionProfile, NativeSeatProvider Provider, Guid AccountId, string EnrollmentFingerprint);
 // The approved shape of a review by its number of reviewers. The consent stores the numbers and the sharing rule, so
@@ -40,8 +41,8 @@ internal sealed record DesktopReview(Guid RoomId, Guid OwnerId, string Title, st
     internal string ConsentDigest => Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this)));
 }
 
-// The diagnostic is consumed only by the desktop session’s allow-listed status messages. SignInHold is the one hold the
-// owner may release now by confirming a new sign-in.
+// The diagnostic is consumed only by the desktop session’s allow-listed status messages. ReleasableHold is the one hold that
+// the owner may release now, by the confirmation that its reason needs.
 internal sealed record DesktopSeatView(Guid AgentId, Guid ProviderId, string ModelId, NativeSeatProvider Provider,
     long Revision, NativeSeatAvailability Availability, bool Held = false, string? Diagnostic = null, bool ChecksSignIn = false,
-    AlphaAccountHold? SignInHold = null);
+    AlphaAccountHold? ReleasableHold = null);

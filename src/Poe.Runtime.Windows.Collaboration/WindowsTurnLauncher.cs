@@ -55,11 +55,14 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
     }
 
     // Decision 15: the host writes a ticket, starts the seat task, authenticates the worker and its image, then sends the turn.
-    public static WindowsTurnLauncher ForActivatedSeat(SeatActivation activation,TimeProvider? clock=null)
+    public static WindowsTurnLauncher ForActivatedSeat(SeatActivation activation,TimeProvider? clock=null) => ForActivatedSeat(activation,clock,null);
+
+    // started is given the worker's process before the turn is sent to it. If it throws, the turn is refused and nothing is sent.
+    static WindowsTurnLauncher ForActivatedSeat(SeatActivation activation,TimeProvider? clock,Action<uint>? started)
     {
         ArgumentNullException.ThrowIfNull(activation);
         return new(activation.Seat,clock,false,(turn,tools,ct)=>OperatingSystem.IsWindows()
-            ? SeatHost.RequestAsync(activation,turn,tools,ct)
+            ? SeatHost.RequestAsync(activation,turn,tools,started,ct)
             : Task.FromResult(Stop(TurnStatus.Denied,"runtime.containment_unverified")));
     }
 
@@ -68,6 +71,9 @@ public sealed class WindowsTurnLauncher : ITurnLauncher
         ArgumentNullException.ThrowIfNull(activation);
         return NativeAdapter.ForActivatedWindowsSeat(activation.Seat.Family,registration,ForActivatedSeat(activation,clock),paidFallback,clock);
     }
+
+    internal static NativeAdapter CreateActivatedAdapter(SeatActivation activation,AgentRegistration registration,Action<uint>? started,TimeProvider? clock) =>
+        NativeAdapter.ForActivatedWindowsSeat(activation.Seat.Family,registration,ForActivatedSeat(activation,clock,started),false,clock);
 
     // The activated adapter with the room tools. While SeatTools.LiveApproved is false it offers and accepts none.
     // The host's offline checks give a standIn for the Windows request. It starts no client, so it may have the tools.
