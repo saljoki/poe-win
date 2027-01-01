@@ -11,13 +11,14 @@ namespace Poe.Runtime.Windows.Collaboration;
 [SupportedOSPlatform("windows")]
 internal static class SeatHost
 {
-    internal static async Task<TurnResult> RequestAsync(SeatActivation activation,TurnRequest turn,SeatTools? tools,CancellationToken ct)
+    internal static async Task<TurnResult> RequestAsync(SeatActivation activation,TurnRequest turn,SeatTools? tools,
+        SeatLaunchRecorder? recorder,CancellationToken ct)
     {
         string ticket=Path.Combine(activation.Settings.TicketDirectory,SeatEnrollment.TicketName);
         try
         {
             return await SeatBroker.RequestAsync(activation.Seat,turn,tools,activation.Settings.BrokerImage,
-                (pipe,token)=>ActivateAsync(activation.Settings,ticket,pipe,token),ct);
+                (pipe,token)=>ActivateAsync(activation.Settings,ticket,pipe,token),recorder,ct);
         }
         finally
         {
@@ -115,8 +116,8 @@ internal static class SeatWorker
             phase="ticket";
             var ticket=SeatTicket.Parse(ReadBounded(Path.Combine(directory,SeatEnrollment.TicketName),SeatTicket.MaxBytes),DateTimeOffset.UtcNow);
             phase="broker";
-            await SeatBroker.ServeAsync(ticket.Pipe,record.HostSid,seat,renderer,async (prompt,tools,ct)=>{
-                var result=await SeatJob.RunAsync(seat,prompt,ct,fixture:false,record:drill,tools:tools);
+            await SeatBroker.ServeAsync(ticket.Pipe,record.HostSid,seat,renderer,async (prompt,tools,joined,ct)=>{
+                var result=await SeatJob.RunAsync(seat,prompt,ct,fixture:false,record:drill,tools:tools,joined:joined);
                 // Written before the result is sent, so a capture cannot keep the seat busy for the next turn.
                 Save();
                 return result;

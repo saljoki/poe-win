@@ -30,6 +30,10 @@ internal sealed class WindowsSeatProcessProbe : ISeatProcessProbe
     [DllImport("kernel32",SetLastError=true)] static extern SafeProcessHandle OpenProcess(uint access,bool inherit,uint pid);
     [DllImport("advapi32",SetLastError=true)] static extern bool OpenProcessToken(SafeProcessHandle process,uint access,out SafeAccessTokenHandle token);
 
+    // Number, parent and name only. Every account may read those, and no process is opened for them.
+    internal static readonly ISeatProcessProbe Names=new NameList();
+    sealed class NameList:ISeatProcessProbe { public IReadOnlyList<SeatProcess> List()=>Snapshot(_=>null); }
+
     public IReadOnlyList<SeatProcess> List()
     {
         var owners=new Dictionary<uint,string?>();
@@ -44,18 +48,22 @@ internal sealed class WindowsSeatProcessProbe : ISeatProcessProbe
             }
         }
         finally{WTSFreeMemory(info);}
+        // A process that started after the first list is in the snapshot with its own token owner.
+        return Snapshot(pid=>owners.GetValueOrDefault(pid)??TokenOwner(pid));
+    }
+
+    // Every process, or an error: a list that ends early would show a running process as gone.
+    static List<SeatProcess> Snapshot(Func<uint,string?> owner)
+    {
         var result=new List<SeatProcess>();
         using var snapshot=CreateToolhelp32Snapshot(2,0);
         if(snapshot.IsInvalid)throw new Win32Exception(Marshal.GetLastPInvokeError(),"snapshot processes");
         var entry=new Entry{Size=(uint)Marshal.SizeOf<Entry>()};
         if(!Process32FirstW(snapshot,ref entry))throw new Win32Exception(Marshal.GetLastPInvokeError(),"read process snapshot");
-        do
-        {
-            owners.TryGetValue(entry.Pid,out var sid);
-            result.Add(new(entry.Pid,entry.Parent,entry.Exe,sid??TokenOwner(entry.Pid)));
-        } while(Process32NextW(snapshot,ref entry));
-        // A process that started after the first list is in the snapshot with its own token owner.
-        return result;
+        do result.Add(new(entry.Pid,entry.Parent,entry.Exe,owner(entry.Pid)));
+        while(Process32NextW(snapshot,ref entry));
+        int end=Marshal.GetLastPInvokeError();
+        return end==18/*ERROR_NO_MORE_FILES*/ ? result : throw new Win32Exception(end,"read process snapshot");
     }
 
     static string? TokenOwner(uint pid)

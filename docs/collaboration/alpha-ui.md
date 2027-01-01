@@ -74,7 +74,7 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
    failed or ran out of time stops the room: the page says which agent it was, why it failed if the host has a reason and, if
    every agent of the room can still be chosen, that the same brief can be tried again after a cancel. The operator's own pause or cancel needs no explanation. A paused room that
    can only be cancelled is **Stopped**, not Paused: one whose turn ended without an answer, which includes a pause that reached
-   the turn too late, and one whose time limit ran out. The page says which, and takes no note for it. A seat on a usage hold is named. Resume is not offered while a seat
+   the turn too late, and one whose time limit ran out. The page says which, and takes no note for it. A held seat is named. Resume is not offered while a seat
    is not ready, and there is no paid fallback.
    After a non-success turn settlement (`peer.turnUnknown`, `engine.recoveredUnknown`, `peer.usageLimited`,
    `peer.authRequired`, `peer.turnFailed`, `peer.timedOut`, and the other policy or outcome refusals), the dashboard offers **only
@@ -90,7 +90,7 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
    back paused, or completed if it was over. Selecting it reopens its brief, transcript and outcome.
 
 8. **Account holds.** The start page lists each enrolled native seat account and lets the owner release
-   a verified usage or sign-in hold. The list is folded while no account is held. See [Account holds](#account-holds).
+   a verified hold. The list is folded while no account is held. See [Account holds](#account-holds).
 
 **Practice or real.** The page calls the host's `synthetic` agents *practice agents* and its `native` agents *real agents*.
 The start page states which the host has and, when real agents are off, the host's reason. An open room says it once, beside
@@ -110,29 +110,39 @@ away. On a phone (up to 46rem wide) controls are at least 44 pixels high.
 
 ## Account holds
 
-A settled usage limit or sign-in failure holds that seat's account in every room until the owner releases it
-([procedure](alpha-room-recovery.md#release-a-usage-or-sign-in-hold), #176/#199). The dashboard shows the host's list
+A settled usage limit, sign-in failure or Unknown turn holds that seat's account in every room until the owner
+releases it ([procedure](alpha-room-recovery.md#release-an-account-hold), #176/#199). The dashboard shows the host's list
 and sends the owner's release. The host decides what can be released and checks every guard again on release.
 
-- **Where.** The **Account holds** section of the start page. A room that stopped on `peer.usageLimited` or
-  `peer.authRequired` shows **Review account holds**, which opens the start page with focus on that room's account.
-  The list is read in the same validate-then-render cycle as the rest of the page. It is also read while such a
-  stopped room is open.
+- **Where.** The **Account holds** section of the start page. An open room shows **Review account holds** if one of its agents
+  cannot be chosen now and the list has a hold for that agent's account. The button opens the start page with focus on that
+  room's account. The list is read in the same validate-then-render cycle as the rest of the page. It is also read while
+  an open room has an agent that cannot be chosen.
 - **Per account.** The provider, the seat's availability and its A02 seat record, and the agents on the account. The
   account key, which holds the Windows account's SID (`codex-S-1-5-21-…`), is folded under **Account ID**. Each current hold shows its reason, its room and event, the seat and when it began.
+  A hold that only the seat's record has comes without a room, a seat and a time. Two states keep an account held without
+  a hold that the host can list: a seat record that it cannot read, and a turn of this run whose end was not saved. They count
+  as a hold, and the text says what to do.
   Release history lists every earlier release, newest first, with the attestation and the host's evidence: when the
-  seat hold was cleared, or when the seat was seen Ready.
+  seat hold was cleared, when the seat was seen Ready, or for an Unknown turn when the host confirmed that no client
+  of the seat was still running.
 - **Release.** Only a hold the host marks `releasable` gets a form. The mark must agree with the seat listed beside it,
-  as the host decides both from one observation: a releasable usage hold needs a readable seat record with no unended
-  launch and no Unknown seat, and a releasable sign-in hold needs the seat Ready. Neither may come with the host's own
-  `seat.unavailable` (a status it could not read). A list that breaks this is a malformed answer.
+  as the host decides both from one observation: every releasable hold needs a readable seat record. A usage hold
+  also needs no Unknown seat, and a sign-in hold the seat Ready. Neither may come with the host's own `seat.unavailable` (a
+  status it could not read). While the record still has a launch that never ended, the seat may report Unknown: the release
+  ends that launch first. A list that breaks this is a malformed answer.
   - **Usage limit.** Enter the time you saw the limit reset on the provider's plan page, in your local time, and
     confirm that you checked. The page refuses a time before the hold or in the future and sends the time as UTC.
+    If the list shows no start time for the hold, only the host checks that the reset came later.
   - **Sign-in failure.** Confirm that the seat account signed in again and that the host was restarted.
+  - **Unknown turn.** Confirm that you accept an unknown result. The turn is never sent again, and may have used part of
+    the plan. For a hold that only the seat's record has, no turn is named, and you confirm only that you want to release
+    the account. The page does not send this confirmation: the host relies only on its own check that the client is no
+    longer running.
   - Nothing is pre-filled, and nothing is sent until the attestation is complete. No provider is contacted.
-- **Blocked holds.** An Unknown, earlier-build or second hold, or a seat with an unended launch, an unreadable record,
-  an Unknown or unavailable status, or a sign-in seat that is not Ready, gets fixed text and no control. An
-  unrecognised code gets a neutral "cannot be released from the dashboard".
+- **Blocked holds.** An earlier-build or second hold, a seat whose client the host has not confirmed as ended, one with an
+  unreadable record or an Unknown or unavailable status, a sign-in seat that is not Ready, or a clock that is behind a
+  usage or sign-in hold, gets fixed text and no control. An unrecognised code gets a neutral "cannot be released from the dashboard".
 - **Keyboard.** If a refresh removes the form you are in, because the hold was released or changed elsewhere, focus moves
   to that account's heading, or to the **Account holds** heading if the account is gone as well. After a refused release
   that keeps the form, focus is back on its button, unless you have moved on meanwhile.
@@ -143,11 +153,13 @@ and sends the owner's release. The host decides what can be released and checks 
   outlives the refresh. 403, 400 and 503 are explained beside the form.
 - **Receipt.** The answer must name the account, room, event and reason that were sent, and the seat and start time of
   the hold the operator acted on. The account's history must list the same record (seat, hold time and release time
-  included) with the attestation that was sent, and the hold must no longer be current. Anything else counts as a
-  malformed answer: the page withholds and does not apply the release.
+  included) with the attestation that was sent, and the hold must no longer be current. For a hold that only the seat's
+  record had, the answer has no release record (`null`), and the hold must be gone from the list. Anything else counts
+  as a malformed answer: the page withholds and does not apply the release.
 - **Times.** Hold and release times are compared as instants to .NET's seven fractional digits, so the same instant
   written with another offset is equal. Every history entry must keep the store's order: the hold, then the attested
-  reset, then the seat hold cleared, then the release; or the hold, then Ready seen, then the release.
+  reset, then the seat hold cleared, then the release; or the hold, then Ready seen, then the release. For an Unknown turn
+  only the host's confirmation must come before the release: the clock can have been ahead when the turn was lost.
 - **Seats offered again.** This page keeps seats of a room that stopped on a usage or sign-in hold unselectable for the
   session. Once the host lists a release for that room and no current hold names it, they are offered again, if the
   catalog also reports them available. The stopped room stays cancel-only and keeps the host's slot: cancel it, then

@@ -1,3 +1,5 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.Json;
 using Poe.Providers;
 using Poe.Runtime.Windows.Collaboration;
@@ -60,6 +62,20 @@ static class DesktopEnrollmentChecks
             Check(rejected.Seats.Length == 0 && rejected.Notices is
                 [{ Provider: "Claude", CanEnroll: false }, { Provider: "Codex", CanEnroll: true }],
                 "a malformed record is refused independently and can never be silently replaced");
+            // The real seat is built on Windows only. Without the folder of its hold record, no hold of it could ever be released.
+            if (OperatingSystem.IsWindows())
+            {
+                using var user = WindowsIdentity.GetCurrent();
+                File.WriteAllText(file, Valid);
+                // The files of an elevated account can belong to its administrators group.
+                var owned = new FileSecurity();
+                owned.SetOwner(user.User!);
+                new FileInfo(file).SetAccessControl(owned);
+                var enrolled = new DesktopProviderEnrollment(app, user.User!.Value)
+                    .Load((_, _) => throw new InvalidOperationException("Opening Poe must never request approval."));
+                Check(enrolled.Seats is [{ HoldDirectory: { } records } seat] && File.Exists(Path.Combine(records, seat.Seat.HoldKey.Id + ".hold.json")),
+                    "an enrolled reviewer names the folder that has its hold record");
+            }
         }
         finally { Directory.Delete(app, recursive: true); }
     }

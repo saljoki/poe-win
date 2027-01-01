@@ -86,6 +86,28 @@ internal static class WindowsAttendedDrill
             DateTimeOffset.UtcNow.AddMinutes(2), [Capability.StructuredResponse]);
     }
 
+    static INativeSeat Seat(Plant plant, string sid, string digest, Guid agent, ISeatUsageHold hold, IAttendedRunner runner)
+    {
+        var now = DateTimeOffset.UtcNow;
+        return AttendedSeats.ForCheck(new(NativeFamily.Claude, agent, Guid.NewGuid(), "stand-in", plant.Executable,
+                new(NativeFamily.Claude, "drill", now.AddHours(-1), now.AddDays(1), true, ["max"])),
+            sid, hold, (_, _) => ValueTask.FromResult(true), value => value.Contains(Canary, StringComparison.Ordinal),
+            new DrillPlatform(sid, digest), runner, new(true, _ => "drill", _ => [digest], _ => null));
+    }
+
+    // The host of step 6c, in a process of its own: it begins a launch in the record and runs its client until the drill ends this process.
+    internal static async Task<int> Host(string holds, string executable, string digest)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        string sid = identity.User!.Value;
+        var hold = SeatUsageHoldFile.Open(holds, SeatHoldKey.Create(NativeSeatProvider.Claude, sid));
+        var runner = new WindowsAttendedRunner(ordinaryTokenOnly: false, recorder: hold.Recorder(SeatLaunches.Probe));
+        WindowsLaunchRecord.Begin(hold);
+        var result = await runner.TurnAsync(Launch(AttendedLaunchKind.Turn, executable, digest, sid, "{}"u8.ToArray()), default);
+        Console.WriteLine($"attended drill: the second host's turn ended by itself as {result.Status} ({result.DiagnosticCode ?? "ok"})");
+        return 1;
+    }
+
     internal static async Task Run()
     {
         string stage = Environment.GetEnvironmentVariable("POE_SEAT_STAGE") ?? throw new InvalidOperationException("POE_SEAT_STAGE is required");
@@ -287,11 +309,7 @@ internal static class WindowsAttendedDrill
                 var key = SeatHoldKey.Create(NativeSeatProvider.Claude, sid);
                 SeatUsageHoldFile.Initialize(holds, key);
                 var agent = Guid.NewGuid();
-                var now = DateTimeOffset.UtcNow;
-                var seat = AttendedSeats.ForCheck(new(NativeFamily.Claude, agent, Guid.NewGuid(), "stand-in", plant.Executable,
-                        new(NativeFamily.Claude, "drill", now.AddHours(-1), now.AddDays(1), true, ["max"])),
-                    sid, SeatUsageHoldFile.Open(holds, key), (_, _) => ValueTask.FromResult(true), value => value.Contains(Canary, StringComparison.Ordinal),
-                    new DrillPlatform(sid, digest), runner, new(true, _ => "drill", _ => [digest], _ => null));
+                var seat = Seat(plant, sid, digest, agent, SeatUsageHoldFile.Open(holds, key), runner);
                 var status = await seat.StatusAsync(default);
                 Require(status.Availability == NativeSeatAvailability.Ready && plant.Reports.Length == 0, "attended drill: status starts no process");
                 var result = await seat.InvokeAsync(Turn(agent), default);
@@ -301,6 +319,119 @@ internal static class WindowsAttendedDrill
                     "attended drill: a successful turn starts exactly one probe and one turn process, and ends its launch");
             }
             finally { Directory.Delete(holds, true); }
+        }
+
+        // 6a. #176: the seat's record names each client while it is still suspended, and a later host does not take the launch as ended.
+        using (var plant = new Plant(stage, fixture, "answer"))
+        using (var record = new WindowsLaunchRecord(NativeSeatProvider.Claude, sid))
+        {
+            var agent = Guid.NewGuid();
+            var hold = record.Open();
+            var recorder = hold.Recorder(SeatLaunches.Probe);
+            var noted = new List<(int Pid, bool First)>();
+            var recording = new WindowsAttendedRunner(ordinaryTokenOnly: false, recorder: recorder with { Started = pid =>
+            {
+                recorder.Started(pid);
+                // A client that could run would have reported by then.
+                Thread.Sleep(TimeSpan.FromSeconds(1));
+                noted.Add(((int)pid, plant.Reports.Length == noted.Count && record.Names(pid, "claude.exe") && !record.Ended));
+            } });
+            var result = await Seat(plant, sid, digest, agent, hold, recording).InvokeAsync(Turn(agent), default);
+            Require(result.Status == TurnStatus.Success && noted.Count == 2 && noted.All(n => n.First) && plant.Reports.Select(r => r.Pid).SequenceEqual(noted.Select(n => n.Pid)),
+                "attended drill: the probe's and the turn's client each stood in the seat's record before it had done anything, and did not count as ended");
+            Require(record.Processes is null && hold.Read() is { Held: false, Pending.Count: 0 }, "attended drill: the end of the turn leaves no launch and no process in the record");
+            // The production seat is composed with the same recorder. That starts nothing, and no turn is asked of it.
+            var production = record.Open();
+            _ = AttendedSeats.Create(new(NativeFamily.Claude, agent, Guid.NewGuid(), "stand-in", plant.Executable, null), production, (_, _) => ValueTask.FromResult(false), _ => false);
+            WindowsLaunchRecord.Begin(production);
+            Require(record.Processes is [], "attended drill: the production seat records the clients it starts");
+        }
+
+        // 6b. A client that the record does not take never runs.
+        using (var plant = new Plant(stage, fixture, "answer"))
+        {
+            int suspended = 0;
+            var refused = await new WindowsAttendedRunner(ordinaryTokenOnly: false, recorder: new(pid => { suspended = (int)pid; throw new InvalidDataException("synthetic record failure"); }, _ => { }))
+                .TurnAsync(Launch(AttendedLaunchKind.Turn, plant.Executable, digest, sid, input), default);
+            Require(refused is { Status: TurnStatus.Denied, DiagnosticCode: "runtime.attestation_failed", Answer: null } && suspended != 0 && Exited(suspended) && plant.Reports.Length == 0,
+                "attended drill: a client that the record does not take is ended while it is still suspended, and the turn is refused");
+        }
+
+        // 6c. The host is ended while its client runs, as by a crash. What comes after it may end the launch once the client has gone.
+        using (var plant = new Plant(stage, fixture, "hold"))
+        using (var record = new WindowsLaunchRecord(NativeSeatProvider.Claude, sid))
+        {
+            using var host = Process.Start(new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false,
+                ArgumentList = { "--fixture-attended-host", record.Folder, plant.Executable, digest } }) ?? throw new IOException("The drill's second host did not start");
+            try
+            {
+                var watch = Stopwatch.StartNew();
+                Report? seen = null;
+                while (seen is null && watch.Elapsed < TimeSpan.FromSeconds(60) && !host.HasExited)
+                {
+                    await Task.Delay(100);
+                    seen = plant.Reports.FirstOrDefault(r => r.Child != 0);
+                }
+                if (seen is null) throw new InvalidDataException("attended drill: the second host's client never reported; the host " + (host.HasExited ? "exited with " + host.ExitCode : "still ran"));
+                using var client = Process.GetProcessById(seen.Pid);
+                using var descendant = Process.GetProcessById(seen.Child);
+                _ = client.SafeHandle; _ = descendant.SafeHandle; // Both stay the same processes, whatever becomes of their numbers.
+                Require(await record.NamesAsync("claude.exe", seen.Pid, seen.Child) && !record.Ended && !client.HasExited,
+                    "attended drill: a second host's running client and its descendant stand in the record, and the launch does not count as ended");
+                host.Kill();
+                await host.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(8));
+                Require(await record.EndAsync(TimeSpan.FromSeconds(30)) && client.WaitForExit(5000) && descendant.WaitForExit(5000),
+                    "attended drill: after that host was killed its launch could be ended in the record, and its client and descendant had gone");
+                await WindowsLaunchRecord.RemoveAsync(() => Directory.Delete(seen.Cwd, true));
+            }
+            finally { if (!host.HasExited) host.Kill(entireProcessTree: true); }
+        }
+
+        // 6d. Windows cannot finish ending a descendant whose client has gone. The turn is Unknown, and the launch stays until the descendant has
+        // gone too. hold: the turn is cancelled. own-job: the client answers and exits, and Windows ends the descendant with the client's own job.
+        foreach (string scenario in new[] { "hold", "own-job" })
+        using (var plant = new Plant(stage, fixture, scenario))
+        using (var record = new WindowsLaunchRecord(NativeSeatProvider.Claude, sid))
+        {
+            using var cts = new CancellationTokenSource();
+            var hold = record.Open();
+            var steps = new List<SeatCleanup>();
+            var recorder = hold.Recorder(SeatLaunches.Probe);
+            Process? client = null;
+            // The record refuses the client's processes while the client runs. So only a look after its end can bring the descendant in.
+            var recording = new WindowsAttendedRunner(ordinaryTokenOnly: false, steps.Add, recorder with { Joined = pids =>
+            {
+                if (client is not { HasExited: true }) throw new IOException("synthetic record failure");
+                recorder.Joined(pids);
+            } });
+            WindowsLaunchRecord.Begin(hold);
+            var running = recording.TurnAsync(Launch(AttendedLaunchKind.Turn, plant.Executable, digest, sid, input), cts.Token);
+            var watch = Stopwatch.StartNew();
+            Report? seen = null;
+            while (seen is null && watch.Elapsed < TimeSpan.FromSeconds(60) && !running.IsCompleted)
+            {
+                await Task.Delay(100);
+                seen = plant.Reports.FirstOrDefault(r => r.Child != 0);
+            }
+            if (seen is null) throw new InvalidDataException("attended drill: the client never reported its descendant");
+            using var descendant = Process.GetProcessById(seen.Child);
+            _ = descendant.SafeHandle;
+            using var leader = Process.GetProcessById(seen.Pid);
+            _ = leader.SafeHandle;
+            client = leader;
+            bool refused = !record.Names((uint)seen.Child, "claude.exe");
+            using (var stuck = await StuckProcess.HoldAsync(seen.Child))
+            {
+                if (scenario == "hold") cts.Cancel();
+                var result = await running.WaitAsync(TimeSpan.FromSeconds(60));
+                Require(result is { Status: TurnStatus.Unknown, DiagnosticCode: "runtime.cleanup_unverified", Answer: null } && stuck.Stuck && Exited(seen.Pid) &&
+                    steps.FirstOrDefault()?.Step == "wait for the job's last process",
+                    $"attended drill/{scenario}: a descendant that Windows cannot finish ending leaves the turn {result.Status} ({result.DiagnosticCode ?? "ok"}); reported: {string.Join("; ", steps.Select(s => $"{s.Step}, Win32 {s.Code}"))}");
+                Require(refused && record.Names((uint)seen.Child, "claude.exe") && !record.Ended && !await record.EndAsync(TimeSpan.FromSeconds(1)),
+                    $"attended drill/{scenario}: a look after the client's end brought that descendant into the record, and its launch cannot be ended although the client has gone");
+            }
+            Require(descendant.WaitForExit(5000) && await record.EndAsync(TimeSpan.FromSeconds(30)), $"attended drill/{scenario}: once the descendant has gone the launch can be ended");
+            if (Directory.Exists(seen.Cwd)) await WindowsLaunchRecord.RemoveAsync(() => Directory.Delete(seen.Cwd, true));
         }
 
         // 7. The production platform reads the machine without starting anything.

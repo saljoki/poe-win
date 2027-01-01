@@ -53,14 +53,15 @@ internal sealed class DesktopProviderEnrollment(string applicationDirectory, str
                 var config = Parse(bytes, family);
                 string fingerprint = Fingerprint(bytes);
                 var key = SeatHoldKey.Create(family == NativeFamily.Claude ? NativeSeatProvider.Claude : NativeSeatProvider.Codex, operatorSid);
-                var hold = OpenHold(DesktopSession.PrivateChild(applicationDirectory, "SeatHolds"), key);
+                var records = DesktopSession.PrivateChild(applicationDirectory, "SeatHolds");
+                var hold = OpenHold(records, key);
                 var registration = new AgentRegistration(Identity("agent", key.Id), Identity("provider", key.Id), config.ModelId,
                     [Capability.StructuredResponse], "attended." + name, true, Entitlement.Permitted);
                 var seat = AttendedSeats.Create(new(family, registration.AgentId, registration.ProviderId, registration.ModelId,
                     config.Executable, config.Authorization), hold,
                     (request, ct) => request.AgentId == registration.AgentId ? approval(request, ct) : ValueTask.FromResult(false),
                     SecretScan.Matches);
-                seats.Add(new(seat, registration, fingerprint, () => IsCurrent(file.FullName, fingerprint)));
+                seats.Add(new(seat, registration, fingerprint, () => IsCurrent(file.FullName, fingerprint), records));
                 // Only the exact, still-unapproved selection observed at startup may be corrected.
                 if (config.Authorization is null)
                     notices.Add(new(provider, $"To correct the {provider} path, locate the installed client again.",

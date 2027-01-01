@@ -1760,7 +1760,7 @@ const design = process.env.POE_DESIGN;
       await page.route('**/api/v2/collaboration/account-holds', async route => {
         const response = await route.fetch(); const json = await response.json();
         const codex = json.data.accounts.find(a => a.accountKey === CODEX);
-        if (reason === 'peer.usageLimited') Object.assign(codex.seat, { availability: 'unknown', usageHold: 'unended' });
+        if (reason === 'peer.usageLimited') Object.assign(codex.seat, { availability: 'unknown', usageHold: 'unreadable' });
         else Object.assign(codex.holds[0], { releasable: true, blockedReason: null });
         await route.fulfill({ response, json });
       }, { times: 1 });
@@ -1776,32 +1776,30 @@ const design = process.env.POE_DESIGN;
     }
     pass('hold recovery: a releasable hold its seat contradicts withholds the page with no control or release, then recovers');
 
-    // Blocked holds: Unknown and a seat that is not Ready get fixed text and no control; an unknown code a neutral one.
+    // Blocked holds: a seat that is not Ready gets fixed text and no control; an unknown code a neutral one.
     // After the seat signs in again (and the host restarts), the sign-in hold is released by keyboard.
     {
-      const unknown = await open(1280, holdOptions({ holdReason: 'peer.turnUnknown' }));
-      await stopOnHold(unknown.page, 'Unknown');
-      assert.ok(await unknown.page.locator('#room-recovery').isHidden(), 'no recovery link for an Unknown outcome');
-      await unknown.page.locator('#overview').click();
-      const unknownHold = account(unknown.page).locator('.hold-list li');
-      await unknownHold.waitFor();
-      assert.match(await unknownHold.innerText(), /^Unknown outcome\s+In "Unknown", event \d+, seat Reviewer fixture, held .+\s+An Unknown outcome holds this account\. It is never released here; it needs the owner's incident process\.$/);
-      assert.equal(await unknown.page.locator('#hold-accounts form, #hold-accounts button').count(), 0);
-      await unknown.page.route('**/api/v2/collaboration/account-holds', async route => {
-        const response = await route.fetch(); const json = await response.json();
-        json.data.accounts[0].holds[0].blockedReason = 'seat.futureCheck';
-        await route.fulfill({ response, json });
-      }, { times: 1 });
-      await tick(unknown.page);
-      await unknownHold.getByText('This hold cannot be released from the dashboard.').waitFor();
-      await unknown.close();
-
       const { page, service, posts, close } = await open(1280, holdOptions({ holdReason: 'peer.authRequired' }));
       await stopOnHold(page, 'Signed out');
       const hold = await review(page);
       assert.match(await hold.innerText(), /^Sign-in failure\s+.+\s+A seat on this account is not Ready\. Sign the seat account in again and restart the host first\.$/);
       assert.equal(await account(page).locator('form').count(), 0);
+      await page.route('**/api/v2/collaboration/account-holds', async route => {
+        const response = await route.fetch(); const json = await response.json();
+        json.data.accounts[0].holds[0].blockedReason = 'seat.futureCheck';
+        await route.fulfill({ response, json });
+      }, { times: 1 });
+      await tick(page);
+      await hold.getByText('This hold cannot be released from the dashboard.').waitFor();
       Object.assign(service.store.accounts[0].seat, { availability: 'ready', code: null });
+      // The hold's time, which a clock that went back has not reached yet.
+      const began = service.store.holds[0].heldUtc;
+      service.store.holds[0].heldUtc = new Date(Date.now() + 3600000).toISOString();
+      await tick(page);
+      await hold.getByText('This computer\'s clock shows an earlier time than when the hold began. ' +
+        'If the clock is wrong, correct it. If it is right, it was ahead when the hold began: wait until that time has passed. Then look here again.').waitFor();
+      assert.equal(await account(page).locator('form').count(), 0);
+      service.store.holds[0].heldUtc = began;
       await tick(page);
       const confirm = hold.getByLabel('I signed this seat\'s Windows account in to its provider again and restarted the host.');
       await confirm.waitFor();
@@ -1820,7 +1818,174 @@ const design = process.env.POE_DESIGN;
       assert.equal(sent.body.data.signInConfirmed, true);
       assert.match(await account(page).locator('.release-list li').innerText(), /^Sign-in failure released .+\s+.+\s+You confirmed the seat signed in again\. The host saw it Ready at .+\.$/);
       await close();
-      pass('hold recovery: Unknown and not-Ready holds offer no control, unknown codes stay neutral, and a sign-in release works by keyboard');
+      pass('hold recovery: a not-Ready hold offers no control, unknown codes stay neutral, and a sign-in release works by keyboard');
+    }
+
+    // 1 January 2027: an Unknown turn. Its room links to the hold. That can be released only after a restart, once the host has
+    // confirmed that the client is gone: one explanation, one box, no time, no sign-in.
+    const told = 'Poe has checked that the agent\'s program is no longer running. The turn may have been done, or have used part of your plan, without Poe seeing its result. ' +
+      'Poe will not send it again. Release the hold to let this account take new turns.';
+    const notConfirmed = 'Poe has not confirmed yet that the agent\'s program has stopped, so the hold stays. Stop the host with Ctrl+C in its window, start it again, then look here. ' +
+      'If that does not help, stop the host and restart Windows: choose Restart, because Shut down may not end every program. ' +
+      'If this note is still here after a second restart of Windows, this version of Poe cannot release the hold.';
+    const acceptUnknown = hold => hold.getByLabel('I accept that Poe does not know how this turn ended.');
+    const releaseUnknown = hold => hold.getByRole('button', { name: 'Release unknown-outcome hold' });
+    for (const width of [390, 1280]) {
+      const tag = width === 390 ? 'narrow' : 'desktop';
+      const store = fake.newStore(), options = holdOptions({ store, holdReason: 'peer.turnUnknown' });
+      let s = await open(width, options);
+      const roomId = await stopOnHold(s.page, 'Lost');
+      assert.equal(await s.page.locator('#room-hold').textContent(),
+        'Stopped: a turn outcome is unknown. This room can only be cancelled. Its finished turns stay readable. An unknown outcome holds Reviewer (Reviewer fixture).');
+      let hold = await review(s.page);
+      assert.match(await hold.innerText(), /^Unknown outcome\s+In "Lost", event \d+, seat Reviewer fixture, held /);
+      assert.ok((await hold.innerText()).endsWith(notConfirmed));
+      assert.equal(await s.page.locator('#hold-accounts form').count(), 0);
+      assert.match(await s.page.locator('.agent-option').filter({ hasText: 'Reviewer fixture' }).innerText(), /\sHeld after a turn with an unknown outcome\.$/);
+      assert.ok(await s.page.getByRole('checkbox', { name: 'Planner fixture' }).isEnabled(), 'the other seat of that room is free');
+      if (width === 390) { await noOverflow(s.page); await fingerSized(s.page); }
+      await shot(s.page, tag + '-14-unknown-not-confirmed');
+      await s.close();
+
+      // Restarted, but the lost turn's client still runs. Then it has gone.
+      store.accounts[0].running = true;
+      s = await open(width, options);
+      hold = account(s.page).locator('.hold-list li');
+      await hold.getByText(notConfirmed).waitFor();
+      store.accounts[0].running = false;
+      await tick(s.page);
+      const form = hold.locator('form');
+      await form.waitFor();
+      assert.equal(await form.getAttribute('aria-label'), 'Release the unknown-outcome hold on the Codex seat account (Reviewer fixture)');
+      assert.equal(await form.locator('p:not(.release-error)').textContent(), told);
+      assert.equal(await acceptUnknown(hold).evaluate(n => document.getElementById(n.getAttribute('aria-describedby')).textContent), told);
+      assert.equal(await form.locator('input').count(), 1, 'no time and no sign-in');
+      if (width === 390) { await noOverflow(s.page); await fingerSized(s.page); }
+      await shot(s.page, tag + '-15-unknown-release-form');
+      await releaseUnknown(hold).click();
+      await hold.locator('.release-error').getByText('Confirm that you accept an unknown result for this turn.').waitFor();
+      assert.deepEqual(releases(s.posts), []);
+      await acceptUnknown(hold).focus();
+      await s.page.keyboard.press('Space');
+      await s.page.keyboard.press('Tab');
+      await s.page.keyboard.press('Enter');
+      await s.page.locator('#notice').getByText('Released the unknown-outcome hold on the Codex seat account (Reviewer fixture). The room that stopped on it stays cancel-only: cancel it, then create a new room.', { exact: true }).waitFor();
+      const [sent] = releases(s.posts);
+      assert.deepEqual({ ...sent.body.data, idempotencyKey: null }, { idempotencyKey: null, accountKey: CODEX, roomId, sequence: store.holds[0].sequence, reason: 'unknown' });
+      assert.match(await account(s.page).locator('.release-list li').innerText(),
+        /^Unknown outcome released .+\s+In "Lost", event \d+, seat Reviewer fixture, held .+\s+Poe confirmed at .+ that the agent's program was no longer running\. The turn was not sent again\.$/);
+      assert.equal(await s.page.locator('#holds-count').innerText(), 'None now');
+      await tick(s.page);
+      assert.ok(await s.page.getByRole('checkbox', { name: 'Reviewer fixture' }).isEnabled());
+      await shot(s.page, tag + '-16-unknown-released');
+      await s.close();
+    }
+    pass('hold recovery: an Unknown turn links to its hold, which is released after a restart once its client has gone, and its history line says so');
+
+    // What only the seat's own record holds has no room. It is released by itself, and no history line follows. An index row
+    // without a room is another thing and stays.
+    {
+      const store = fake.newStore(), options = holdOptions({ store, holdReason: 'peer.turnUnknown' });
+      let s = await open(1280, options);
+      await stopOnHold(s.page, 'Lost at its limit');
+      await s.close();
+      store.accounts[0].limit = new Date(Date.now() - 600000).toISOString();
+      store.holds.push({ accountKey: 'claude-' + fake.SIDS.one, roomId: '00000000-0000-0000-0000-000000000000', sequence: 0, reason: 'unknown' });
+      s = await open(1280, options);
+      const { page, posts } = s, holds = account(page).locator('.hold-list li'), noRoom = 'Poe noted this for the account itself. No room recorded it.';
+      await holds.nth(1).waitFor();
+      assert.equal(await page.locator('#holds-count').innerText(), '3 current holds');
+      assert.match(await holds.nth(0).innerText(), /^Unknown outcome\s+In "Lost at its limit", event /);
+      assert.match(await holds.nth(1).innerText(), new RegExp('^Usage limit\\s+' + noRoom.replaceAll('.', '\\.')));
+      const index = page.locator('article[data-account="claude-' + fake.SIDS.one + '"] .hold-list li');
+      assert.match(await index.innerText(), /^Unknown outcome\s+Recorded by an earlier build, with no room settlement\.\s+An unknown outcome keeps this account held, and this version of Poe cannot release it: an earlier build recorded it, no room did, or there is another hold beside it\. Other accounts are not affected\. See the room recovery guide\.$/);
+      assert.equal(await index.locator('form').count(), 0);
+      await shot(page, 'desktop-17-seat-record-beside');
+      const limit = holds.filter({ hasText: noRoom });
+      await resetField(limit).fill(await localInput(page, Date.now() - 60000)); // typed before the other hold goes, and kept
+      await acceptUnknown(holds.first()).check();
+      await releaseUnknown(holds.first()).click();
+      await page.locator('#notice').getByText('cancel it, then create a new room. The account has another hold, listed below.', { exact: false }).waitFor();
+      assert.equal(await holds.count(), 1);
+      assert.notEqual(await resetField(limit).inputValue(), '');
+      assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Codex seat account');
+      await tick(page);
+      // The page cannot tell when the limit was noted, so the host refuses a reset before it.
+      await resetField(limit).fill(await localInput(page, Date.now() - 1200000));
+      await usageConfirm(limit).check();
+      await releaseUsage(limit).click();
+      await limit.locator('.release-error').getByText('A reset time must be after the hold', { exact: false }).waitFor();
+      await resetField(limit).fill(await localInput(page, Date.now() - 60000));
+      await releaseUsage(limit).click();
+      await page.locator('#notice').getByText('Released the usage hold on the Codex seat account (Reviewer fixture). No room recorded it, so the release history does not list it.', { exact: true }).waitFor();
+      const sent = releases(posts).at(-1).body.data;
+      assert.deepEqual([sent.roomId, sent.sequence, sent.reason, releases(posts).length], ['00000000-0000-0000-0000-000000000000', 0, 'usageLimited', 3]);
+      assert.deepEqual([await holds.count(), await account(page).locator('.release-list li').count()], [0, 1]);
+      await tick(page);
+      assert.ok(await page.getByRole('checkbox', { name: 'Reviewer fixture' }).isEnabled());
+      // A launch of an earlier run whose end was not saved.
+      Object.assign(store.accounts[0], { launch: 0, running: true, seat: { availability: 'unknown', code: null, usageHold: 'unended' } });
+      await tick(page);
+      assert.equal(await holds.innerText(), ['Unknown outcome', noRoom, notConfirmed].join('\n'));
+      store.accounts[0].running = false;
+      await tick(page);
+      assert.equal(await holds.locator('p:not(.release-error)').textContent(), 'Poe has checked that the agent\'s program is no longer running. The seat record shows that a turn started, ' +
+        'but not that it ended. If it finished, its room has the answer. Release the hold to let this account take new turns.');
+      await shot(page, 'desktop-18-seat-record-unknown');
+      await releaseUnknown(holds).click();
+      await holds.locator('.release-error').getByText('Confirm that you want to release the account.').waitFor();
+      await holds.getByLabel('I have read this and want to release the account.').check();
+      await releaseUnknown(holds).click();
+      await page.locator('#notice').getByText('Released the unknown-outcome hold on the Codex seat account (Reviewer fixture). No room recorded it', { exact: false }).waitFor();
+      assert.deepEqual([await holds.count(), await account(page).locator('.release-list li').count(), await index.count()], [0, 1, 1]);
+      await s.close();
+      // A room that was paused between turns waits for such a hold, and says that it is not a usage limit.
+      const waiting = await open(1280, holdOptions({ holdAt: undefined }));
+      await createRoom(waiting.page, { title: 'Waiting', brief: 'Check a paused room.', seats: two });
+      await start(waiting.page).click();
+      await waiting.page.getByRole('button', { name: 'Pause' }).waitFor();
+      await idle(waiting.page);
+      await waiting.page.getByRole('button', { name: 'Pause' }).click();
+      await waiting.page.locator('#room-state').getByText('Paused', { exact: true }).waitFor();
+      Object.assign(waiting.service.agents.find(a => a.id === AGENTS.b), { quota: 'held', selectable: false, eligibility: 'blocked', authorization: 'unverified', reason: 'peer.turnUnknown' });
+      await tick(waiting.page);
+      assert.equal(await waiting.page.locator('#room-hold').textContent(), 'An unknown outcome holds Reviewer (Reviewer fixture). The room cannot resume until the owner clears it.');
+      Object.assign(waiting.service.store.accounts[0], { launch: 0, seat: { availability: 'unknown', code: null, usageHold: 'unended' } });
+      await tick(waiting.page);
+      await waiting.page.getByRole('button', { name: 'Review account holds' }).click();
+      assert.equal(await waiting.page.evaluate(() => document.activeElement.textContent), 'Codex seat account');
+      // Two states without a hold that the host can list. The room still leads to the account, which says what to do.
+      for (const [launch, seat, text] of [
+        [null, { availability: 'usageHeld', code: 'seat.usage_hold', usageHold: 'unreadable' }, 'The host cannot read the seat record, so this account stays held. See the room recovery guide.'],
+        [99, { availability: 'unknown', code: null, usageHold: 'unended' }, 'Poe could not record how the last turn ended. Stop the host with Ctrl+C in its window, start it again, then look here.']]) {
+        Object.assign(waiting.service.store.accounts[0], { launch, seat });
+        await waiting.page.locator('#room-list .room-link').click();
+        await waiting.page.getByRole('heading', { name: 'Waiting', level: 1 }).waitFor();
+        await tick(waiting.page);
+        await waiting.page.getByRole('button', { name: 'Review account holds' }).click();
+        assert.equal(await waiting.page.evaluate(() => document.activeElement.textContent), 'Codex seat account');
+        await tick(waiting.page);
+        await account(waiting.page).getByText(text, { exact: true }).waitFor();
+        assert.equal(await waiting.page.locator('#holds-count').innerText(), '1 current hold');
+      }
+      // A turn that is running has such a launch too, and is no hold.
+      Object.assign(waiting.service.store.accounts[0], { seat: { availability: 'ready', code: null, usageHold: 'unended' } });
+      await tick(waiting.page);
+      await account(waiting.page).getByText('No current hold.', { exact: true }).waitFor();
+      assert.equal(await waiting.page.locator('#holds-count').innerText(), 'None now');
+      await waiting.close();
+      // A draft whose agent lost its sign-in in another room.
+      const draft = await open(1280, holdOptions({ holdReason: 'peer.authRequired' }));
+      await createRoom(draft.page, { title: 'Next', brief: 'Check a draft.', seats: two });
+      assert.ok(await draft.page.locator('#room-recovery').isHidden());
+      await stopOnHold(draft.page, 'Signed out first');
+      await home(draft.page);
+      await draft.page.locator('#room-list .room-link').filter({ hasText: 'Next' }).click();
+      await draft.page.getByRole('heading', { name: 'Next', level: 1 }).waitFor();
+      await tick(draft.page);
+      await (await review(draft.page)).getByText('Sign-in failure').waitFor();
+      await draft.close();
+      pass('hold recovery: what only the seat\'s record holds is released by itself, without a room or a history line, and an unexplained row stays');
     }
 
     // Restart: a hold survives a host restart and is released afterwards; the release survives the next restart.
@@ -1864,7 +2029,13 @@ const design = process.env.POE_DESIGN;
       await synthetic.page.locator('#alpha-holds > summary').click();
       assert.equal(await synthetic.page.locator('#hold-accounts').innerText(), 'No native seat accounts are enrolled on this host, so there is no hold to release here.');
       await synthetic.close();
-      pass('hold recovery: hidden on a host without the routes; a synthetic host lists no accounts');
+      // A practice agent has no account in the list, so its room does not point there.
+      const practice = await open(1280, { holdAt: 1, holdReason: 'peer.turnUnknown' });
+      await stopOnHold(practice.page, 'Practice');
+      await tick(practice.page);
+      assert.ok(await practice.page.locator('#room-recovery').isHidden());
+      await practice.close();
+      pass('hold recovery: hidden on a host without the routes; a synthetic host lists no accounts, and its rooms do not point to them');
     }
     }
     console.log('alpha browser: ' + passed + ' passed');

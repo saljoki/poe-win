@@ -131,9 +131,9 @@ public sealed class AlphaRoomService : IAlphaRoomService
         return await store.AlphaCheckReleaseAsync(actor, request!, accountOf, clock.GetUtcNow(), ct);
     }
 
-    /// <summary>Appends the owner's release of exactly one usage or sign-in hold (#176). The host must already have
-    /// cleared the A02 seat hold (UsageLimited) or read a fresh Ready status (AuthRequired); the store re-checks every
-    /// guard and the evidence in one transaction. Unknown is never released.</summary>
+    /// <summary>Appends the owner's release of exactly one hold (#176). The host must already have cleared the A02 seat hold
+    /// (UsageLimited), read a fresh Ready status (AuthRequired) or confirmed that no client of the seat is still running
+    /// (Unknown); the store re-checks every guard and the evidence in one transaction.</summary>
     public async Task<AlphaHoldRelease> ReleaseHoldAsync(Caller owner, Guid idempotencyKey, AlphaHoldReleaseRequest request,
         AlphaHoldEvidence evidence, CancellationToken ct)
     {

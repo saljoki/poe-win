@@ -102,7 +102,7 @@ internal static class WindowsSeatDrill
             {
                 var seat=new WindowsSeat(family,Guid.NewGuid(),Guid.NewGuid(),"fixture-model",account.Sid.Value,fixture,hash,DateTimeOffset.UtcNow,new());
                 seats.Add((seat,account,own,peer));
-                foreach (var mode in new[]{"stale-image","wrong-sid","complete","orphan","tools","cancel","limit","held-folder","held-cancel","deadline"})
+                foreach (var mode in new[]{"stale-image","wrong-sid","complete","orphan","tools","cancel","worker-ended","stuck","limit","held-folder","held-cancel","deadline"})
                 {
                     var enrolled=mode=="stale-image" ? seat with {ExecutableSha256=new string(hash[0]=='0'?'1':'0',64)} : seat;
                     File.WriteAllText(SeatFile(path,family.ToString()),JsonSerializer.Serialize(new Enrollment(identity.User!.Value,enrolled)));
@@ -453,7 +453,7 @@ internal static class WindowsSeatDrill
             var enrollment=native!;
             var jobSeat=observation.TestWrongSid?enrollment.Seat with {AccountSid=observation.OtherSid}:enrollment.Seat;
             await SeatBroker.ServeFixtureAsync(ticket,enrollment.HostSid,enrollment.Seat,new RoomPrompt(_=>false),
-                (text,tools,ct)=>SeatJob.RunAsync(jobSeat,text,ct,value=>sample=value,finding=>policy=finding,tools:tools,unproven:step=>unproven??=step),CancellationToken.None);
+                (text,tools,joined,ct)=>SeatJob.RunAsync(jobSeat,text,ct,value=>sample=value,finding=>policy=finding,tools:tools,unproven:step=>unproven??=step,joined:joined),CancellationToken.None);
             return 0;
         }
         finally
@@ -499,14 +499,27 @@ internal static class WindowsSeatDrill
             seat.Contained==null && mode=="limit"?"fixture-limit":ContainedDrill.Role(mounted?"complete":mode),new([],false,null),
             DateTimeOffset.UtcNow.AddSeconds(mode=="deadline"?20:55),capabilities);
         using var stop=new CancellationTokenSource();
+        // #176: the host's record of this launch. Only the Claude and Codex launch path keeps its processes there.
+        using var record=seat.Native is {} kept?new WindowsLaunchRecord(NativeSeats.Provider(kept.Family),kept.AccountSid):null;
+        bool recordedFirst=false;
+        IReadOnlyCollection<uint> joined=[];
         Task<TurnResult> execution;
         if(seat.Contained is {} contained)
             execution=ContainedDrill.Adapter(contained,ContainedTurnLauncher.ForBoundaryDrill(contained,
-                (turn,ct)=>SeatBroker.RequestAsync(contained.AccountSid,turn,null,broker,Activate,ct))).InvokeAsync(request,stop.Token);
+                (turn,ct)=>SeatBroker.RequestAsync(contained.AccountSid,turn,null,broker,Activate,null,ct))).InvokeAsync(request,stop.Token);
         else
         {
             var native=seat.Native!;
-            var launcher=WindowsTurnLauncher.ForBoundaryDrill(native,(turn,given,ct)=>SeatBroker.RequestAsync(native,turn,given,broker,Activate,ct));
+            var hold=record!.Open();
+            var recorder=hold.Recorder(SeatLaunches.Probe);
+            WindowsLaunchRecord.Begin(hold);
+            void Started(uint pid)
+            {
+                recorder.Started(pid);
+                recordedFirst=worker?.Id==(int)pid && record.Processes?.Length==1 && record.Names(pid,BrokerImage) && !record.Ended &&
+                    !SeatLaunches.Probe.List().Any(p=>p.ParentPid==pid && p.Name.Equals(FixtureImage,StringComparison.OrdinalIgnoreCase));
+            }
+            var launcher=WindowsTurnLauncher.ForBoundaryDrill(native,(turn,given,ct)=>SeatBroker.RequestAsync(native,turn,given,broker,Activate,recorder with {Started=Started,Joined=pids=>{recorder.Joined(pids);joined=[..pids];}},ct));
             if(tools!=null)launcher=launcher.WithRoomTools(tools.Open);
             execution=launcher.LaunchAsync(new AgentRegistration(native.AgentId,native.ProviderId,native.ModelId,capabilities,
                 "fixture."+native.FamilyName,true,Entitlement.Permitted),request,stop.Token);
@@ -580,8 +593,51 @@ internal static class WindowsSeatDrill
                 $"{seat.Name}/{mode}: real job flags=0x{flags:X}, process limit={processes}, process bytes={processBytes}, job bytes={jobBytes}");
             Program.Require(parent>0 && (complete?child==0:child>0 && child!=parent),
                 $"{seat.Name}/{mode}: expected seat SID, isolated profile, no inherited canary handle, protected config/database/key and denied unauthenticated Rooms API");
+            if(record!=null)Program.Require(recordedFirst,$"{seat.Name}/{mode}: the seat's record named the running worker before its client existed, and its launch did not count as ended");
             using var first=complete?null:Pin(parent,seat.Executable);
             using var descendant=complete?null:Pin(child,seat.Executable);
+            string image=Path.GetFileName(seat.Executable);
+            if(mode is "worker-ended" or "stuck")
+            {
+                phase="report of the client's processes";
+                // Not by reading the record again and again: that could get in the way of the write it waits for.
+                while(!joined.Contains((uint)parent) || !joined.Contains((uint)child))await Task.Delay(50,timeout.Token);
+                Program.Require(record!.Names((uint)parent,image) && record.Names((uint)child,image),
+                    $"{seat.Name}/{mode}: the worker reported the client and its descendant, and the seat's record names both");
+            }
+            if(mode=="stuck")
+            {
+                phase="a descendant that does not go";
+                using(var stuck=await StuckProcess.HoldAsync(child))
+                {
+                    stop.Cancel();
+                    var left=await execution.WaitAsync(timeout.Token);
+                    string said=await CleanupReport(new byte[MetricsFrame]);
+                    await worker!.WaitForExitAsync(timeout.Token);
+                    Program.Require(left is {Status:TurnStatus.Unknown,DiagnosticCode:"runtime.cleanup_unverified",Answer:null} && stuck.Stuck && WaitForSingleObject(first!,5000)==0 &&
+                        said.Contains("the job's last process",StringComparison.Ordinal),
+                        $"{seat.Name}/{mode}: a turn with a descendant that Windows cannot finish ending is {left.Status} ({left.DiagnosticCode??"ok"}), expected Unknown{said}");
+                    Program.Require(record!.Names((uint)child,image) && !record.Ended && !await record.EndAsync(TimeSpan.FromSeconds(1)),
+                        $"{seat.Name}/{mode}: its launch cannot be ended in the record although the worker and the client have gone");
+                }
+                Program.Require(WaitForSingleObject(descendant!,5000)==0 && await record.EndAsync(TimeSpan.FromSeconds(30)),$"{seat.Name}/{mode}: once the descendant has gone it can");
+                await WindowsLaunchRecord.RemoveAsync(()=>WindowsIdentity.RunImpersonated(account.Token,()=>{if(Directory.Exists(scratch))Directory.Delete(scratch,true);}));
+                return;
+            }
+            if(mode=="worker-ended")
+            {
+                phase="end of the worker";
+                bool running=!record!.Ended;
+                // The worker alone, as by a crash. Nothing ends its client but Windows, through the job that only the worker held.
+                worker!.Kill();
+                var lost=await execution.WaitAsync(timeout.Token);
+                Program.Require(lost is {Status:TurnStatus.Unknown,DiagnosticCode:"runtime.cleanup_unverified",Answer:null},
+                    $"{seat.Name}/{mode}: a turn whose worker was killed is {lost.Status} ({lost.DiagnosticCode??"ok"}), expected Unknown");
+                Program.Require(running && await record.EndAsync(TimeSpan.FromSeconds(30)) && WaitForSingleObject(first!,5000)==0 && WaitForSingleObject(descendant!,5000)==0,
+                    $"{seat.Name}/{mode}: its launch could not be ended in the record while the worker ran, and could once it had gone; Windows ended both pinned client processes");
+                await WindowsLaunchRecord.RemoveAsync(()=>WindowsIdentity.RunImpersonated(account.Token,()=>Directory.Delete(scratch,true)));
+                return;
+            }
             phase="verified cleanup";
             // held: the turn's folder stays open in the seat's own account, the only one it admits, until the turn is over. In held-folder the
             // client answers as in orphan, so there is an answer to lose. In held-cancel the turn is stopped.
@@ -616,6 +672,7 @@ internal static class WindowsSeatDrill
             if(worker==null)throw new InvalidOperationException("Missing fixture relay");
             await worker.WaitForExitAsync(timeout.Token);
             Program.Require(worker.ExitCode==0,$"{seat.Name}/{mode}: authenticated relay finished");
+            if(record!=null)Program.Require(await record.EndAsync(TimeSpan.FromSeconds(10)),$"{seat.Name}/{mode}: once the relay had gone, its launch could be ended in the record");
         }
         catch(OperationCanceledException) when(timeout.IsCancellationRequested)
         {

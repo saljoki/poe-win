@@ -8,7 +8,7 @@ internal static partial class DesktopRoundtableChecks
 {
     // Real attended admission, account hold and coordinator. Only the platform,
     // catalogue and two process calls are stand-ins. No real client can run.
-    sealed class OfflineClient(string sid) : IAttendedPlatform, IAttendedRunner
+    sealed class OfflineClient(string sid) : IAttendedPlatform, IAttendedRunner, ISeatProcessProbe
     {
         public bool Contained => true;
         public AttendedToken Token() => new(sid, false, false);
@@ -17,20 +17,42 @@ internal static partial class DesktopRoundtableChecks
         internal int Probes, Turns;
         internal Action? DuringProbe;
         internal bool BadLogin, SignedOut;
+        // How the next turns end. Without it they succeed.
+        internal Func<CancellationToken, Task<TurnStatus>>? Turn;
+        // The stand-in for Windows' process list, and where a launch writes its client, as AttendedSeats.Create gives it to the real runner.
+        internal readonly List<SeatProcess> Running = [new(4, 0, "System", null)];
+        internal Action<uint>? Started;
+        // Numbers that this process cannot have: Linux stays below them, and those of Windows are multiples of 4.
+        internal SeatProcess Last = new(4_194_301, 4, "codex.exe", null);
+
+        public IReadOnlyList<SeatProcess> List() => [.. Running];
+
+        SeatProcess Start()
+        {
+            Last = Last with { Pid = Last.Pid + 4 };
+            Running.Add(Last);
+            Started?.Invoke(Last.Pid);
+            return Last;
+        }
 
         public Task<AttendedProbeOutput> ProbeAsync(AttendedLaunch launch, CancellationToken cancellation)
         {
             Probes++;
+            Running.Remove(Start());
             DuringProbe?.Invoke();
             if (SignedOut) return Task.FromResult(new AttendedProbeOutput(null, 1, [], "Not logged in\n"u8.ToArray(), false));
             return Task.FromResult(new AttendedProbeOutput(null, 0, [],
                 BadLogin ? "unverified"u8.ToArray() : "Logged in using ChatGPT\n"u8.ToArray(), false));
         }
 
-        public Task<TurnResult> TurnAsync(AttendedLaunch launch, CancellationToken cancellation)
+        public async Task<TurnResult> TurnAsync(AttendedLaunch launch, CancellationToken cancellation)
         {
             Turns++;
-            return Task.FromResult(new TurnResult(TurnStatus.Success, "Second answer.", null, null, []));
+            var process = Start();
+            var status = Turn is { } turn ? await turn(cancellation) : TurnStatus.Success;
+            // A lost turn is one whose client may still be running, so here it is.
+            if (status != TurnStatus.Unknown) Running.Remove(process);
+            return new(status, status == TurnStatus.Success ? "Second answer." : null, null, null, []);
         }
     }
 

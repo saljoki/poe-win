@@ -7,9 +7,10 @@ namespace Poe.Runtime.Windows.Collaboration;
 
 public sealed record SeatLimits(uint Processes=16, long ProcessBytes=1L<<30, long JobBytes=2L<<30)
 {
+    internal const int MaxProcesses=32;
     internal void Validate()
     {
-        if (Processes is 0 or >32 || ProcessBytes is <=0 or >(2L<<30) || JobBytes < ProcessBytes || JobBytes > (4L<<30))
+        if (Processes is 0 or >MaxProcesses || ProcessBytes is <=0 or >(2L<<30) || JobBytes < ProcessBytes || JobBytes > (4L<<30))
             throw new ArgumentOutOfRangeException(nameof(SeatLimits));
     }
 }

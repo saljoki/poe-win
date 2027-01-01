@@ -4,8 +4,8 @@ using Poe.Contracts;
 
 namespace Poe.Collaboration.Store;
 
-// #176 owner decision: release one usage or sign-in hold, never Unknown, as an appended record. Room history is never
-// edited and alpha_quarantine is never trimmed, so a reader without releases still holds the account.
+// #176 owner decisions: release one named hold as an appended record. Room history is never edited, so the turn of an Unknown
+// hold stays Unknown, and alpha_quarantine is never trimmed, so a reader without releases still holds the account.
 public sealed partial class SqliteRoomStore
 {
     static readonly TimeSpan AlphaReadyWindow = TimeSpan.FromMinutes(1);
@@ -72,7 +72,6 @@ public sealed partial class SqliteRoomStore
         if (request is null) throw new ContractException(ErrorCode.InvalidInput);
         Require(AlphaAccounts.IsHoldKey(request.AccountKey) && request.RoomId != Guid.Empty && request.Sequence > 0 &&
             Enum.IsDefined(request.Reason));
-        Require(request.Reason != AlphaHoldReason.Unknown, ErrorCode.Denied);
         var row = q.One("""
             SELECT h.room,h.seq,h.seat,h.account,h.reason,h.at FROM alpha_holds h JOIN alpha_rooms o ON o.id=h.room
             WHERE h.room=$1 AND h.seq=$2 AND o.owner=$3
@@ -80,12 +79,12 @@ public sealed partial class SqliteRoomStore
         var hold = AlphaHoldRow(row);
         // Another provider or Windows account never reaches this hold: the key must hash to the hold's account.
         Require(hold.AccountId == accountOf(request.AccountKey), ErrorCode.Denied);
-        // The request is never Unknown, so a matching reason is never Unknown either.
         Require(hold.Reason == request.Reason, ErrorCode.Denied);
         Require(q.Number("SELECT EXISTS(SELECT 1 FROM alpha_releases WHERE room=$1 AND hold=$2)",
             request.RoomId, request.Sequence) == 0, ErrorCode.StaleVersion);
         var outstanding = AlphaOutstanding(q, hold.AccountId, null);
-        Require(outstanding.All(h => h.Reason != AlphaHoldReason.Unknown), ErrorCode.Denied);
+        // Another Unknown, or an index row that no settlement explains (sequence 0), keeps the account held whatever is named.
+        Require(outstanding.All(h => h.Reason != AlphaHoldReason.Unknown || h == hold), ErrorCode.Denied);
         // The named hold must be the account's only current hold: a more recent or second hold is never released by it.
         Require(outstanding is [var only] && only.RoomId == hold.RoomId && only.Sequence == hold.Sequence, ErrorCode.StaleVersion);
         if (hold.Reason == AlphaHoldReason.UsageLimited)
@@ -96,7 +95,9 @@ public sealed partial class SqliteRoomStore
         else
         {
             Require(request.LimitResetObservedUtc is null);
-            Require(request.SignInConfirmed, ErrorCode.Denied);
+            // For an Unknown turn the host supplies the evidence, and the request carries no statement of its own.
+            if (hold.Reason == AlphaHoldReason.Unknown) Require(!request.SignInConfirmed);
+            else Require(request.SignInConfirmed, ErrorCode.Denied);
         }
         return hold;
     }
@@ -108,14 +109,20 @@ public sealed partial class SqliteRoomStore
         Require(key != Guid.Empty);
         if (AlphaReleaseReplay(q, owner, key, request) is { } replay) return replay;
         var hold = AlphaReleasable(q, owner, request, accountOf, now);
-        if (hold.Reason == AlphaHoldReason.UsageLimited)
+        Require(hold.Reason switch
+        {
             // The host cleared the A02 seat hold after the attested reset and before this write.
-            Require(evidence.ReadyObservedUtc is null && evidence.SeatHoldClearedUtc is { Offset.Ticks: 0 } cleared &&
-                cleared >= request.LimitResetObservedUtc!.Value && cleared <= now, ErrorCode.Denied);
-        else
+            AlphaHoldReason.UsageLimited => evidence is { ReadyObservedUtc: null, ClientEndedUtc: null, SeatHoldClearedUtc: { Offset.Ticks: 0 } cleared } &&
+                cleared >= request.LimitResetObservedUtc!.Value && cleared <= now,
             // The host read a fresh Ready status after the owner confirmed the seat account signed in again.
-            Require(evidence.SeatHoldClearedUtc is null && evidence.ReadyObservedUtc is { Offset.Ticks: 0 } ready &&
-                ready >= hold.HeldUtc && ready <= now && now - ready <= AlphaReadyWindow, ErrorCode.Denied);
+            AlphaHoldReason.AuthRequired => evidence is { SeatHoldClearedUtc: null, ClientEndedUtc: null, ReadyObservedUtc: { Offset.Ticks: 0 } ready } &&
+                ready >= hold.HeldUtc && ready <= now && now - ready <= AlphaReadyWindow,
+            // The host confirmed just now that no client is running, and the seat's record has no launch left. That says nothing about
+            // time, so a clock that was ahead when the turn was lost does not matter.
+            AlphaHoldReason.Unknown => evidence is { SeatHoldClearedUtc: null, ReadyObservedUtc: null, ClientEndedUtc: { Offset.Ticks: 0 } ended } &&
+                ended <= now && now - ended <= AlphaReadyWindow,
+            _ => false
+        }, ErrorCode.Denied);
         long sequence = q.Number("SELECT coalesce(max(seq),0)+1 FROM alpha_releases");
         var release = new AlphaHoldRelease(sequence, owner, key, hold.AccountId, hold.AgentId, request, evidence, hold.HeldUtc, now);
         q.Execute("INSERT INTO alpha_releases VALUES($1,$2,$3,$4,$5,$6,$7,$8)", sequence, owner, key, AlphaDigest(request),

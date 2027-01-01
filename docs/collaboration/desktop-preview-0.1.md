@@ -19,7 +19,7 @@ In this candidate, step 5 is exercised by separate offline stand-ins only. Live 
 
 - The verifier travels in a detached installer pinned to one ZIP, revision and publisher. Each version has its own per-user folder and Start Menu shortcut.
 - The installed host reads private enrollments through the attended provider runtime. After reopening Poe, Locate can correct an unapproved path. It cannot replace an owner decision or grant terms or billing approval. Reopening history needs no reviewer.
-- The host checks the active claim, approved snapshot, account, roster, holds and deadline before each approval. Changed inputs require fresh review. Uncertain results remain held across restart.
+- The host checks the active claim, approved snapshot, account, roster, holds and deadline before each approval. Changed inputs require fresh review. After an uncertain result the reviewer stays held, also across a restart, [until you release it](desktop-roundtable.md#closing-reopening-and-held-reviewers).
 
 ## Signing and distribution decision
 

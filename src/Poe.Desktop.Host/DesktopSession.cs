@@ -154,11 +154,14 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
             case "enroll":
                 SaveSelection(command.Provider, command.Executable);
                 break;
-            case "confirmSignIn":
+            case "confirmSignIn" or "releaseUsage" or "releaseUnknown":
                 // The owner's statement for one listed hold: the room and event that recorded it.
-                if (command is not { Agents: [var signedIn], Id: { } heldRoom, Version: { } heldEvent })
+                if (command is not { Agents: [var reviewer], Id: { } heldRoom, Version: { } heldEvent })
                     throw new ContractException(ErrorCode.InvalidInput);
-                await host.ConfirmSignInAsync(owner, signedIn, heldRoom, heldEvent, default);
+                await host.ReleaseHoldAsync(owner, reviewer, heldRoom, heldEvent, command.Op switch
+                {
+                    "confirmSignIn" => AlphaHoldReason.AuthRequired, "releaseUsage" => AlphaHoldReason.UsageLimited, _ => AlphaHoldReason.Unknown
+                }, default);
                 break;
             case "preview":
                 var roster = await host.AgentsAsync(owner, default);
@@ -229,11 +232,17 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
             agents = agents.Select(s => new { id = s.AgentId, provider = s.Provider.ToString(), model = ModelLabel(s),
                 ready = s.Availability == NativeSeatAvailability.Ready, reason = s.Availability.ToString(),
                 held = s.Held, note = Note(s),
-                signIn = s.SignInHold is { } hold ? new { id = hold.RoomId, version = hold.Sequence } : null }),
+                release = s.ReleasableHold is { } hold ? new { op = ReleaseOp(hold.Reason), id = hold.RoomId, version = hold.Sequence } : null }),
             history = rooms.OrderByDescending(r => r.Events[^1].AtUtc).Select(r => new
                 { id = r.Room.RoomId, r.Room.Title, state = r.State.State.ToString() })
         };
     }
+
+    // The request with which the window releases a listed hold.
+    static string ReleaseOp(AlphaHoldReason reason) => reason switch
+    {
+        AlphaHoldReason.AuthRequired => "confirmSignIn", AlphaHoldReason.UsageLimited => "releaseUsage", _ => "releaseUnknown"
+    };
 
     static string[] Actions(PeerState state) => state.State switch
     {
@@ -297,7 +306,8 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
                 PeerReasons.Sensitive => " Its answer held what looks like a credential, so Poe did not keep it.",
                 _ => ""
             };
-        const string Held = "That reviewer is held and nothing will be sent again.";
+        // A review that is opened later says what happened then. Whether the reviewer is still held is in its note.
+        const string Held = "so this review stopped and that reviewer was held. Nothing in this review will be sent again.";
         string next = actions switch
         {
             ["resume", "steer", "cancel"] => " Resume to continue, add a follow-up, or cancel.",
@@ -310,11 +320,11 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
                 "Turn interrupted. Check the reviewers and restore the approved Git selection to resume, or cancel.",
             PeerRoomState.Paused => state.StateReason switch
             {
-                PeerReasons.TurnUnknown => $"{Reviewer()}'s turn ended without a confirmed result. {Held}",
+                PeerReasons.TurnUnknown => $"{Reviewer()}'s turn ended without a confirmed result, {Held}",
                 PeerReasons.HostStopped => "Paused when Poe closed. Finished turns are saved.",
                 PeerReasons.Operator => "You paused this review.",
                 PeerReasons.AuthRequired => $"{Reviewer()} needs a new sign-in, so this review stopped. Sign in outside Poe, then close and reopen Poe.",
-                PeerReasons.UsageLimited => $"{Reviewer()} reached a usage limit. {Held}",
+                PeerReasons.UsageLimited => $"{Reviewer()} reached a usage limit, {Held}",
                 PeerReasons.DispatchDenied => DispatchRefusal(),
                 PeerReasons.TurnFailed => $"{Reviewer()}'s turn failed, so this review stopped.{Failure()} Finished turns are saved.",
                 PeerReasons.TimedOut => $"{Reviewer()} did not finish in time, so this review stopped. Finished turns are saved.",
@@ -339,14 +349,26 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
     {
         const string next = "Cancel any paused review that uses this reviewer. Local Git review stays available.";
         const string held = " " + next + " The hold stays in place in this version of Poe.";
-        const string unknown = "Held: a turn ended without a confirmed result, so Poe will not send it again." + held;
-        const string limit = "Held: a turn stopped at a usage limit." + held;
-        // The seat's own record comes first: a confirmed sign-in does not clear it.
-        switch (seat.Diagnostic)
+        const string unknown = "Held: Poe could not confirm how this reviewer's last turn ended, and will not send it again. ";
+        const string limit = "Held: a turn stopped at a usage limit. ";
+        switch (seat.ReleasableHold?.Reason)
+        {
+            case AlphaHoldReason.Unknown:
+                return unknown + "Poe has checked that this reviewer's program is no longer running. You can release it below. " + next;
+            case AlphaHoldReason.UsageLimited:
+                return limit + "When your plan's page shows that the limit has reset, release it below. " + next;
+        }
+        // The seat's own record comes before a sign-in, unless that can be confirmed now: confirming it ends a launch left there too.
+        switch (seat.ReleasableHold is null ? seat.Diagnostic : null)
         {
             case NativeSeats.HoldUnreadableCode: return "Held: Poe could not verify the local usage record." + held;
-            case NativeSeats.UnendedCode: return unknown;
-            case NativeSeats.HoldCode: return limit;
+            case AlphaHoldRecovery.ClientUnconfirmed or AlphaHoldRecovery.SeatUnknown or NativeSeats.UnendedCode:
+                return unknown + "Poe has not confirmed yet that this reviewer's program has stopped. Close and reopen Poe to check again. " +
+                    "If that does not help, restart Windows: choose Restart, because Shut down may not end every program. " +
+                    "If this note is still here after a second restart of Windows, this version of Poe cannot release the hold. " + next;
+            case NativeSeats.HoldCode: return limit.TrimEnd() + held;
+            case AlphaHoldRecovery.ClockBehind when seat.Availability == NativeSeatAvailability.UsageHeld:
+                return limit + "You can release it once this is resolved: " + Denial(seat.Diagnostic) + " " + next;
         }
         if (!seat.Held && seat.Availability == NativeSeatAvailability.Denied) return Denial(seat.Diagnostic);
         return (seat.Availability, seat.Held) switch
@@ -355,12 +377,12 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
             (NativeSeatAvailability.Ready, _) => "",
             (NativeSeatAvailability.AuthRequired, true) => "Held: a turn stopped because sign-in was needed. " + seat switch
             {
-                { SignInHold: not null } => "Sign in outside Poe, then confirm it below.",
+                { ReleasableHold: not null } => "Sign in outside Poe, then confirm it below.",
                 { Diagnostic: NativeSeats.AuthCode } => "Sign in outside Poe, then reopen Poe.",
                 _ => "You can confirm a new sign-in once this is resolved: " + Denial(seat.Diagnostic)
             } + " " + next,
-            (NativeSeatAvailability.UsageHeld, true) => limit,
-            (_, true) => unknown,
+            (NativeSeatAvailability.UsageHeld, true) => limit.TrimEnd() + held,
+            (_, true) => unknown.TrimEnd() + held,
             (NativeSeatAvailability.AuthRequired, false) when seat.ChecksSignIn => "Sign in outside Poe, then reopen Poe to check availability.",
             (NativeSeatAvailability.AuthRequired, false) => "Sign-in needed. Sign in outside Poe, then check availability again.",
             (NativeSeatAvailability.UsageHeld, false) => "Usage limit reached. Check availability again later.",
@@ -379,7 +401,7 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
         AttendedSeats.IdentityUnsafeCode => "Run Poe under the enrolled Windows account without elevation.",
         AttendedSeats.PolicyCode => "Managed client settings prevent Poe from verifying a read-only review.",
         AttendedSeats.ContainmentCode => "This client requires a 64-bit Windows host.",
-        DesktopRoundtable.ClockBehind => "This PC's clock shows an earlier time than when the reviewer was held. Check the clock.",
+        AlphaHoldRecovery.ClockBehind => "This PC's clock shows an earlier time than when the reviewer was held. If the clock is wrong, correct it. If it is right, wait until that time has passed.",
         DesktopRoundtable.EnrollmentChanged => "The local enrollment changed. Reopen Poe and preview your review again.",
         _ => "This reviewer is unavailable for reviews on this device."
     };

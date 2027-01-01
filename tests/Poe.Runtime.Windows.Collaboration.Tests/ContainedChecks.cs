@@ -311,19 +311,23 @@ internal static class ContainedChecks
 
     static async Task Decisions(Action<bool,string> check)
     {
-        async Task<(TurnResult? Result,Exception? Error,TimeSpan Stopped,int Stops,bool InputClosed)> Go(Func<Stream,Task<int?>,CancellationToken,Task<TurnResult>> talk,
+        async Task<(TurnResult? Result,Exception? Error,TimeSpan Stopped,int Stops,bool InputClosed,int Looks)> Go(Func<Stream,Task<int?>,CancellationToken,Task<TurnResult>> talk,
             CancellationToken cancel=default,bool proven=true,bool exited=false,TimeSpan? grace=null)
         {
             using var input=new MemoryStream();
             var since=Stopwatch.StartNew();
-            TimeSpan stopped=default;int stops=0;bool closed=false;
+            TimeSpan stopped=default;int stops=0,looks=0;bool closed=false;
             try
             {
-                var result=await ContainedTurn.RunAsync(new Scripted(talk,grace??ContainedTurn.CancelGrace),input,Stream.Null,Stream.Null,()=>exited?0:null,()=>{
-                    stops++;stopped=since.Elapsed;closed=!input.CanWrite;return Task.FromResult(proven);},cancel).WaitAsync(TimeSpan.FromSeconds(30));
-                return (result,null,stopped,stops,closed);
+                var result=await ContainedTurn.RunAsync(new Scripted(talk,grace??ContainedTurn.CancelGrace),input,Stream.Null,Stream.Null,()=>{looks++;return exited?0:null;},async ()=>{
+                    stops++;stopped=since.Elapsed;closed=!input.CanWrite;
+                    int before=looks;
+                    await Task.Delay(100);
+                    check(looks==before,"nobody looks at the job while its tree is being ended");
+                    return proven;},cancel).WaitAsync(TimeSpan.FromSeconds(30));
+                return (result,null,stopped,stops,closed,looks);
             }
-            catch(Exception e){return (null,e,stopped,stops,closed);}
+            catch(Exception e){return (null,e,stopped,stops,closed,looks);}
         }
         static TurnResult Failed()=>WindowsTurnLauncher.Stop(TurnStatus.Failed,"scripted.failed");
         using var early=new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
@@ -361,6 +365,7 @@ internal static class ContainedChecks
         check(a.Result is {Status:TurnStatus.Unknown,DiagnosticCode:"runtime.io_failed"} && a.Stopped<ContainedTurn.CancelGrace+TimeSpan.FromSeconds(5),"a conversation that never returns leaves the turn unknown");
         a=await gone;
         check(a.Result is {Status:TurnStatus.Unknown} && a.Stopped<TimeSpan.FromSeconds(8),"a client that has exited is not waited for until the deadline");
+        check(a.Looks>=10,$"the looks at the job go on after the client has exited, until its tree is ended ({a.Looks})");
         a=await reading;
         check(a.Result?.DiagnosticCode=="scripted.failed" && a.Stopped>=TimeSpan.FromMilliseconds(400) && a.Stopped<TimeSpan.FromSeconds(3),"what a client wrote before it exited is read before its tree is ended");
         a=await unproven;

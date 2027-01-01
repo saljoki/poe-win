@@ -56,12 +56,13 @@ internal static partial class AlphaHostNativeChecks
             foreach (var provider in others) await UncertainAsync(bench, host, owner, listener, peer, provider);
         });
         var before = bench.Records();
-        await StartedAsync(bench, server, options, async (host, owner, _) =>
+        await StartedAsync(bench, server, options, async (host, owner, listener) =>
         {
             var agents = await host.AgentsAsync(owner, default);
             int turns = bench.Turns.Count;
             foreach (var provider in others)
                 await Denied(() => Create(host, owner, bench.Participants([NativeSeatProvider.Codex, NativeSeatProvider.Claude, provider])));
+            foreach (var provider in others) await UnrecordedAsync(bench, host, owner, listener, peer, provider);
             await CompletedAsync(bench, host, owner, [NativeSeatProvider.Codex, NativeSeatProvider.Claude]);
             var after = bench.Records();
             Check(agents.All(a => a.Selectable == !others.Any(p => a.Id == bench.Agent(p))) &&
@@ -232,9 +233,21 @@ internal static partial class AlphaHostNativeChecks
         var release = await AlphaHostHoldChecks.Send(listener, peer, AlphaHostHoldChecks.Release,
             AlphaHostHoldChecks.Request(Guid.NewGuid(), bench.Key(provider), hold, bench.Clock.GetUtcNow(), reason: "usageLimited"));
         Check(hold.Reason == AlphaHoldReason.Unknown && listed.GetProperty("seat").GetProperty("usageHold").GetString() == "unended" &&
-            shown.GetProperty("blockedReason").GetString() == "hold.unknown" && release.Status == 403 && bench.Records()[provider].Pending.Count == 1,
+            shown.GetProperty("blockedReason").GetString() == "seat.client_unconfirmed" && release.Status == 403 && bench.Records()[provider].Pending.Count == 1,
             $"{provider}: an unknown ending leaves the launch unended, and the list shows it without a release");
         await CompletedAsync(bench, host, owner, [NativeSeatProvider.Claude, NativeSeatProvider.Codex]);
+    }
+
+    // The launch paths of Grok and Antigravity record no process. So Poe cannot confirm that the client of a lost turn has ended, even
+    // when it can read the process list, and the account stays held (#176, 1 January 2027).
+    static async Task UnrecordedAsync(ProviderBench bench, AlphaRooms host, Caller owner, AlphaHostChecks.InMemoryServer listener, X509Certificate2 peer, NativeSeatProvider provider)
+    {
+        var (_, shown) = await AccountAsync(bench, listener, peer, provider);
+        var hold = await AlphaHostHoldChecks.HoldOf(host, owner, bench.Key(provider));
+        var release = await AlphaHostHoldChecks.Send(listener, peer, AlphaHostHoldChecks.Release,
+            AlphaHostHoldChecks.Request(Guid.NewGuid(), bench.Key(provider), hold, reason: "unknown"));
+        Check(shown.GetProperty("blockedReason").GetString() == "seat.client_unconfirmed" && !shown.GetProperty("releasable").GetBoolean() && release.Status == 409,
+            $"{provider}: after a restart an unknown ending still has no release, because no process was recorded that Poe could look for");
     }
 
     // The provider stops its own first turn. The seat after it in the room is then never contacted.
@@ -313,7 +326,8 @@ internal static partial class AlphaHostNativeChecks
         internal Task<Microsoft.AspNetCore.Builder.WebApplication> BuildAsync(X509Certificate2 server, RoomsPilot.Options options, AlphaHostChecks.InMemoryServer? listener = null,
             Func<AlphaStandInSeat, AlphaStandInSeat>? alter = null) =>
             RoomsPilot.BuildAsync(options, server, data, pair, listenerOverride: listener, alphaHooks: new(Clock: Clock,
-                NativeFixture: ForBroker(holds, (activation, request, ct) => TurnAsync(SeatHoldKey.For(activation).Provider, request, ct)) with { Others = [.. others.Select(StandIn).Select(s => alter?.Invoke(s) ?? s)] }));
+                NativeFixture: ForBroker(holds, (activation, request, ct) => TurnAsync(SeatHoldKey.For(activation).Provider, request, ct)) with { Others = [.. others.Select(StandIn).Select(s => alter?.Invoke(s) ?? s)],
+                    Processes = new AlphaHostHoldChecks.FixtureProcesses() }));
 
         AlphaStandInSeat StandIn(ContainedSeat seat)
         {

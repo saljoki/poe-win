@@ -74,12 +74,12 @@ Each step stops at the first refusal. Codes are in section 4.
    - The process is created suspended inside a kill-on-close job: 16 processes, 1 GiB per process, 2 GiB per job.
    - Before resume, the runner attests job membership, the child's SID, the token rule, the image path and the job limits.
    - Output is bounded: 16 KiB per stream for the probe, and 128 KiB for the turn transcript, read by `NativeTranscript` as for the isolated seat. Stderr is drained and discarded.
-   - The whole tree is terminated after exit, deadline or cancellation, and the scratch is removed. While something still holds an entry of it open, the removal is tried again for up to two seconds. If cleanup cannot be verified, the result is `Unknown`.
+   - The whole tree is terminated after exit, deadline or cancellation, Windows has to confirm the end of each process in it, and the scratch is removed. While something still holds an entry of it open, the removal is tried again for up to two seconds. If cleanup cannot be verified, the result is `Unknown`.
 5. **Result.**
    - `Success`: the answer, or the peer reply, is returned unchanged, and the engine attributes it to the agent.
    - `Failed`: a tool call in the transcript (`provider.tool_call`); an unverified client, including a session whose `system/init` reports an `apiKeySource` other than `none` (`provider.client_unverified`); malformed, oversized or missing output (`provider.failure`); or a runner fault after the process was resumed (`runtime.io_failed`), since the client may already have reached its provider. Before resume the same fault is `Denied` (`runtime.attestation_failed`).
    - `TimedOut` or `Cancelled`: after confirmed termination.
-   - `UsageLimited`: records the durable hold. A cancelled or expired turn that reports a limit records it too, and still ends as `Cancelled` or `TimedOut`. `Unknown` and thrown faults leave the launch unended and hold the seat across restarts. Nothing is replayed.
+   - `UsageLimited`: records the durable hold. A cancelled or expired turn that reports a limit records it too, and still ends as `Cancelled` or `TimedOut`. `Unknown` and thrown faults leave the launch unended and hold the seat across restarts. Nothing is replayed. The runner writes the number and image name of each probe and turn process into the hold record while that process is still suspended. If it cannot, the process is ended and never runs. Once Poe has been restarted and finds none of them in Windows' process list, the owner can [release the hold](desktop-roundtable.md#closing-reopening-and-held-reviewers).
 
 Turn deadlines are the room's, capped at 720 seconds (`RoomLimits.Pilot`). The prompt is capped at the context limit plus 2 KiB of framing.
 
@@ -101,7 +101,7 @@ Turn deadlines are the room's, capped at 720 seconds (`RoomLimits.Pilot`). The p
 | `runtime.prompt_rejected`, `runtime.prompt_too_large` | Denied | The rendered context holds a credential, or is too large. |
 | `turn.wrong-agent` | Denied | A turn for another agent. |
 | `seat.auth_required` | AuthRequired | Signed out, or the sign-in ends within five minutes after the turn deadline. Latched until the operator signs in and the host restarts. The desktop also keeps an account hold, which the owner releases after the restart by [confirming the new sign-in](desktop-roundtable.md#closing-reopening-and-held-reviewers). |
-| `seat.usage_hold`, `seat.unended_launch`, `seat.usage_hold_unreadable` | UsageLimited | The existing hold codes. |
+| `seat.usage_hold`, `seat.unended_launch`, `seat.usage_hold_unreadable` | UsageLimited | The existing hold codes. The owner can [release](desktop-roundtable.md#closing-reopening-and-held-reviewers) the first two, not an unreadable record. |
 
 ## 5. Billing, sign-in and environment
 
@@ -507,7 +507,10 @@ The suites need no client, account or network. Only the Windows capture runs the
   - the 20-second probe bound;
   - output past the bounds;
   - exactly one probe and one turn through a whole seat;
+  - that each client is written into the seat's hold record while it is still suspended, and that one the record does not take never runs;
+  - that the client's descendant is written into that record too, and that after the host is killed during a turn, the launch counts as ended only once both are gone;
+  - that a descendant which Windows cannot finish ending (the drill debugs it) leaves the turn `Unknown`, and keeps the launch after the client has gone. Once the turn is cancelled, and once the client answers and exits, with the descendant in a job of the client's own;
   - the production platform's digest, token and policy reads, including a planted managed-settings folder.
 - `pwsh tests/AttendedMutations.ps1` removes or weakens each critical refusal in a scratch copy, and requires a suite to fail for each one. It covers 98 mutations, offline, over the portable suites. Four of them weaken the overnight author's evidence. Fifteen of them weaken the Codex capture's reader, catalogue, evidence and attended policy sources. Fifteen of them weaken the evidence reader or the binding. They ignore `additional_tools`, skip nested namespaces, trust tool-named keys at the top level, nested in plain data or on a message, accept any input item or content part, lift the depth bound or move it by one, read argument schemas as plain data or without their bound, trust the vector label, the request model or the dispatch replies, or skip the dispatch case check. Three more drop `--tools ""` from the Claude vector, drop the metrics switch from the Codex vector, or move the Claude pin to an unexamined build. Seven weaken the Windows binding: they let the Windows capture declare tools, skip its platform check, or stop checking the memory switches, the memory control, the file-audit control, or the probe's kept fields or values. Twelve weaken the capture's reduction and publication: they reduce before the raw read, skip the second read, trust follow-up requests or their duplicate keys, let the probe keep an unknown field, any text, a nested value or a signed-in output, print a turn's output, write before every capture matches, skip the pinned checks before writing, or show captured text in the difference log. The re-read of the kept probe values through the production reader is no longer mutated on its own: with every kept value pinned, removing it changes no result. The runner's own checks (argument vectors, fixed disk, token, pins, job, tree termination) are Windows code: the drill covers them, and the script does not mutate them.
 
-Not covered by any automated run: the ordinary-token path end to end (the hosted runner is elevated, so the drill runs the process mechanics with the token rule off and shows the production runner refusing that token), and the runner's `Unknown` result after a cleanup that cannot be verified, which needs a tree the job cannot terminate.
+Not covered by any automated run: the ordinary-token path end to end (the hosted runner is elevated, so the drill runs the process mechanics with the token rule off and shows the production runner refusing that token).

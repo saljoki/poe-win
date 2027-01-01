@@ -299,7 +299,7 @@ The reason is the last line before the prompt. `$image` must come from your wind
 
 **Stop** the host by pressing Ctrl+C in its window. A turn that is running is recorded as cancelled, and its room pauses (`hostStopped`). An Alpha room whose deadline has passed by then is completed instead. If the window reports `Rooms host stop was not clean`, leave it open until it closes by itself, which can take 13 minutes.
 
-Do not close the window to stop the host, and stop it before you sign out or restart Windows. Each of these ends the host at once, without recording anything. A turn that was running is then recorded as Unknown at the next start. In the Alpha profile that also holds the agent's account. See [release.md: Stopping the host](release.md#stopping-the-host).
+Do not close the window to stop the host, and stop it before you sign out or restart Windows. Each of these ends the host at once, without recording anything. A turn that was running is then recorded as Unknown at the next start. In the Alpha profile that also holds the agent's account until you [release it](alpha-room-recovery.md#release-an-account-hold). See [release.md: Stopping the host](release.md#stopping-the-host).
 
 If the window does not respond, end the process:
 
@@ -522,7 +522,7 @@ The pilot is one disposable room with two rounds. Note your credit balance befor
 - Operator-created rooms (`AlphaRoom`) run synthetic agents only. Real seats in those rooms (A02) and the third seat are not ready. The real-client preview is the two-seat drill only.
 - The candidate ZIP has no download: you build it again yourself (B1). The package is not code-signed. Trust rests on the ZIP SHA-256 from the release issue. `release.json`'s per-file list and `verify-package` only re-check a freshly extracted folder.
 - The Rooms host is started by hand, and it stops at sign-out and at reboot. It is not a service.
-- The certificates are self-signed and local, and they are valid for 90 days in this guide. Renewal means new pins in `pilot.json`.
+- The certificates are self-signed and local, and they are valid for 90 days in this guide. Renewal means new pins in `pilot.json`. An Alpha host also cannot keep its rooms after a new operator certificate ([troubleshooting](alpha-troubleshooting.md#certificates-and-the-browser)).
 - One machine, one operator, one room at a time. No write tools, no shell for agents and no paid fallback.
 - Remaining quota is shown by each vendor, not by Poe. Poe reports usage only when the client reports it.
 - The checking tool needs the .NET SDK, and the package verifier needs PowerShell 7.4. The tool's offline parts are tested in CI on Linux and on windows-2025. On windows-2025 the same tests also run the folder commands of C2 and the backup and restore commands of H1 and H2, on a temporary folder. Its Windows store and registry parts (edition, elevation, the operator certificate and the trusted server certificate) have not been run by the builder.

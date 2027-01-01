@@ -200,8 +200,15 @@ internal static class FixedSeatProbe
         using var input=new MemoryStream();
         if (!probe) await Console.OpenStandardInput().CopyToAsync(input);
         // hold: the client waits with a descendant until it is ended. orphan: it answers and exits, leaving the descendant.
-        using var child=!probe && plan.Scenario is "hold" or "orphan" ? Process.Start(new ProcessStartInfo(Environment.ProcessPath!)
+        // own-job: as orphan, but the descendant is in a job of the client's own, which ends with the client.
+        using var child=!probe && plan.Scenario is "hold" or "orphan" or "own-job" ? Process.Start(new ProcessStartInfo(Environment.ProcessPath!)
             {UseShellExecute=false,ArgumentList={"--fixed-descendant"}}) : null;
+        if (plan.Scenario=="own-job" && child!=null)
+        {
+            var own=CreateJobObjectW(IntPtr.Zero,null); // Never closed here: Windows closes it when the client ends.
+            var killOnClose=new Limits {Basic=new BasicLimits {Flags=0x2000}};
+            if (!SetInformationJobObject(own,9,ref killOnClose,(uint)Marshal.SizeOf<Limits>()) || !AssignProcessToJobObject(own,child.Handle)) return 12;
+        }
         // limit: it reports a usage limit, before the drill can see its report below, and then runs until it is ended.
         bool limited=!probe && plan.Scenario=="limit";
         if (limited) Console.WriteLine(UsageLimit);
@@ -212,8 +219,8 @@ internal static class FixedSeatProbe
             Active=limits.Basic.ActiveProcesses,ProcessBytes=(long)limits.ProcessBytes,JobBytes=(long)limits.JobBytes,
             Input=Convert.ToHexString(SHA256.HashData(input.ToArray())).ToLowerInvariant()})+"\n");
         if (limited || (child!=null && plan.Scenario=="hold") || (probe && plan.Scenario=="hang-probe")) { await Task.Delay(TimeSpan.FromMinutes(2)); return 11; }
-        // orphan: first let the drill open the folder.
-        if (child!=null) await Task.Delay(TimeSpan.FromSeconds(2));
+        // First let the drill open the folder, or attach to the descendant.
+        if (child!=null) await Task.Delay(TimeSpan.FromSeconds(plan.Scenario=="own-job" ? 5 : 2));
         using var stdout=Console.OpenStandardOutput();
         if (plan.Scenario=="flood")
         {
@@ -282,4 +289,10 @@ internal static class FixedSeatProbe
     }
     [DllImport("kernel32.dll",SetLastError=true)]
     static extern bool QueryInformationJobObject(IntPtr job,int kind,out Limits limits,uint length,out uint returned);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool SetInformationJobObject(IntPtr job,int kind,ref Limits limits,uint length);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+    static extern IntPtr CreateJobObjectW(IntPtr security,string? name);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool AssignProcessToJobObject(IntPtr job,IntPtr process);
 }
