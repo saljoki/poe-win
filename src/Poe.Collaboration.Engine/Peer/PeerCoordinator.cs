@@ -328,6 +328,12 @@ public sealed class PeerCoordinator
             catch (ContractException) { return (Stopped(TurnStatus.Failed, PeerReasons.InvalidOutcome), false); }
             if (outcome.Status == TurnStatus.Success && (Sensitive(outcome.Answer!) || outcome.Disagreements.Any(Sensitive)))
                 return (Stopped(TurnStatus.Failed, PeerReasons.Sensitive), false);
+            // The timers of a host and its provider can fire a little before the clock reaches their time. A turn that they stopped just
+            // before the room's deadline ends with the room, so wait those milliseconds. An operator's command or a host stop ends the wait,
+            // and so does its own bound: the timer of the deadline can be late, because it leaves out the time that a computer sleeps.
+            if (schedule is not null && outcome.Status is TurnStatus.TimedOut or TurnStatus.Cancelled &&
+                work.DeadlineUtc - clock.GetUtcNow() is var left && left > TimeSpan.Zero && left < TimerSlack)
+                await Task.Delay(5 * TimerSlack, linked.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             return (outcome with { Diagnostic = Evidence(outcome.Diagnostic) }, false);
         }
         // An operator pause/cancel or a host stop interrupts the turn; the adapter confirmed the stop by letting our own
@@ -342,7 +348,7 @@ public sealed class PeerCoordinator
         // screen. A ContractException there (an unavailable screen) is the coordinator's fault, not the agent's, and is
         // rethrown; the claim it leaves is recovered as Unknown on the next step. Any other policy fault fails the turn.
         catch (ContractException) { throw; }
-        catch (Exception e) when (e is not OutOfMemoryException) { return (Stopped(TurnStatus.Failed, PeerReasons.ProviderFailure), false); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return (Stopped(TurnStatus.Failed, PeerReasons.CheckFailed), false); }
         finally { await disarm.CancelAsync(); await armed; }
     }
 
@@ -381,7 +387,7 @@ public sealed class PeerCoordinator
         try { outcome.Validate(); return true; } catch (ContractException) { return false; }
     }
 
-    static readonly TimeSpan MaxTimerWait = TimeSpan.FromMilliseconds(int.MaxValue - 1);
+    static readonly TimeSpan MaxTimerWait = TimeSpan.FromMilliseconds(int.MaxValue - 1), TimerSlack = TimeSpan.FromSeconds(1);
 
     async Task<bool> Settle(Settlement pending)
     {
@@ -450,18 +456,17 @@ public sealed class PeerCoordinator
                     try { Plan(state, item, outcome.Intents, events); } catch { unsettled = null; throw; }
                 }
             }
-            else
-            {
-                string? pause = outcome.Status switch
+            // A scheduled room needs every turn of its plan, so it cannot go on without this one. It is paused in the same write
+            // and never finishes as if the discussion were complete.
+            else if (outcome.Status != TurnStatus.Success && state.State == PeerRoomState.Running)
+                events.Add(New(PeerEventKind.Paused) with { Reason = outcome.Status switch
                 {
                     TurnStatus.AuthRequired => PeerReasons.AuthRequired,
                     TurnStatus.UsageLimited => PeerReasons.UsageLimited,
                     TurnStatus.Denied => PeerReasons.DispatchDenied,
-                    _ => null
-                };
-                if (pause is not null && state.State == PeerRoomState.Running)
-                    events.Add(New(PeerEventKind.Paused) with { Reason = pause });
-            }
+                    TurnStatus.TimedOut => PeerReasons.TimedOut,
+                    _ => PeerReasons.TurnFailed
+                } });
         }
         await log.AppendAsync(roomId, state.Version, events.ToImmutable(), CancellationToken.None);
         return true;

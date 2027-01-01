@@ -162,7 +162,7 @@ Press Ctrl+C or Ctrl+Break in the host's window. Every profile stops in the same
 
 1. The host starts no new turn and cancels the turn in flight at once. It records that turn as Cancelled and pauses the room with `hostStopped`. An Alpha room whose deadline has passed by then is completed instead, because it could not be resumed. A provider returning Unknown pauses it with `turnUnknown`, also when the host is stopping or a deadline has passed. That turn is recorded as Unknown with the provider's diagnostic, such as `runtime.cleanup_unverified`.
 2. It closes the dashboard's connections. A connection that is still open after five seconds is dropped.
-3. It pauses a room that is still running between turns. If the room is over, because its last turn is recorded or its time has run out, it completes the room instead. An Alpha room is also over if a turn failed and the discussion cannot go on. There is then nothing to resume.
+3. It pauses a room that is still running between turns. If the room is over, because its last turn is recorded or its time has run out, it completes the room instead. There is then nothing to resume. An Alpha room whose turn failed was paused with that turn already, and stays so.
 
 If the database is busy, the host tries to write a turn's outcome or a pause again until the time runs out. A refusal that cannot change ends the stop at once. The host has 30 seconds for all of this, the .NET default.
 

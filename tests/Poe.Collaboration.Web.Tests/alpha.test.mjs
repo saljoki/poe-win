@@ -224,8 +224,8 @@ test('a room that cannot go on is stopped, not paused', () => {
 
 test('a room paused by a non-success settlement offers only cancel, whatever the host lists', () => {
   const r = room(); r.state = 'paused'; r.allowedActions = ['steer', 'cancel', 'resume'];
-  for (const reason of ['peer.turnUnknown', 'engine.recoveredUnknown', 'peer.usageLimited', 'peer.authRequired', 'provider.failure',
-    'engine.invalidOutcome', 'engine.policyDenied', 'peer.dispatchDenied']) { r.reason = reason; assert.deepEqual(actionsOf(r), ['cancel']); }
+  for (const reason of ['peer.turnUnknown', 'engine.recoveredUnknown', 'peer.usageLimited', 'peer.authRequired', 'peer.turnFailed', 'peer.timedOut',
+    'provider.failure', 'engine.invalidOutcome', 'engine.policyDenied', 'peer.dispatchDenied']) { r.reason = reason; assert.deepEqual(actionsOf(r), ['cancel']); }
   for (const reason of ['peer.operator', 'peer.hostStopped', null]) { r.reason = reason; assert.deepEqual(actionsOf(r), ['steer', 'cancel', 'resume']); }
   const running = room(); running.reason = 'peer.usageLimited'; assert.deepEqual(actionsOf(running), running.allowedActions);
 });

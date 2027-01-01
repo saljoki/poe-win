@@ -36,8 +36,8 @@ export function seatAccount(provider, sid, agentIds, seat = {}) {
     seat: { availability: 'ready', code: null, usageHold: 'clear', ...seat } };
 }
 const HOLD_KEY = /^(claude|codex|antigravity|grok)-S-1-5-21-(?:[1-9][0-9]{0,9}-){3}[1-9][0-9]{0,9}$/;
-const HELD_AT = new Set(['peer.usageLimited', 'peer.authRequired', 'peer.turnUnknown', 'engine.recoveredUnknown', 'provider.failure', 'engine.invalidOutcome',
-  'engine.policyDenied', 'peer.dispatchDenied']);
+const HELD_AT = new Set(['peer.usageLimited', 'peer.authRequired', 'peer.turnUnknown', 'engine.recoveredUnknown', 'peer.turnFailed', 'peer.timedOut',
+  'provider.failure', 'engine.invalidOutcome', 'engine.policyDenied', 'peer.dispatchDenied']);
 const HOLD_OF = { 'peer.usageLimited': 'usageLimited', 'peer.authRequired': 'authRequired', 'peer.turnUnknown': 'unknown' };
 void randomUUID;
 
@@ -79,7 +79,7 @@ export function alphaService(options = {}) {
       startedUtc: at < r.at || (at === r.at && (r.state === 'running' || stopped)) ? r.started[at] ?? r.updatedAtUtc : null }));
   }
   function view(r) {
-    return { id: r.id, title: r.title, mode: 'roundtable', execution: r.execution, state: r.state, reason: r.reason, refusal: r.refusal ?? null,
+    return { id: r.id, title: r.title, mode: 'roundtable', execution: r.execution, state: r.state, reason: r.reason, refusal: r.refusal ?? null, failure: r.failure ?? null,
       allowedActions: allowed(r), brief: r.brief,
       deadlineUtc: r.deadlineUtc, revision: r.revision, participants: r.participants.map(p => ({ ...p })), synthesis: r.synthesis,
       disagreements: r.disagreements.map(d => ({ ...d })), turns: turnsOf(r), updatedAtUtc: r.updatedAtUtc };
@@ -106,6 +106,7 @@ export function alphaService(options = {}) {
       if (!options.agentStaysAvailable) Object.assign(a, { quota: reason === 'peer.authRequired' ? 'unverified' : 'held', selectable: false, eligibility: 'blocked',
         authorization: 'unverified', reason: reason === 'peer.authRequired' ? 'authRequired' : reason === 'peer.turnUnknown' ? 'peer.turnUnknown' : 'usageHeld' });
       if (reason === 'peer.dispatchDenied') r.refusal = options.refusal;
+      if (['peer.turnFailed', 'peer.timedOut'].includes(reason)) r.failure = options.failure;
       pause(r, reason);
       // The settlement holds the seat's account in the same transaction (#176), and the A02 seat record follows.
       const account = store.accounts.find(x => x.agentIds.includes(seat.agentId));

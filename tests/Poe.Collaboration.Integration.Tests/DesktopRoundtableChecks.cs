@@ -26,6 +26,9 @@ internal static partial class DesktopRoundtableChecks
         await SensitiveReplyAsync();
         await InterruptedAsync(TurnStatus.Cancelled);
         await InterruptedAsync(TurnStatus.Unknown);
+        await EarlyTimerAsync(roomEnds: false);
+        await EarlyTimerAsync(roomEnds: true);
+        await SeatTimerAsync();
         await PauseInFlightAsync();
         await RecoveredClaimAsync();
         await SingleReviewerAsync();
@@ -201,6 +204,56 @@ internal static partial class DesktopRoundtableChecks
         Check(room.State.Items.Any(i => i.Status == TurnStatus.Failed) &&
             room.Events.All(e => e.Answer is null) && fixture.Turns.Count == 1,
             "a credential-like provider response stays out of retained history and peer turns");
+        Check(room.State is { State: PeerRoomState.Paused, StateReason: PeerReasons.TurnFailed } && room.Events[^2].Reason == PeerReasons.Sensitive &&
+            !await host.StepAsync(Owner, draft.Room.RoomId, default) && fixture.Turns.Count == 1,
+            "a review whose turn failed is paused and does not go on to the next reviewer");
+        await Refused(() => Command(host, room, AlphaRoomCommand.Resume), ErrorCode.Denied, "a review whose turn failed cannot be resumed");
+    }
+
+    // A native seat has a timer of its own for the turn's limit, and it reports that time-out without a code.
+    static async Task SeatTimerAsync()
+    {
+        using var fixture = new Fixture();
+        using var host = await fixture.OpenAsync();
+        var draft = await Create(host, await fixture.PreviewAsync(host));
+        await Command(host, draft, AlphaRoomCommand.Start);
+        fixture.Claude.Run = (_, _) => Task.FromResult(new TurnResult(TurnStatus.TimedOut, null, null, null, []));
+        await host.StepAsync(Owner, draft.Room.RoomId, default);
+        var room = await host.GetAsync(Owner, draft.Room.RoomId, default);
+        var end = room.Events.Last(e => e.Kind == PeerEventKind.Settled);
+        Check(end is { Status: TurnStatus.TimedOut, Reason: "turn.timed_out" } && room.State is { State: PeerRoomState.Paused, StateReason: PeerReasons.TimedOut },
+            $"desktop a time-out from the seat's own timer has the same code and pauses the review ({end.Status}, {end.Reason}, {room.State.State}, {room.State.StateReason})");
+    }
+
+    // As in the Alpha host: a timer can fire a little before the clock reaches its time.
+    static async Task EarlyTimerAsync(bool roomEnds)
+    {
+        using var fixture = new Fixture();
+        var clock = new AlphaHostNativeChecks.NativeTurnClock();
+        using var host = await DesktopRoundtable.OpenAsync(fixture.DirectoryPath, Owner, [fixture.Claude.Enrollment, fixture.Codex.Enrollment],
+            (_, _) => Task.FromResult(fixture.Snapshot), default, clock);
+        var draft = await Create(host, await fixture.PreviewAsync(host));
+        var running = await Command(host, draft, AlphaRoomCommand.Start);
+        // Less time is left in the room than a turn may take.
+        if (roomEnds) clock.Advance(running.Room.Budget.DeadlineUtc - clock.GetUtcNow() - TimeSpan.FromSeconds(30));
+        var entered = new TaskCompletionSource<TurnRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Claude.Run = async (request, ct) =>
+        {
+            entered.SetResult(request);
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); } catch (OperationCanceledException) { }
+            return new(TurnStatus.Cancelled, null, null, "runtime.cancelled", []);
+        };
+        var step = host.StepAsync(Owner, draft.Room.RoomId, default);
+        var turn = await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await clock.FireEarlyAsync(turn.DeadlineUtc, step);
+        await step.WaitAsync(TimeSpan.FromSeconds(10));
+        await host.StepAsync(Owner, draft.Room.RoomId, default);
+        var room = await host.GetAsync(Owner, draft.Room.RoomId, default);
+        var settled = room.Events.Single(e => e.Kind == PeerEventKind.Settled);
+        Check((turn.DeadlineUtc == running.Room.Budget.DeadlineUtc) == roomEnds && settled.Status == TurnStatus.TimedOut && fixture.Turns.Count == 1 && (roomEnds
+            ? room.State is { State: PeerRoomState.Completed, StateReason: PeerReasons.Deadline }
+            : settled.Reason == "turn.timed_out" && room.State is { State: PeerRoomState.Paused, StateReason: PeerReasons.TimedOut }),
+            $"a timer just before the {(roomEnds ? "review's deadline ends the review there" : "turn's own limit is a time-out and pauses the review")} ({settled.Status}, {settled.Reason}, {room.State.State}, {room.State.StateReason})");
     }
 
     static async Task InterruptedAsync(TurnStatus outcome)

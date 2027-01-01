@@ -35,6 +35,7 @@ The combined drill creates a disposable repository and stages an inclusive upper
 
   This releases only the hold shown. It appends a release record and never edits history. Poe has not checked the sign-in at that point. It checks before the next turn, before anything is sent. If the sign-in still fails, the reviewer is held again and you can repeat the steps. The button appears only when the reviewer's other checks pass. Otherwise its note says what to resolve first.
 - A hold for a usage limit or an unknown result has no release in the desktop app.
+- If a turn fails or runs out of its own time, the review stops with it. The window says which reviewer it was and, where Poe knows it, why. Finished turns stay readable, no other reviewer is asked, and only cancel is available. That alone does not hold the reviewer, so you can start a new review after the cancel. A client's usage limit can look like any other error to Poe, and so can an answer that is too long. The window says so.
 - The window shows plain sentences instead of internal reason codes. The follow-up panel says that every reviewer in the session receives a follow-up word for word.
 
 ## A review with one participant

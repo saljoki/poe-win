@@ -22,13 +22,13 @@ public static class PeerReasons
 {
     public const string Quiescent = "peer.quiescent", Budget = "peer.budget", Deadline = "peer.deadline", Operator = "peer.operator",
         TurnUnknown = "peer.turnUnknown", RecoveredUnknown = "engine.recoveredUnknown", PolicyDenied = "engine.policyDenied",
-        InvalidOutcome = "engine.invalidOutcome", Sensitive = "reply.sensitive", ProviderFailure = "provider.failure", Interrupted = "engine.interrupted",
+        InvalidOutcome = "engine.invalidOutcome", Sensitive = "reply.sensitive", CheckFailed = "engine.checkFailed", Interrupted = "engine.interrupted",
         RecipientInvalid = "recipient.invalid", Depth = "depth.exceeded", FanOut = "fanout.exceeded", BudgetExhausted = "budget.exhausted",
         DelegationLimit = "delegation.limit", DelegationCycle = "delegation.cycle", DelegationEscalation = "delegation.escalation",
         DelegationDenied = "delegation.denied", Duplicate = "duplicate", ContentSensitive = "content.sensitive",
         InterruptedLate = "peer.interruptedLate", LateSettlement = "peer.lateSettlement", ProviderDiagnostic = "provider.diagnostic",
         HostStopped = "peer.hostStopped", AuthRequired = "peer.authRequired", UsageLimited = "peer.usageLimited",
-        DispatchDenied = "peer.dispatchDenied";
+        DispatchDenied = "peer.dispatchDenied", TurnFailed = "peer.turnFailed", TimedOut = "peer.timedOut";
 }
 
 public enum PeerItemState { Queued, Claimed, Settled, Cancelled }

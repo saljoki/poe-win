@@ -220,6 +220,10 @@ internal static class AlphaRoomsEndpoints
             reason = state.StateReason,
             // Why the last refused turn was refused: policy's reason code, or that of the host check that stopped it.
             refusal = snapshot.Events.LastOrDefault(e => e is { Kind: PeerEventKind.Settled, Status: TurnStatus.Denied })?.Reason,
+            // Why the last failed or timed-out turn ended: the code of its provider, or that of the host or engine check that failed it.
+            // A turn that ended Cancelled failed too, unless the operator or a host stop interrupted it.
+            failure = snapshot.Events.LastOrDefault(e => e is { Kind: PeerEventKind.Settled, Status: TurnStatus.Failed or TurnStatus.TimedOut or TurnStatus.Cancelled } &&
+                e.Reason is not (PeerReasons.Interrupted or PeerReasons.InterruptedLate or PeerReasons.Operator))?.Reason,
             allowedActions = await host.AllowedActionsAsync(snapshot, ct, active),
             room.Brief,
             deadlineUtc = state.Room.Budget.DeadlineUtc == DateTimeOffset.UnixEpoch ? (DateTimeOffset?)null : state.Room.Budget.DeadlineUtc,

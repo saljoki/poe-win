@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Poe.Collaboration.Engine.Peer;
 using Poe.Contracts;
+using Poe.Providers;
 using Poe.Runtime.Windows.Collaboration;
 
 namespace PoeWin;
@@ -270,19 +271,31 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
     static string Explain(AlphaRoomSnapshot room, string[] actions)
     {
         var state = room.State;
-        string Reviewer(TurnStatus status)
+        // A turn that ends without an answer pauses the review with it, so the last one is the turn to explain.
+        var settled = room.Events.LastOrDefault(e => e.Kind == PeerEventKind.Settled && e.Status != TurnStatus.Success);
+        string Reviewer()
         {
-            var settled = room.Events.LastOrDefault(e => e.Kind == PeerEventKind.Settled && e.Status == status);
             var item = state.Items.FirstOrDefault(i => i.Item.ItemId == settled?.ItemId)?.Item;
             return room.Room.Participants.FirstOrDefault(p => p.AgentId == item?.To)?.Role ?? "A reviewer";
         }
         string DispatchRefusal() =>
-            room.Events.LastOrDefault(e => e.Kind == PeerEventKind.Settled && e.Status == TurnStatus.Denied)?.Reason switch
+            settled?.Reason switch
             {
                 AttendedSeats.ApprovalStaleCode => "Poe could not reverify the approved selection and reviewers before the turn.",
                 AttendedSeats.BillingUnverifiedCode => "Poe could not verify the required subscription sign-in and usage credit settings.",
                 AttendedSeats.AccountChangedCode => "The provider account changed during this Poe session.",
                 _ => "A reviewer could not take the turn. Nothing will be sent again."
+            };
+        string Failure() =>
+            settled?.Reason switch
+            {
+                // A client's usage limit can look like any other error to Poe, and an answer over the limit has the same code.
+                NativeTranscript.Failure => " Its client gave an error, or no answer that Poe can keep. That can mean a usage limit, or an answer that is too long.",
+                NativeTranscript.ToolCall => " It tried to use a tool, which a review does not allow.",
+                NativeTranscript.ClientUnverified => " Poe could not verify its client, its sign-in or its output.",
+                PeerReasons.CheckFailed => " One of Poe's own checks failed.",
+                PeerReasons.Sensitive => " Its answer held what looks like a credential, so Poe did not keep it.",
+                _ => ""
             };
         const string Held = "That reviewer is held and nothing will be sent again.";
         string next = actions switch
@@ -297,12 +310,14 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
                 "Turn interrupted. Check the reviewers and restore the approved Git selection to resume, or cancel.",
             PeerRoomState.Paused => state.StateReason switch
             {
-                PeerReasons.TurnUnknown => $"{Reviewer(TurnStatus.Unknown)}'s turn ended without a confirmed result. {Held}",
+                PeerReasons.TurnUnknown => $"{Reviewer()}'s turn ended without a confirmed result. {Held}",
                 PeerReasons.HostStopped => "Paused when Poe closed. Finished turns are saved.",
                 PeerReasons.Operator => "You paused this review.",
-                PeerReasons.AuthRequired => $"{Reviewer(TurnStatus.AuthRequired)} needs a new sign-in, so this review stopped. Sign in outside Poe, then close and reopen Poe.",
-                PeerReasons.UsageLimited => $"{Reviewer(TurnStatus.UsageLimited)} reached a usage limit. {Held}",
+                PeerReasons.AuthRequired => $"{Reviewer()} needs a new sign-in, so this review stopped. Sign in outside Poe, then close and reopen Poe.",
+                PeerReasons.UsageLimited => $"{Reviewer()} reached a usage limit. {Held}",
                 PeerReasons.DispatchDenied => DispatchRefusal(),
+                PeerReasons.TurnFailed => $"{Reviewer()}'s turn failed, so this review stopped.{Failure()} Finished turns are saved.",
+                PeerReasons.TimedOut => $"{Reviewer()} did not finish in time, so this review stopped. Finished turns are saved.",
                 _ => "This review is paused."
             } + next,
             PeerRoomState.Completed => state.StateReason switch

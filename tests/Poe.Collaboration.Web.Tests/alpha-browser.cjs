@@ -617,7 +617,36 @@ const design = process.env.POE_DESIGN;
       pass('non-success settlement (' + holdReason + '): cancel only, seats withheld despite the catalog');
     }
 
-    // 4c. The host closes a room normally when a turn failed and nothing is left to do. The page says why there is no answer.
+    // 4b-2. A turn that failed or ran out of time stops the room. The page says who, why and how to try again. The agent is not held.
+    // Only a client that also reported a limit while it was stopped has a hold, and the page names it.
+    for (const [holdReason, failure, said, held] of [
+      ['peer.turnFailed', 'provider.failure', ' failed to write its turn. Failed because: the provider gave an error, or no answer that the host can keep. That can mean a usage limit, or an answer that is too long.'],
+      ['peer.turnFailed', 'grok.turn-limit', ' failed to write its turn. Failed because: Grok turn limit.'],
+      ['peer.turnFailed', undefined, ' failed to write its turn.'],
+      ['peer.timedOut', 'turn.timed_out', ' did not finish its turn in time.'],
+      ['peer.timedOut', 'runtime.deadline', ' did not finish its turn in time.', true]]) {
+      const { page, close } = await open(1280, { holdAt: 1, agentStaysAvailable: !held, holdReason, failure });
+      await createRoom(page, { title: 'Failed turn', brief: 'Check a failed turn.', seats: two });
+      await start(page).click();
+      await tick(page, 3);
+      await page.locator('#room-hold').getByText('can only be cancelled', { exact: false }).waitFor();
+      assert.equal(await page.locator('#room-hold').textContent(), 'Reviewer (Reviewer fixture)' + said +
+        ' This room can only be cancelled. Its finished turns stay readable.' + (held ? ' Usage hold on Reviewer (Reviewer fixture).' : ' To try again, cancel it and choose Same brief again.'));
+      assert.deepEqual([await page.locator('#room-state').textContent(), await page.locator('#room-turn').textContent()], ['Stopped', 'at turn 2 of 5.']);
+      assert.deepEqual(await page.locator('#actions button').allInnerTexts(), ['Cancel room']);
+      assert.ok(await page.locator('#compose').isHidden() && await page.locator('#room-recovery').isHidden());
+      assert.equal(await page.locator('#messages article[data-kind=assessment]').count(), 1);
+      if (failure === 'provider.failure') await shot(page, 'desktop-07c-failed-turn');
+      await page.getByRole('button', { name: 'Cancel room' }).click();
+      await page.locator('#room-state').getByText('Cancelled').waitFor();
+      await page.getByRole('button', { name: 'Same brief again' }).click();
+      assert.equal(await page.getByLabel('Brief', { exact: true }).inputValue(), 'Check a failed turn.');
+      assert.deepEqual([await page.getByRole('checkbox', { name: 'Planner fixture' }).isEnabled(), await page.getByRole('checkbox', { name: 'Reviewer fixture' }).isEnabled()], [true, !held]);
+      await close();
+      pass('failed turn (' + holdReason + ', ' + (failure ?? 'no code') + (held ? ', usage hold' : '') + '): who, why and how to try again');
+    }
+
+    // 4c. An earlier host closed a room normally when a turn failed and nothing was left to do. The page says why there is no answer.
     {
       const { page, close } = await open(1280);
       await createRoom(page, { title: 'No answer', brief: 'Fail one turn.', seats: two });
@@ -682,6 +711,10 @@ const design = process.env.POE_DESIGN;
       change = d => ({ ...stop(d, 'stopped'), reason: 'peer.turnUnknown', allowedActions: ['cancel'], deadlineUtc: ended });
       await tick(page);
       assert.match(await text('room-hold'), /^Stopped: a turn outcome is unknown\. This room can only be cancelled\./);
+      // A host that cannot read the plan names no turn, and the room still says what stopped it.
+      change = d => ({ ...stop(d, 'waiting'), turns: [], reason: 'peer.turnFailed', failure: 'reply.sensitive', allowedActions: ['cancel'] });
+      await tick(page);
+      assert.match(await text('room-hold'), /^Stopped: a turn failed\. Failed because: its answer held what looks like a credential, so the host did not keep it\. This room can only be cancelled\./);
       change = d => ({ ...stop(d, 'waiting'), state: 'cancelled', allowedActions: [], synthesis: null, disagreements: [{ agentId: AGENTS.b, text: 'Still open.' }], revision: d.revision + 1 });
       await tick(page);
       assert.equal(await text('synthesis'), 'This room ended without an answer.');
