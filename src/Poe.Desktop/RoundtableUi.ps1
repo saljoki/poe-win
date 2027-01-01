@@ -166,24 +166,32 @@ function Set-PoeEnrollmentOptions {
     }
 }
 
-function Add-PoeSignInConfirmation {
+function Add-PoeHoldRelease {
     param($Agent)
 
-    $hold = $Agent.signIn
+    $hold = $Agent.release
+    $provider = [string]$Agent.provider
+    # Only a release that this window can explain gets a button.
+    $button, $explanation = switch -CaseSensitive ([string]$hold.op) {
+        'confirmSignIn' { "I have signed in to $provider", 'Confirm after you have signed in outside Poe. Poe checks the sign-in before it sends a turn.' }
+        'releaseUsage' { "My $provider limit has reset", "Choose this only after your plan's page shows that the limit has reset. Poe takes the moment you choose it as the time of the reset." }
+        'releaseUnknown' { "Release $provider", 'Poe has checked that the program is no longer running. The lost turn will not be sent again, but it may have used part of your plan.' }
+    }
+    if (!$button) { return }
     $row = [Windows.Controls.DockPanel]::new()
     $row.Margin = [Windows.Thickness]::new(0,12,0,0)
     $confirm = [Windows.Controls.Button]::new()
     $confirm.Style = $window.FindResource('Action')
     # The host releases only the hold shown here, for this reviewer.
-    $confirm.Tag = @{ op = 'confirmSignIn'; agents = @([string]$Agent.id); id = [string]$hold.id; version = [long]$hold.version }
-    $confirm.Content = 'I have signed in to ' + [string]$Agent.provider
+    $confirm.Tag = @{ op = [string]$hold.op; agents = @([string]$Agent.id); id = [string]$hold.id; version = [long]$hold.version }
+    $confirm.Content = $button
     $confirm.Margin = [Windows.Thickness]::new(14,0,0,0)
     [Windows.Controls.DockPanel]::SetDock($confirm, 'Right')
     $confirm.add_Click({ Send-PoeRoundtableRequest $this.Tag 'Saving your confirmation…' })
     [void]$row.Children.Add($confirm)
     $label = [Windows.Controls.TextBlock]::new()
     $label.TextWrapping = 'Wrap'
-    $label.Text = [string]$Agent.provider + ' · Confirm after you have signed in outside Poe. Poe checks the sign-in before it sends a turn.'
+    $label.Text = "$provider · $explanation"
     [void]$row.Children.Add($label)
     [void]$controls.EnrollmentOptions.Children.Add($row)
 }
@@ -223,7 +231,7 @@ function Set-PoeRoundtableStatus {
         $option.add_Checked({ Reset-PoeRoundtableSelection })
         $option.add_Unchecked({ Reset-PoeRoundtableSelection })
         [void]$controls.Participants.Children.Add($option)
-        if ($agent.held -eq $true -and $agent.signIn) { Add-PoeSignInConfirmation $agent }
+        if ($agent.held -eq $true -and $agent.release) { Add-PoeHoldRelease $agent }
     }
     $ready = @($Response.agents | Where-Object ready -EQ $true).Count
     $held = @($Response.agents | Where-Object held -EQ $true).Count
@@ -435,12 +443,20 @@ function Complete-PoeRoundtableRequest {
                     Set-PoeRoundtableStatus $response
                     $roundtable.Status = 'Your confirmation is saved. Poe has not checked the sign-in yet. It checks before the next turn.'
                 }
+                'releaseUsage' {
+                    Set-PoeRoundtableStatus $response
+                    $roundtable.Status = 'The hold for the usage limit is released. Poe cannot see the limit itself. If it has not reset, the next turn will stop.'
+                }
+                'releaseUnknown' {
+                    Set-PoeRoundtableStatus $response
+                    $roundtable.Status = 'The hold for the lost turn is released. Poe will not send that turn again.'
+                }
                 'preview' { Set-PoeRoundtablePreview $response.preview $request }
                 default { Set-PoeRoundtableRoom $response.room $request.Op }
             }
         } else {
             $roundtable.Active = $false
-            $roundtable.Status = if ($request.Op -eq 'confirmSignIn') {
+            $roundtable.Status = if ($request.Op -in 'confirmSignIn','releaseUsage','releaseUnknown') {
                 'The reviewer is still held. Choose Check availability to see what to do.'
             } else { [string]$response.error }
             if ($request.Op -in 'preview','start') { Clear-PoeRoundtableApproval }

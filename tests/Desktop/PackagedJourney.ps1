@@ -84,6 +84,39 @@ function Send-Room([string]$Operation, $Room, [string]$Text) {
     if ($Text) { $cmd.text = $Text }
     (Send-Request $cmd).room
 }
+function Get-Claude {
+    @((Send-Request @{op='status'}).agents | Where-Object provider -EQ 'Claude')[0]
+}
+function Wait-Release {
+    # A process list can show a program for a moment after it was ended.
+    for ($i = 0; $i -lt 100; $i++) {
+        $agent = Get-Claude
+        if ($agent.release) { return $agent }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "No release was offered: $($agent.note)"
+}
+function Invoke-Release($Agent, [string]$Parent) {
+    # The window sends these four fields. One that names another hold, reviewer or kind, or that is left out, releases nothing.
+    $release = @{op=$Agent.release.op;agents=@($Agent.id);id=$Agent.release.id;version=$Agent.release.version}
+    $launches = Get-Launches $Parent
+    $changes = @(
+        @{version=$release.version + 1}, @{id=[guid]::NewGuid()}, @{agents=@([guid]::NewGuid())}, @{agents=@()}
+        @{version=$null}, @{id=$null}, @{agents=$null}
+        'confirmSignIn','releaseUsage','releaseUnknown' | Where-Object { $_ -cne $release.op } | ForEach-Object { @{op=$_} }
+    )
+    foreach ($change in $changes) {
+        $bad = $release.Clone()
+        foreach ($name in $change.Keys) { if ($null -eq $change[$name]) { $bad.Remove($name) } else { $bad[$name] = $change[$name] } }
+        Send-Request $bad -Refuse
+    }
+    $same = Get-Claude
+    Assert-Review ($changes.Count -eq 9 -and $same.held -and $same.release.op -ceq $release.op) "$($release.op): a request for another hold or without a field releases nothing"
+    $freed = @((Send-Request $release).agents | Where-Object provider -EQ 'Claude')[0]
+    Assert-Review ($freed.ready -and !$freed.held -and !$freed.note -and $null -eq $freed.release -and
+        (Get-Launches $Parent) -eq $launches) "$($release.op): the release frees the reviewer and starts nothing"
+    Send-Request $release -Refuse
+}
 try {
     # Only the separately built test executable is allowed to supply stand-ins. Never modify the install.
     if ($fixture.Name -cnotin 'Poe.Desktop.Host.Tests','Poe.Desktop.Host.Tests.exe') { throw 'Expected the test host.' }
@@ -201,18 +234,24 @@ try {
         $history.room.messages[-1].text -ceq $done.messages[-1].text -and
         $history.room.messages[0].text.Contains('limit.cs:1')) 'outcome reopens after restart without providers'
     Stop-SessionFixture
+    $lostNote = 'Held: a turn ended without a confirmed result, so Poe will not send it again.'
+    $nextNote = 'Cancel any paused review that uses this reviewer. Local Git review stays available.'
     foreach ($mode in 'auth','quota','unknown') {
         $client = Start-SessionFixture $mode $root.CreateSubdirectory($mode).FullName
         if ($mode -eq 'unknown') {
             $preview = (Send-Request $request).preview
             $room = Send-Room step (Send-Request @{op='start';digest=$preview.digest}).room
             Assert-Review ($room.state -eq 'Paused' -and ($room.actions -join ',') -eq 'cancel' -and (Assert-Plain $room) -and
-                $room.reason -ceq "Claude's turn ended without a confirmed result. That reviewer is held and nothing will be sent again. Only cancel is available.") 'unknown result cannot resume or dispatch and says so plainly'
+                $room.reason -ceq "Claude's turn ended without a confirmed result, so this review stopped and that reviewer was held. Nothing in this review will be sent again. Only cancel is available.") 'unknown result cannot resume or dispatch and says so plainly'
+            $agent = Get-Claude
+            Assert-Review ($agent.held -and !$agent.ready -and $null -eq $agent.release -and
+                $agent.note -clike "$lostNote Poe has not confirmed yet that this reviewer's program has stopped. Close and reopen Poe to check again. *") 'a turn lost in this run is not offered for release before Poe is reopened'
             Stop-SessionFixture
             $client = Start-SessionFixture normal $root.CreateSubdirectory($mode).FullName
             $reopened = (Send-Request @{op='get';id=$room.id}).room
             Send-Request @{op='resume';id=$room.id;version=$reopened.version} -Refuse
-            Assert-Review (!$reopened.messages.Count) 'unknown remains quarantined after restart'
+            $agent = Get-Claude
+            Assert-Review (!$reopened.messages.Count -and $agent.held -and $agent.release.op -ceq 'releaseUnknown') 'unknown remains quarantined after restart until the owner releases it'
         } else {
             Send-Request $request -Refuse
             Assert-Review (!(Send-Request @{op='status'}).history.Count) "$mode refusal records no room"
@@ -240,42 +279,33 @@ try {
     # A failed sign-in stops the review and holds only that reviewer. After signing in and reopening Poe, the owner
     # confirms it and the reviewer can take a new review. Nothing sends the stopped turn again.
     $signin = $root.CreateSubdirectory('signin').FullName
-    $claude = { @((Send-Request @{op='status'}).agents | Where-Object provider -EQ 'Claude')[0] }
     $client = Start-SessionFixture 'signedout' $signin
     $one = $request.Clone()
-    $one.agents = @((& $claude).id)
+    $one.agents = @((Get-Claude).id)
     $room = Send-Room step (Send-Request @{op='start';digest=(Send-Request $one).preview.digest}).room
-    $agent = & $claude
+    $agent = Get-Claude
     Assert-Review ($room.state -eq 'Paused' -and ($room.actions -join ',') -eq 'cancel' -and
         $room.reason -ceq 'Claude needs a new sign-in, so this review stopped. Sign in outside Poe, then close and reopen Poe. Only cancel is available.' -and
-        $agent.held -and !$agent.ready -and $null -eq $agent.signIn -and
+        $agent.held -and !$agent.ready -and $null -eq $agent.release -and
         $agent.note -clike 'Held: a turn stopped because sign-in was needed. Sign in outside Poe, then reopen Poe. *') 'failed sign-in stops the review and asks for a new sign-in and a restart'
     Stop-SessionFixture
     $client = Start-SessionFixture 'expired' $signin
-    $agent = & $claude
-    Assert-Review ($agent.held -and $null -eq $agent.signIn -and
+    $agent = Get-Claude
+    Assert-Review ($agent.held -and $null -eq $agent.release -and
         $agent.note -clike "Held: *once this is resolved: The owner's provider authorization has expired or needs verification. *") 'a held reviewer that is not ready says what to resolve first'
     Stop-SessionFixture
     $client = Start-SessionFixture 'unended' $signin
-    $agent = & $claude
-    Assert-Review ($agent.held -and $null -eq $agent.signIn -and $agent.note -cnotlike '*sign*' -and
-        $agent.note -clike 'Held: a turn ended without a confirmed result*The hold stays in place in this version of Poe.') 'an unended launch is never offered a sign-in confirmation'
+    $agent = Get-Claude
+    Assert-Review ($agent.held -and $null -eq $agent.release -and $agent.note -cnotlike '*sign*' -and
+        $agent.note -clike "$lostNote Poe has not confirmed yet that this reviewer's program has stopped. Close and reopen Poe to check again. *") 'a launch whose program still runs keeps the reviewer held, and a sign-in cannot be confirmed'
     Stop-SessionFixture
     $client = Start-SessionFixture 'normal' $signin
-    $agent = & $claude
-    $confirm = @{op='confirmSignIn';agents=@($agent.id);id=$agent.signIn.id;version=$agent.signIn.version}
-    Assert-Review ($agent.held -and !$agent.ready -and $agent.signIn.id -eq $room.id -and
-        $agent.note -clike 'Held: a turn stopped because sign-in was needed. Sign in outside Poe, then confirm it below. *') 'reopening offers the sign-in confirmation for that hold'
+    $agent = Wait-Release
+    Assert-Review ($agent.held -and !$agent.ready -and ($agent.release.PSObject.Properties.Name -join ',') -ceq 'op,id,version' -and
+        $agent.release.op -ceq 'confirmSignIn' -and $agent.release.id -eq $room.id -and
+        $agent.note -ceq "Held: a turn stopped because sign-in was needed. Sign in outside Poe, then confirm it below. $nextNote") 'reopening offers the sign-in confirmation for that hold once the leftover program has ended'
     Send-Request $one -Refuse
-    foreach ($change in @{version=$confirm.version + 1}, @{id=[guid]::NewGuid()}, @{agents=@([guid]::NewGuid())}, @{agents=@()}, @{version=$null}) {
-        $bad = $confirm.Clone()
-        foreach ($name in $change.Keys) { $bad[$name] = $change[$name] }
-        Send-Request $bad -Refuse
-    }
-    Assert-Review ((& $claude).held) 'a confirmation that names another hold releases nothing'
-    $agent = @((Send-Request $confirm).agents | Where-Object provider -EQ 'Claude')[0]
-    Assert-Review ($agent.ready -and !$agent.held -and $null -eq $agent.signIn -and (Get-Launches $signin) -eq 0) 'the confirmation releases the hold and starts nothing'
-    Send-Request $confirm -Refuse
+    Invoke-Release $agent $signin
     $stopped = (Send-Request @{op='get';id=$room.id}).room
     Send-Request @{op='resume';id=$room.id;version=$stopped.version} -Refuse
     $null = Send-Room cancel $stopped
@@ -284,6 +314,31 @@ try {
     $room = (Send-Request @{op='start';digest=(Send-Request $one).preview.digest}).room
     for ($i = 0; $i -lt 3 -and $room.state -eq 'Running'; $i++) { $room = Send-Room step $room }
     Assert-Review ($room.state -eq 'Completed' -and (Get-Launches $signin) -eq 2) 'the reviewer completes a new review after the confirmed sign-in'
+    Stop-SessionFixture
+    # A usage limit holds the reviewer until the owner says that it has reset. That needs no restart.
+    $limit = $root.CreateSubdirectory('limit').FullName
+    $client = Start-SessionFixture 'limited' $limit
+    $room = Send-Room step (Send-Request @{op='start';digest=(Send-Request $one).preview.digest}).room
+    $agent = Get-Claude
+    $limitNote = "Held: a turn stopped at a usage limit. When your plan's page shows that the limit has reset, release it below. $nextNote"
+    Assert-Review ($room.state -eq 'Paused' -and ($room.actions -join ',') -eq 'cancel' -and
+        $room.reason -ceq 'Claude reached a usage limit, so this review stopped and that reviewer was held. Nothing in this review will be sent again. Only cancel is available.' -and
+        $agent.held -and !$agent.ready -and $agent.release.op -ceq 'releaseUsage' -and $agent.release.id -eq $room.id -and
+        $agent.note -ceq $limitNote) 'a usage limit stops the review and offers the release for that hold in the same run'
+    Send-Request $one -Refuse
+    Invoke-Release $agent $limit
+    Send-Request @{op='resume';id=$room.id;version=$room.version} -Refuse
+    $null = Send-Room cancel $room
+    Stop-SessionFixture
+    # A turn that met the limit too late left it in the seat's own record only, so that release names no review.
+    $client = Start-SessionFixture 'limited-late' $limit
+    $agent = Get-Claude
+    Assert-Review ($agent.held -and !$agent.ready -and $agent.release.op -ceq 'releaseUsage' -and $agent.release.id -ceq [guid]::Empty.ToString() -and
+        $agent.release.version -eq 0 -and $agent.note -ceq $limitNote) 'a limit that no review recorded is offered for release too'
+    Invoke-Release $agent $limit
+    $room = (Send-Request @{op='start';digest=(Send-Request $one).preview.digest}).room
+    for ($i = 0; $i -lt 3 -and $room.state -eq 'Running'; $i++) { $room = Send-Room step $room }
+    Assert-Review ($room.state -eq 'Completed' -and (Get-Launches $limit) -eq 2) 'the reviewer completes a new review after the released limit'
     Stop-SessionFixture
     # One reviewer: an assessment, then a check of its own findings. The second reviewer gets nothing.
     $alone = $root.CreateSubdirectory('single').FullName
@@ -364,7 +419,7 @@ try {
     $null = Send-Room cancel $reopened
     Stop-SessionFixture
 
-    # Forced termination during a turn: the claim is Unknown, the reviewer is held and nothing is sent again.
+    # Forced termination during a turn: the claim is Unknown, the reviewer is held until the owner releases it and nothing is sent again.
     $killed = $root.CreateSubdirectory('killed').FullName
     $client = Start-SessionFixture 'gated' $killed
     $preview = (Send-Request $request).preview
@@ -378,14 +433,13 @@ try {
     $reopened = (Send-Request @{op='get';id=$room.id}).room
     Assert-Review ($reopened.state -eq 'Paused' -and ($reopened.actions -join ',') -eq 'cancel' -and !$reopened.messages.Count -and
         (Assert-Plain $reopened) -and
-        $reopened.reason -ceq "Claude's turn ended without a confirmed result. That reviewer is held and nothing will be sent again. Only cancel is available.") 'forced termination leaves the review held and cancel-only'
-    $agents = (Send-Request @{op='status'}).agents
-    $held = @($agents | Where-Object provider -EQ 'Claude')
-    $free = @($agents | Where-Object provider -EQ 'Codex')
-    Assert-Review ($held.Count -eq 1 -and !$held[0].ready -and $held[0].held -and
-        $held[0].note -clike 'Held: a turn ended without a confirmed result, so Poe will not send it again.*' -and
-        $held[0].note -clike '*Cancel any paused review*Local Git review stays available*' -and
-        $free.Count -eq 1 -and $free[0].ready -and !$free[0].held -and !$free[0].note) 'held reviewer is listed with a plain explanation and next safe step'
+        $reopened.reason -ceq "Claude's turn ended without a confirmed result, so this review stopped and that reviewer was held. Nothing in this review will be sent again. Only cancel is available.") 'forced termination leaves the review held and cancel-only'
+    # The stand-in was ended with its host, and its launch had recorded it.
+    $held = Wait-Release
+    $free = @((Send-Request @{op='status'}).agents | Where-Object provider -EQ 'Codex')
+    Assert-Review (!$held.ready -and $held.held -and $held.release.op -ceq 'releaseUnknown' -and $held.release.id -eq $room.id -and
+        $held.note -ceq "$lostNote Poe has checked that this reviewer's program is no longer running. You can release it below. $nextNote" -and
+        $free.Count -eq 1 -and $free[0].ready -and !$free[0].held -and !$free[0].note) 'held reviewer is listed with a plain explanation, the next safe step and its release'
     foreach ($op in 'resume','step','steer') {
         $cmd = @{op=$op;id=$room.id;version=$reopened.version}
         if ($op -eq 'steer') { $cmd.text = 'Try the turn again.' }
@@ -393,7 +447,7 @@ try {
     }
     Send-Request $request -Refuse
     $one = $request.Clone()
-    $one.agents = @($held[0].id)
+    $one.agents = @($held.id)
     Send-Request $one -Refuse
     $one.agents = @($free[0].id)
     Send-Request @{op='start';digest=(Send-Request $one).preview.digest} -Refuse
@@ -407,6 +461,12 @@ try {
     $room = Send-Room step (Send-Request @{op='start';digest=(Send-Request $one).preview.digest}).room
     Assert-Review ($room.messages.Count -eq 1 -and $room.messages[0].author -eq 'Codex' -and (Get-Launches $killed) -eq 2) 'the other reviewer can still work alone once the held review is cancelled'
     $null = Send-Room cancel $room
+    Invoke-Release (Get-Claude) $killed
+    $room = (Send-Request @{op='start';digest=(Send-Request $request).preview.digest}).room
+    for ($i = 0; $i -lt 6 -and $room.state -eq 'Running'; $i++) { $room = Send-Room step $room }
+    $lost = (Send-Request @{op='get';id=$after.id}).room
+    Assert-Review ($room.state -eq 'Completed' -and $room.messages.Count -eq 5 -and (Get-Launches $killed) -eq 7 -and
+        $lost.state -eq 'Cancelled' -and !$lost.messages.Count) 'after the release both reviewers complete a new review, and the lost turn is never sent again'
     Stop-SessionFixture
     Assert-Review ((Get-FileHash -LiteralPath $index).Hash -ceq $before -and
         (Get-FileHash -LiteralPath $file).Hash -ceq $worktree) 'review kept index and worktree unchanged'

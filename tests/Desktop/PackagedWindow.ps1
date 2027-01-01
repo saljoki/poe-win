@@ -6,7 +6,7 @@
 # stand-ins; its other lines match the installed function, but the installed send path is not exercised there. The
 # window's controls, Send-PoeRoundtableRequest, Receive-PoeRoundtableExchange, response handling and closing stay
 # installed. Window 2 reviews with stand-in reviewers and Window 3 reopens the saved review with none. Window 4 loses
-# its host during a turn, and Window 5 shows the reviewer that is held because of it. Windows are
+# its host during a turn, and Window 5 shows the reviewer that is held because of it and releases it. Windows are
 # built with -CheckLayout and never shown, and a click is refused unless a person could make it. Nothing is added to
 # the installed folder or the production history.
 [CmdletBinding()]
@@ -354,19 +354,26 @@ try {
         Close-Window
     }
 
-    # Window 5: the reviewer whose turn never settled is held. The other one can still work alone.
+    # Window 5: the reviewer whose turn never settled is held until the owner releases it. The other one can still work alone.
     & {
         $rooms = $heldRooms
         . $openWindow 'normal'
         Import-WindowChange
         $controls.ReviewTabs.SelectedItem = $controls.RoundtableTab
         Wait-Roundtable { $null -eq $roundtable.Request } 'the status after the lost turn'
+        # Windows can list the stand-in for a moment after it was ended with its host. Ask again until the host has confirmed that it is gone.
+        for ($i = 0; $i -lt 100 -and !$controls.EnrollmentOptions.Children.Count; $i++) {
+            Start-Sleep -Milliseconds 100
+            Invoke-WindowClick $controls.RefreshParticipants
+            Wait-Roundtable { $null -eq $roundtable.Request } 'the status after the lost turn'
+        }
         $held = @($controls.Participants.Children | Where-Object { $_.Content.Text -clike 'Claude*' })
         $free = @($controls.Participants.Children | Where-Object { $_.Content.Text -clike 'Codex*' })
         Assert-Window ($held.Count -eq 1 -and $free.Count -eq 1 -and !$held[0].IsEnabled -and $free[0].IsEnabled -and
-            $held[0].Content.Text -clike '*Held: a turn ended without a confirmed result, so Poe will not send it again. Cancel any paused review that uses this reviewer. Local Git review stays available.*' -and
+            $held[0].Content.Text -clike "*Held: a turn ended without a confirmed result, so Poe will not send it again. Poe has checked that this reviewer's program is no longer running. You can release it below. Cancel any paused review that uses this reviewer. Local Git review stays available." -and
+            $controls.EnrollmentOptions.Children.Count -eq 1 -and $controls.EnrollmentOptions.Children[0].Children[0].Content -ceq 'Release Claude' -and
             [Windows.Automation.AutomationProperties]::GetName($held[0]) -ceq $held[0].Content.Text -and $free[0].Content.Text -cnotmatch 'Held' -and
-            $controls.ParticipantStatus.Text -ceq 'A reviewer is held. Its note below explains why and what you can do. Local review is available.') 'held reviewer shown with its reason and next step, the other one still offered'
+            $controls.ParticipantStatus.Text -ceq 'A reviewer is held. Its note below explains why and what you can do. Local review is available.') 'held reviewer shown with its reason, next step and release, the other one still offered'
         $held[0].IsChecked = $true
         Assert-Window (!$controls.PreviewSession.IsEnabled) 'a held reviewer cannot be sent a review'
         $held[0].IsChecked = $false
@@ -377,7 +384,7 @@ try {
         $controls.SessionHistory.SelectedIndex = 0
         Invoke-WindowClick $controls.OpenSession
         Wait-Roundtable { $null -eq $roundtable.Request } 'the interrupted review'
-        Assert-Window ($controls.SessionStatus.Text -clike "Paused*Claude's turn ended without a confirmed result. That reviewer is held and nothing will be sent again. Only cancel is available." -and
+        Assert-Window ($controls.SessionStatus.Text -clike "Paused*Claude's turn ended without a confirmed result, so this review stopped and that reviewer was held. Nothing in this review will be sent again. Only cancel is available." -and
             $controls.ResumeSession.Visibility -eq 'Collapsed' -and $controls.PauseSession.Visibility -eq 'Collapsed' -and
             $controls.SteerPanel.Visibility -eq 'Collapsed' -and $controls.SessionMessages.Items.Count -eq 0 -and
             !$roundtable.Active -and (Get-Launches) -eq 1) 'the interrupted review offers only cancel and replays nothing'
@@ -405,6 +412,14 @@ try {
         Assert-Window ($roundtable.Room.state -ceq 'Completed' -and $labels.Count -eq 2 -and $labels[0] -clike 'Codex*Assessment' -and
             $labels[1] -clike 'Codex*Final review' -and
             $launches -ceq "Claude InitialAssessment`nCodex InitialAssessment`nCodex Synthesis`n") 'the other reviewer completes a review alone and the lost turn is never sent again'
+
+        Invoke-WindowClick $controls.NewSession
+        Invoke-WindowClick $controls.EnrollmentOptions.Children[0].Children[0]
+        Wait-Roundtable { $null -eq $roundtable.Request } 'the release'
+        $freed = @($controls.Participants.Children | Where-Object { $_.Content.Text -clike 'Claude*' })
+        Assert-Window ($controls.SessionStatus.Text -ceq 'The hold for the lost turn is released. Poe will not send that turn again.' -and
+            $controls.EnrollmentOptions.Children.Count -eq 0 -and $freed.Count -eq 1 -and $freed[0].IsEnabled -and
+            $freed[0].Content.Text -cnotmatch 'Held' -and (Get-Launches) -eq 3) 'the released reviewer can be chosen again, and the release starts nothing'
         Close-Window
     }
     Assert-Window ((Compare-Object $before @(Get-RepoFingerprint) -SyncWindow 0 | Measure-Object).Count -eq 0) 'the window review changed no file in the repository, including .git'

@@ -66,9 +66,9 @@ function New-SessionFixtureRoom {
     } }
 }
 function New-SessionFixtureAgent {
-    param([string]$Id, [string]$Provider, [bool]$Ready = $true, [bool]$Held = $false, [string]$Note = '', $SignIn = $null)
+    param([string]$Id, [string]$Provider, [bool]$Ready = $true, [bool]$Held = $false, [string]$Note = '', $Release = $null)
     [pscustomobject]@{ id = $Id; provider = $Provider; model = 'Fixture'; ready = $Ready
-        reason = $(if ($Ready) { 'Ready' } else { 'Unknown' }); held = $Held; note = $Note; signIn = $SignIn }
+        reason = $(if ($Ready) { 'Ready' } else { 'Unknown' }); held = $Held; note = $Note; release = $Release }
 }
 
 $controls.ScopePicker.SelectedIndex = 0
@@ -134,34 +134,60 @@ Assert-SessionFixture (!$heldOption.IsEnabled -and $heldOption.Content.Text -ceq
     $controls.EnrollmentOptions.Children.Count -eq 0 -and
     $controls.ParticipantStatus.Text -like 'A reviewer is held*' -and !$controls.PreviewSession.IsEnabled) 'A held participant was selectable or shown without its explanation.'
 
-# A sign-in hold offers one confirmation. It names only the reviewer and the hold that was shown.
-$signInNote = 'Held: a turn stopped because sign-in was needed. Sign in outside Poe, then confirm it below.'
+# Each kind of hold offers one button, and its request names only the reviewer and the hold that was shown. A hold that no
+# review recorded has an empty ID and version 0.
 $heldRoom = '5d2f9c1e-0b77-4c53-9a6e-3f1f0b6a7d10'
-Stage-SessionReply status ([pscustomobject]@{ ok = $true; history = @(); agents = @(
-    New-SessionFixtureAgent claude Claude -Ready $false -Held $true -Note $signInNote -SignIn ([pscustomobject]@{ id = $heldRoom; version = 7 })
-    New-SessionFixtureAgent codex Codex
-) })
-Click-SessionFixture $controls.RefreshParticipants
-Complete-PoeRoundtableRequest
-$rows = $controls.EnrollmentOptions.Children
-Assert-SessionFixture ($controls.Participants.Children.Count -eq 2 -and $rows.Count -eq 1 -and $controls.EnrollmentOptions.IsEnabled -and
-    $rows[0].Children[0].Content -ceq 'I have signed in to Claude' -and $rows[0].Children[1].Text -like 'Claude · Confirm after you have signed in outside Poe.*') 'A sign-in hold was shown without its confirmation.'
-Stage-SessionReply confirmSignIn ([pscustomobject]@{ ok = $false; error = 'The request was refused.' })
-Click-SessionFixture $rows[0].Children[0]
-Complete-PoeRoundtableRequest
-Assert-SessionFixture ($controls.SessionStatus.Text -like 'The reviewer is still held. Choose Check availability*' -and
-    !$controls.Participants.Children[0].IsEnabled) 'A refused confirmation gave no next step or freed the reviewer.'
-Stage-SessionReply confirmSignIn ([pscustomobject]@{ ok = $true; history = @(); agents = @(
-    New-SessionFixtureAgent claude Claude
-    New-SessionFixtureAgent codex Codex
-) })
-Click-SessionFixture $rows[0].Children[0]
-$confirmed = $sessionFixture.Requests[-1]
-Assert-SessionFixture ($confirmed.Count -eq 4 -and $confirmed.op -ceq 'confirmSignIn' -and ($confirmed.agents -join ',') -ceq 'claude' -and
-    $confirmed.id -ceq $heldRoom -and $confirmed.version -eq 7 -and !$controls.EnrollmentOptions.IsEnabled) 'The confirmation sent extra fields or could be repeated.'
-Complete-PoeRoundtableRequest
-Assert-SessionFixture ($controls.EnrollmentOptions.Children.Count -eq 0 -and $controls.Participants.Children[0].IsEnabled -and
-    $controls.SessionStatus.Text -like 'Your confirmation is saved. Poe has not checked the sign-in yet*') 'A confirmed sign-in still showed the hold or implied that Poe had checked it.'
+foreach ($case in @(
+    @{ Op = 'confirmSignIn'; Id = $heldRoom; Version = 7; Button = 'I have signed in to Claude'
+        Label = 'Claude · Confirm after you have signed in outside Poe.*'
+        Done = 'Your confirmation is saved. Poe has not checked the sign-in yet*' }
+    @{ Op = 'releaseUsage'; Id = $heldRoom; Version = 8; Button = 'My Claude limit has reset'
+        Label = "Claude · Choose this only after your plan's page shows that the limit has reset.*"
+        Done = 'The hold for the usage limit is released. Poe cannot see the limit itself.*' }
+    @{ Op = 'releaseUnknown'; Id = [guid]::Empty.ToString(); Version = 0; Button = 'Release Claude'
+        Label = 'Claude · Poe has checked that the program is no longer running. The lost turn will not be sent again*'
+        Done = 'The hold for the lost turn is released. Poe will not send that turn again.' }
+)) {
+    Stage-SessionReply status ([pscustomobject]@{ ok = $true; history = @(); agents = @(
+        New-SessionFixtureAgent claude Claude -Ready $false -Held $true -Note 'Held: the host says why.' -Release ([pscustomobject]@{
+            op = $case.Op; id = $case.Id; version = $case.Version })
+        New-SessionFixtureAgent codex Codex
+    ) })
+    Click-SessionFixture $controls.RefreshParticipants
+    Complete-PoeRoundtableRequest
+    $rows = $controls.EnrollmentOptions.Children
+    Assert-SessionFixture ($controls.Participants.Children.Count -eq 2 -and $rows.Count -eq 1 -and $controls.EnrollmentOptions.IsEnabled -and
+        $rows[0].Children[0].Content -ceq $case.Button -and $rows[0].Children[1].Text -clike $case.Label) "A hold was shown without its $($case.Op) button."
+    Stage-SessionReply $case.Op ([pscustomobject]@{ ok = $false; error = 'The request was refused.' })
+    Click-SessionFixture $rows[0].Children[0]
+    Complete-PoeRoundtableRequest
+    Assert-SessionFixture ($controls.SessionStatus.Text -like 'The reviewer is still held. Choose Check availability*' -and
+        !$controls.Participants.Children[0].IsEnabled) "A refused $($case.Op) gave no next step or freed the reviewer."
+    Stage-SessionReply $case.Op ([pscustomobject]@{ ok = $true; history = @(); agents = @(
+        New-SessionFixtureAgent claude Claude
+        New-SessionFixtureAgent codex Codex
+    ) })
+    Click-SessionFixture $rows[0].Children[0]
+    $confirmed = $sessionFixture.Requests[-1]
+    Assert-SessionFixture ($confirmed.Count -eq 4 -and $confirmed.op -ceq $case.Op -and ($confirmed.agents -join ',') -ceq 'claude' -and
+        $confirmed.id -ceq $case.Id -and $confirmed.version -eq $case.Version -and !$controls.EnrollmentOptions.IsEnabled) "$($case.Op) sent extra fields or could be repeated."
+    Complete-PoeRoundtableRequest
+    Assert-SessionFixture ($controls.EnrollmentOptions.Children.Count -eq 0 -and $controls.Participants.Children[0].IsEnabled -and
+        $controls.SessionStatus.Text -clike $case.Done) "$($case.Op) still showed the hold or claimed something that Poe had not checked."
+}
+
+# Only a held reviewer with a release that the window knows gets a button.
+$release = [pscustomobject]@{ op = 'releaseUnknown'; id = $heldRoom; version = 7 }
+foreach ($agent in @(
+    New-SessionFixtureAgent claude Claude -Ready $false -Held $true -Release ([pscustomobject]@{ op = 'cancel'; id = $heldRoom; version = 7 })
+    New-SessionFixtureAgent claude Claude -Ready $false -Held $true -Release ([pscustomobject]@{ op = 'RELEASEUNKNOWN'; id = $heldRoom; version = 7 })
+    New-SessionFixtureAgent claude Claude -Release $release
+)) {
+    Stage-SessionReply status ([pscustomobject]@{ ok = $true; history = @(); agents = @($agent) })
+    Click-SessionFixture $controls.RefreshParticipants
+    Complete-PoeRoundtableRequest
+    Assert-SessionFixture ($controls.Participants.Children.Count -eq 1 -and $controls.EnrollmentOptions.Children.Count -eq 0) 'An unknown release, or one for a reviewer that is not held, got a button.'
+}
 
 $agents = @(
     New-SessionFixtureAgent claude 'Claude Code'
@@ -308,7 +334,7 @@ Assert-SessionFixture (!$roundtable.Active -and $sessionFixture.Requests[-1].op 
     $controls.SessionMessageText.Text -like '*Codex*Synthesis*Remaining disagreements*disagree on severity*') 'History did not reopen the attributed synthesis without dispatching.'
 
 # Reasons are plain language. A code that reaches the window is never shown.
-$unknown = "Claude's turn ended without a confirmed result. That reviewer is held and nothing will be sent again. Only cancel is available."
+$unknown = "Claude's turn ended without a confirmed result, so this review stopped and that reviewer was held. Nothing in this review will be sent again. Only cancel is available."
 foreach ($case in @(
     @{ Reason = 'peer.turnUnknown'; Actions = @('cancel'); Expected = 'Paused · Only cancel is available.' }
     @{ Reason = 'peer.hostStopped'; Actions = @('resume','steer','cancel'); Expected = 'Paused · Resume to continue, or cancel.' }
