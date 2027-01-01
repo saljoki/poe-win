@@ -130,7 +130,7 @@ The v1 fixtures in `Fixtures/` are unchanged. The checks confirm a v1-only reade
 | --- | --- |
 | C27 (host) | Call `CheckExtensions` before opening any store or listener. Hold `HostFeature`s per operator configuration. Never derive a feature from an advertisement or a grant |
 | C28 (policy) | Issue `Grant`s with revisions and expiry. Build `ApprovalSubject` from trusted state and call `Approvals.Check`. Bump the grant revision on every change |
-| C13 (registry) | Expose `AgentDescriptor` with `EnrollmentRevision` matching its inventory revision. Admission compares `Seat.ExpectedEnrollmentRevision` |
+| C13 (registry) | Give every enrolled agent a revision that changes with each operator change. The host builds C28's `AgentPolicyPin` from the observed registration and that revision, and policy compares its digest and revision with those recorded at admission. The registry does not expose `AgentDescriptor`, which has the same identity digest and no user in the product ([why](../collaboration/agent-registry.md#compatibility-and-integration)) |
 | C15/C18 (engine, strategies) | Negotiate per turn. Build `WorkRequest` with grant IDs. Implement `IModeStrategy` purely |
 | C14/C16/C19/C30 | Use `ResourceScope`, `SessionHandle` and `UsageRecord`/`ArtifactRefV2` as defined. Ask C26 for any change |
 
