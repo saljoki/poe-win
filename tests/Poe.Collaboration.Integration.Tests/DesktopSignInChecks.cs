@@ -6,31 +6,76 @@ using PoeWin;
 
 internal static partial class DesktopRoundtableChecks
 {
-    // #176 owner decision: a failed sign-in must not remove an account permanently. The real attended seat, its account
-    // hold and the store run here; only the platform, catalogue and two process calls are stand-ins.
-    static async Task SignInHoldAsync()
+    // The real attended seat, its hold record and the store. Only the platform, catalogue and two process calls are stand-ins.
+    sealed class AttendedBench : IDisposable
     {
-        using var fixture = new Fixture();
-        var pin = fixture.Codex.Enrollment.Approved;
-        var key = fixture.Codex.HoldKey;
-        SeatUsageHoldFile.Initialize(fixture.DirectoryPath, key);
-        var client = new OfflineClient(key.AccountSid) { SignedOut = true };
-        var enrolled = true;
-        DesktopRoundtable? current = null;
+        internal readonly Fixture Fixture = new();
+        internal readonly OfflineClient Client;
+        internal bool Enrolled = true;
+        DesktopRoundtable? current;
+
+        internal AttendedBench()
+        {
+            SeatUsageHoldFile.Initialize(Fixture.DirectoryPath, Key);
+            Client = new(Key.AccountSid);
+        }
+
+        SeatHoldKey Key => Fixture.Codex.HoldKey;
+        internal Guid Agent => Fixture.Codex.AgentId;
+        internal SeatUsageHoldState Record() => SeatUsageHoldFile.Open(Fixture.DirectoryPath, Key).Read();
+        // While this is open, the seat cannot write its record.
+        internal FileStream TakeRecord() => new(Path.Combine(Fixture.DirectoryPath, Key.Id + ".hold.json.lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
         // A new seat for each host, as after closing and reopening Poe.
-        async Task<DesktopRoundtable> Open(TimeProvider? clock = null)
+        internal async Task<DesktopRoundtable> OpenAsync(TimeProvider? clock = null)
         {
             var now = DateTimeOffset.UtcNow;
+            var pin = Fixture.Codex.Enrollment.Approved;
+            var record = SeatUsageHoldFile.Open(Fixture.DirectoryPath, Key);
+            Client.Started = record.Recorder(Client);
             var seat = AttendedSeats.ForCheck(new(NativeFamily.Codex, pin.AgentId, pin.ProviderId, pin.ModelId,
                 @"C:\Programs\Stand-in\codex.exe", new(NativeFamily.Codex, "test", now.AddMinutes(-1), now.AddDays(1), true, ["chatgpt"])),
-                key.AccountSid, SeatUsageHoldFile.Open(fixture.DirectoryPath, key),
+                Key.AccountSid, record,
                 (request, ct) => current!.ApproveTurnAsync(Owner, request, ct), SecretScan.Matches,
-                client, client, new(true, _ => "test", _ => [FirstHash], _ => null));
-            return current = await DesktopRoundtable.OpenAsync(fixture.DirectoryPath, Owner,
-                [fixture.Claude.Enrollment, new(seat, pin, SecondHash, () => enrolled, fixture.DirectoryPath)], (source, ct) => Task.FromResult(fixture.Snapshot), default, clock);
+                Client, Client, new(true, _ => "test", _ => [FirstHash], _ => null));
+            return current = await DesktopRoundtable.OpenAsync(Fixture.DirectoryPath, Owner,
+                [Fixture.Claude.Enrollment, new(seat, pin, SecondHash, () => Enrolled, Fixture.DirectoryPath, Client)],
+                (source, ct) => Task.FromResult(Fixture.Snapshot), default, clock);
         }
-        static async Task<DesktopSeatView> Codex(DesktopRoundtable host) =>
-            (await host.AgentsAsync(Owner, default)).Single(s => s.Provider == NativeSeatProvider.Codex);
+
+        // One turn of a new review, which the owner then cancels.
+        internal async Task<AlphaRoomSnapshot> TurnAsync(DesktopRoundtable host)
+        {
+            var draft = await Create(host, await SingleAsync(host, Fixture, await Codex(host)));
+            await Command(host, draft, AlphaRoomCommand.Start);
+            await host.StepAsync(Owner, draft.Room.RoomId, default);
+            var room = await host.GetAsync(Owner, draft.Room.RoomId, default);
+            await Command(host, room, AlphaRoomCommand.Cancel);
+            return room;
+        }
+
+        internal async Task ReviewAsync(DesktopRoundtable host, string name)
+        {
+            int turns = Client.Turns;
+            var draft = await Create(host, await SingleAsync(host, Fixture, await Codex(host)));
+            await Command(host, draft, AlphaRoomCommand.Start);
+            while (await host.StepAsync(Owner, draft.Room.RoomId, default)) { }
+            Check((await host.GetAsync(Owner, draft.Room.RoomId, default)).State.State == PeerRoomState.Completed && Client.Turns == turns + 2 &&
+                Record() is { Held: false, Pending.Count: 0 }, name);
+        }
+
+        public void Dispose() => Fixture.Dispose();
+    }
+
+    static async Task<DesktopSeatView> Codex(DesktopRoundtable host) =>
+        (await host.AgentsAsync(Owner, default)).Single(s => s.Provider == NativeSeatProvider.Codex);
+
+    // #176 owner decision: a failed sign-in must not remove an account permanently.
+    static async Task SignInHoldAsync()
+    {
+        using var bench = new AttendedBench { Client = { SignedOut = true } };
+        var (fixture, client, pin) = (bench.Fixture, bench.Client, bench.Fixture.Codex.Enrollment.Approved);
+        Task<DesktopRoundtable> Open(TimeProvider? clock = null) => bench.OpenAsync(clock);
         async Task<(Guid Room, long Event)> SignedOutTurn(DesktopRoundtable host)
         {
             var draft = await Create(host, await SingleAsync(host, fixture, await Codex(host)));
@@ -76,12 +121,12 @@ internal static partial class DesktopRoundtableChecks
                 "one reviewer's confirmation does not release another's hold");
             await Refused(() => host.ReleaseHoldAsync(Owner, pin.AgentId, first.Room, first.Event + 1, AlphaHoldReason.AuthRequired, default), ErrorCode.NotFound,
                 "a confirmation names the event that recorded the hold");
-            enrolled = false;
+            bench.Enrolled = false;
             Check(await Codex(host) is { Held: true, ReleasableHold: null, Diagnostic: DesktopRoundtable.EnrollmentChanged },
                 "a changed enrollment withdraws the offer and says why");
             await Refused(() => host.ReleaseHoldAsync(Owner, pin.AgentId, first.Room, first.Event, AlphaHoldReason.AuthRequired, default), ErrorCode.InvalidState,
                 "a sign-in cannot be confirmed while the reviewer is not ready");
-            enrolled = true;
+            bench.Enrolled = true;
             Check(await Codex(host) is { ReleasableHold: not null }, "refused confirmations leave the hold in place");
             await host.ReleaseHoldAsync(Owner, pin.AgentId, first.Room, first.Event, AlphaHoldReason.AuthRequired, default);
             Check(await Codex(host) is { Held: false, Availability: NativeSeatAvailability.Ready, ReleasableHold: null } && client.Probes == 1,
@@ -117,7 +162,147 @@ internal static partial class DesktopRoundtableChecks
         public override DateTimeOffset GetUtcNow() => base.GetUtcNow().AddHours(-1);
     }
 
-    // The desktop releases a sign-in hold only. A usage limit and an unknown result keep the reviewer held.
+    // The owner alone releases a hold, by its own kind and for the event that the window showed, once and without starting a client.
+    static async Task ReleaseAsync(DesktopRoundtable host, AttendedBench bench, string held, (Guid Room, long Event) hold, AlphaHoldReason reason)
+    {
+        Task Release(AlphaHoldReason kind, Guid? agent = null, long later = 0, Caller? caller = null) =>
+            host.ReleaseHoldAsync(caller ?? Owner, agent ?? bench.Agent, hold.Room, hold.Event + later, kind, default);
+        var (record, probes, turns) = (bench.Record(), bench.Client.Probes, bench.Client.Turns);
+        await Refused(() => Release(reason, caller: new(Guid.NewGuid())), ErrorCode.Unauthorized, held + ": only the owner releases it");
+        await Refused(() => Release(reason, Guid.NewGuid()), ErrorCode.Denied, held + ": an unknown reviewer cannot be released");
+        await Refused(() => Release(reason, bench.Fixture.Claude.AgentId), ErrorCode.Denied, held + ": another reviewer's release does not reach it");
+        await Refused(() => Release(reason, later: 1), hold.Room == Guid.Empty ? ErrorCode.InvalidInput : ErrorCode.NotFound, held + ": a release names its event");
+        foreach (var other in Enum.GetValues<AlphaHoldReason>().Where(r => r != reason))
+            await Refused(() => Release(other), ErrorCode.Denied, $"{held}: a release for {other} does not fit it");
+        Check(await Codex(host) is { Held: true, ReleasableHold: { } offered } && (offered.RoomId, offered.Sequence, offered.Reason) == (hold.Room, hold.Event, reason) &&
+            bench.Record() is var kept && kept.Held == record.Held && kept.Pending.SequenceEqual(record.Pending), held + ": refused releases change nothing, and it is still offered");
+        await Release(reason);
+        Check(await Codex(host) is { Held: false, Availability: NativeSeatAvailability.Ready, ReleasableHold: null } &&
+            bench.Record() is { Held: false, Pending.Count: 0 } && (bench.Client.Probes, bench.Client.Turns) == (probes, turns),
+            held + ": the release clears the seat's record too and starts no client");
+        await Refused(() => Release(reason), ErrorCode.StaleVersion, held + ": it cannot be released twice");
+        await bench.ReviewAsync(host, held + ": after the release the reviewer completes a new review");
+    }
+
+    // A usage limit holds the reviewer until the owner says that it has reset. That needs no restart.
+    static async Task UsageHoldAsync()
+    {
+        using var bench = new AttendedBench();
+        bench.Client.Turn = _ => Task.FromResult(TurnStatus.UsageLimited);
+        using (var host = await bench.OpenAsync())
+        {
+            var room = await bench.TurnAsync(host);
+            var held = await Codex(host);
+            Check(room.State is { State: PeerRoomState.Paused, StateReason: PeerReasons.UsageLimited } && bench.Record().Held &&
+                held is { Held: true, Availability: NativeSeatAvailability.UsageHeld, ReleasableHold.Reason: AlphaHoldReason.UsageLimited },
+                "a usage limit stops the review, holds the reviewer and is offered for release in the same run");
+            await Refused(() => SingleAsync(host, bench.Fixture, held), ErrorCode.Denied, "a reviewer held for a usage limit gets no review");
+            bench.Client.Turn = null;
+            await ReleaseAsync(host, bench, "a usage limit", (room.Room.RoomId, room.Events.Last(e => e.Status == TurnStatus.UsageLimited).Sequence),
+                AlphaHoldReason.UsageLimited);
+        }
+        using var reopened = await bench.OpenAsync();
+        Check(await Codex(reopened) is { Held: false, Availability: NativeSeatAvailability.Ready }, "the release of a usage limit survives a restart");
+    }
+
+    // The owner stopped the turn that met the limit, so only the seat's own record has it.
+    static async Task SeatLimitAsync()
+    {
+        using var bench = new AttendedBench();
+        using var host = await bench.OpenAsync();
+        var limited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bench.Client.Turn = async ct =>
+        {
+            limited.SetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            return TurnStatus.UsageLimited;
+        };
+        var draft = await Create(host, await SingleAsync(host, bench.Fixture, await Codex(host)));
+        await Command(host, draft, AlphaRoomCommand.Start);
+        var step = host.StepAsync(Owner, draft.Room.RoomId, default);
+        await limited.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Check(await Codex(host) is { Held: false, ReleasableHold: null }, "a running turn is not a hold");
+        await Command(host, await host.GetAsync(Owner, draft.Room.RoomId, default), AlphaRoomCommand.Cancel);
+        await step.WaitAsync(TimeSpan.FromSeconds(10));
+        var room = await host.GetAsync(Owner, draft.Room.RoomId, default);
+        Check(room.State.State == PeerRoomState.Cancelled && !room.Events.Any(e => e.Status == TurnStatus.UsageLimited) && bench.Record().Held &&
+            await Codex(host) is { Held: true, ReleasableHold: { Reason: AlphaHoldReason.UsageLimited, Sequence: 0 } only } && only.RoomId == Guid.Empty,
+            "a limit that only the seat's record has is offered without a room");
+        bench.Client.Turn = null;
+        await ReleaseAsync(host, bench, "a limit in the seat's record only", (Guid.Empty, 0), AlphaHoldReason.UsageLimited);
+    }
+
+    // #176 owner decision of 1 January 2027: a lost turn holds the reviewer until Poe itself has confirmed that the client is no
+    // longer running and the owner then releases it. The turn stays Unknown and is never sent again.
+    static async Task UnknownHoldAsync()
+    {
+        using var bench = new AttendedBench();
+        var client = bench.Client;
+        client.Turn = _ => Task.FromResult(TurnStatus.Unknown);
+        (Guid Room, long Event) hold;
+        async Task Stays(DesktopRoundtable host, string name)
+        {
+            Check(await Codex(host) is { Held: true, Availability: NativeSeatAvailability.Unknown, ReleasableHold: null, Diagnostic: AlphaHoldRecovery.ClientUnconfirmed },
+                name + " is not offered for release");
+            await Refused(() => host.ReleaseHoldAsync(Owner, bench.Agent, hold.Room, hold.Event, AlphaHoldReason.Unknown, default), ErrorCode.InvalidState,
+                name + " cannot be released");
+            Check(bench.Record().Pending.Count == 1, name + " keeps its launch in the seat's record");
+        }
+        using (var host = await bench.OpenAsync())
+        {
+            var room = await bench.TurnAsync(host);
+            hold = (room.Room.RoomId, room.Events.Last(e => e.Status == TurnStatus.Unknown).Sequence);
+            await Stays(host, "a turn lost in this run");
+            client.Running.Remove(client.Last);
+            await Stays(host, "a turn lost in this run, with its client gone,");
+            client.Running.Add(client.Last);
+        }
+        client.Turn = null;
+        using (var host = await bench.OpenAsync())
+        {
+            await Stays(host, "a lost turn whose client still runs after Poe is reopened");
+            client.Running.Remove(client.Last);
+            await ReleaseAsync(host, bench, "a lost turn", hold, AlphaHoldReason.Unknown);
+            var stopped = await host.GetAsync(Owner, hold.Room, default);
+            Check(stopped.State.State == PeerRoomState.Cancelled && stopped.Events.Single(e => e.Sequence == hold.Event).Status == TurnStatus.Unknown && client.Turns == 3,
+                "a lost turn stays unknown after the release and is not sent again");
+        }
+        using var reopened = await bench.OpenAsync();
+        Check(await Codex(reopened) is { Held: false, Availability: NativeSeatAvailability.Ready }, "the release of a lost turn survives a restart");
+    }
+
+    // The seat could not save the end of a turn, so its record still has the launch. Poe is then reopened, and the launch ends with
+    // the hold that the turn left, or by itself if the turn left none.
+    static async Task LeftoverLaunchAsync(TurnStatus stop, AlphaHoldReason reason)
+    {
+        using var bench = new AttendedBench();
+        var client = bench.Client;
+        FileStream? taken = null;
+        client.SignedOut = stop == TurnStatus.AuthRequired;
+        if (client.SignedOut) client.DuringProbe = () => taken = bench.TakeRecord();
+        client.Turn = _ => { taken = bench.TakeRecord(); return Task.FromResult(stop); };
+        (Guid Room, long Event) hold;
+        using (var host = await bench.OpenAsync())
+        {
+            AlphaRoomSnapshot room;
+            try { room = await bench.TurnAsync(host); }
+            finally { taken?.Dispose(); }
+            hold = stop == TurnStatus.Success ? default : (room.Room.RoomId, room.Events.Last(e => e.Status == stop).Sequence);
+            Check(bench.Record() is { Held: false, Pending.Count: 1 } && await Codex(host) is { Held: true, ReleasableHold: null },
+                $"a launch left by {stop}: the reviewer stays held until Poe is reopened");
+        }
+        (client.SignedOut, client.DuringProbe, client.Turn) = (false, null, null);
+        using var reopened = await bench.OpenAsync();
+        client.Running.Add(client.Last);
+        Check(await Codex(reopened) is { Held: true, ReleasableHold: null, Diagnostic: AlphaHoldRecovery.ClientUnconfirmed },
+            $"a launch left by {stop}: nothing is offered for release while its client still runs");
+        await Refused(() => reopened.ReleaseHoldAsync(Owner, bench.Agent, hold.Room, hold.Event, reason, default), ErrorCode.InvalidState,
+            $"a launch left by {stop}: nothing is released while its client still runs");
+        client.Running.Remove(client.Last);
+        await ReleaseAsync(reopened, bench, $"a launch left by {stop}", hold, reason);
+    }
+
+    // A seat without a hold record of its own: nothing could clear the seat, so a usage limit and an unknown result stay held.
     static async Task OtherHoldsStayAsync(TurnStatus status, NativeSeatAvailability shown)
     {
         using var fixture = new Fixture();
@@ -134,6 +319,8 @@ internal static partial class DesktopRoundtableChecks
         var settled = room.Events.Last(e => e.Status == status).Sequence;
         await Refused(() => reopened.ReleaseHoldAsync(Owner, fixture.Claude.AgentId, room.Room.RoomId, settled, AlphaHoldReason.AuthRequired, default),
             ErrorCode.Denied, $"confirming a sign-in does not release a hold for {status}");
+        await Refused(() => reopened.ReleaseHoldAsync(Owner, fixture.Claude.AgentId, room.Room.RoomId, settled, Enum.Parse<AlphaHoldReason>($"{status}"), default),
+            ErrorCode.Denied, $"a hold for {status} is not released without the seat's own record");
         var held = (await reopened.AgentsAsync(Owner, default))[0];
         Check(held.Held && held.Availability == shown && held.ReleasableHold is null, $"a hold for {status} is not offered for release");
     }

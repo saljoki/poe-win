@@ -19,5 +19,7 @@
     <InternalsVisibleTo Include="PoeWin" />
     <InternalsVisibleTo Include="PoeWin.Tests" />
     <InternalsVisibleTo Include="Poe.Collaboration.Integration.Tests" />
+    <!-- Its stand-in reviewers use the real seat's gate and hold record. -->
+    <InternalsVisibleTo Include="Poe.Desktop.Host.Tests" />
   </ItemGroup>
 </Project>

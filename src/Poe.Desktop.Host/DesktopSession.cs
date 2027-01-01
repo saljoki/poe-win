@@ -306,7 +306,8 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
                 PeerReasons.Sensitive => " Its answer held what looks like a credential, so Poe did not keep it.",
                 _ => ""
             };
-        const string Held = "That reviewer is held and nothing will be sent again.";
+        // A review that is opened later says what happened then. Whether the reviewer is still held is in its note.
+        const string Held = "so this review stopped and that reviewer was held. Nothing in this review will be sent again.";
         string next = actions switch
         {
             ["resume", "steer", "cancel"] => " Resume to continue, add a follow-up, or cancel.",
@@ -319,11 +320,11 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
                 "Turn interrupted. Check the reviewers and restore the approved Git selection to resume, or cancel.",
             PeerRoomState.Paused => state.StateReason switch
             {
-                PeerReasons.TurnUnknown => $"{Reviewer()}'s turn ended without a confirmed result. {Held}",
+                PeerReasons.TurnUnknown => $"{Reviewer()}'s turn ended without a confirmed result, {Held}",
                 PeerReasons.HostStopped => "Paused when Poe closed. Finished turns are saved.",
                 PeerReasons.Operator => "You paused this review.",
                 PeerReasons.AuthRequired => $"{Reviewer()} needs a new sign-in, so this review stopped. Sign in outside Poe, then close and reopen Poe.",
-                PeerReasons.UsageLimited => $"{Reviewer()} reached a usage limit. {Held}",
+                PeerReasons.UsageLimited => $"{Reviewer()} reached a usage limit, {Held}",
                 PeerReasons.DispatchDenied => DispatchRefusal(),
                 PeerReasons.TurnFailed => $"{Reviewer()}'s turn failed, so this review stopped.{Failure()} Finished turns are saved.",
                 PeerReasons.TimedOut => $"{Reviewer()} did not finish in time, so this review stopped. Finished turns are saved.",
@@ -357,8 +358,8 @@ internal sealed partial class DesktopSession(DesktopRoundtable host, Caller owne
             case AlphaHoldReason.UsageLimited:
                 return limit + "When your plan's page shows that the limit has reset, release it below. " + next;
         }
-        // The seat's own record comes before a sign-in: confirming one does not clear it.
-        switch (seat.Diagnostic)
+        // The seat's own record comes before a sign-in, unless that can be confirmed now: confirming it ends a launch left there too.
+        switch (seat.ReleasableHold is null ? seat.Diagnostic : null)
         {
             case NativeSeats.HoldUnreadableCode: return "Held: Poe could not verify the local usage record." + held;
             case AlphaHoldRecovery.ClientUnconfirmed or AlphaHoldRecovery.SeatUnknown or NativeSeats.UnendedCode:
