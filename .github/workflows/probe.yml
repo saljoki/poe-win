@@ -1,0 +1,41 @@
+name: Probe (throwaway)
+on:
+  push:
+    branches: [claude/jolly-euler-5rpwkl]
+    paths: ['.github/workflows/probe.yml']
+permissions:
+  contents: read
+jobs:
+  drills:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      # Run 1. The two drills of PR #253 alone, which the full job reports only after 20 more minutes.
+      - uses: actions/checkout@v4
+        with:
+          ref: claude/176-unknown-hold-release
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
+          Write-Host (git rev-parse HEAD)
+          $stage = Join-Path $env:ProgramFiles 'PoeRoomsDisposableSeatFixture'
+          New-Item -Path $stage -ItemType Directory | Out-Null
+          foreach ($project in @('src/PoeWin','tests/Poe.Runtime.Windows.Collaboration.Tests','tests/Poe.Runtime.Windows.Collaboration.Tests/SeatFixture')) {
+            $out = Join-Path $env:RUNNER_TEMP ('rooms-seat-' + (Split-Path $project -Leaf))
+            dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o $out
+            Get-ChildItem -LiteralPath $out -Filter '*.exe' | Copy-Item -Destination $stage
+          }
+          "POE_SEAT_STAGE=$stage" | Out-File $env:GITHUB_ENV -Append
+      - shell: pwsh
+        run: |
+          & (Join-Path $env:POE_SEAT_STAGE 'Poe.Runtime.Windows.Collaboration.Tests.exe') --attended-drill
+          exit $LASTEXITCODE
+      - if: ${{ !cancelled() && env.POE_SEAT_STAGE != '' }}
+        shell: pwsh
+        run: |
+          & (Join-Path $env:POE_SEAT_STAGE 'Poe.Runtime.Windows.Collaboration.Tests.exe') --seat-boundary
+          exit $LASTEXITCODE
