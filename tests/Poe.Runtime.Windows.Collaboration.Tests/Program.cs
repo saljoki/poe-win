@@ -10,7 +10,7 @@ internal static class Program
     {
         try
         {
-            if (args.Length == 0) { await PortableChecks(); await SeatPortableChecks.Run(Require); await RevisionChecks.Run(Require); await ActivationChecks.Run(Require); await ToolSeatChecks.Run(Require); await ContainedChecks.Run(Require); await NativeSeatChecks.Run(Require); await AttendedSeatChecks.Run(Require); QualificationEvidence.Run(Require); WindowsCaptureEvidence.Run(Require); ClaudeCaptureReduction.Run(Require); CodexCaptureReduction.Run(Require); CodexCaptureEvidence.Run(Require); CodexAuthorEvidence.Run(Require); CaptureWait.Run(Require); DrillChecks.Run(Require); return 0; }
+            if (args.Length == 0) { await PortableChecks(); await SeatPortableChecks.Run(Require); await RevisionChecks.Run(Require); await ActivationChecks.Run(Require); await ToolSeatChecks.Run(Require); await ContainedChecks.Run(Require); await NativeSeatChecks.Run(Require); await SeatLaunchChecks.Run(Require); await AttendedSeatChecks.Run(Require); QualificationEvidence.Run(Require); WindowsCaptureEvidence.Run(Require); ClaudeCaptureReduction.Run(Require); CodexCaptureReduction.Run(Require); CodexCaptureEvidence.Run(Require); CodexAuthorEvidence.Run(Require); CaptureWait.Run(Require); DrillChecks.Run(Require); return 0; }
             if (args is ["--seat-scratch"] && OperatingSystem.IsWindows()) { await WindowsSeatDrill.RunScratch(); return 0; }
             if (args is ["--seat-boundary"] && OperatingSystem.IsWindows()) { await WindowsSeatDrill.Run(); return 0; }
             if (args is ["--attended-drill"] && OperatingSystem.IsWindows()) { await WindowsAttendedDrill.Run(); return 0; }
@@ -19,6 +19,8 @@ internal static class Program
             if (args is ["--codex-author-windows-capture", var authorPackage, var authorOutput] && OperatingSystem.IsWindows()) return await CodexAuthorWindowsCapture.Run(authorPackage, authorOutput);
             if (args is ["--fixture-seat-worker",var family,var ticket,var metrics] && OperatingSystem.IsWindows())
                 return await WindowsSeatDrill.Worker(family,ticket,metrics);
+            if (args is ["--fixture-attended-host", var holds, var client, var digest] && OperatingSystem.IsWindows())
+                return await WindowsAttendedDrill.Host(holds, client, digest);
             if (args is ["--fixture-job-owner"] && OperatingSystem.IsWindows()) return WindowsJobDrill.Owner();
             if (args is ["--disposable-windows"] && OperatingSystem.IsWindows())
             {

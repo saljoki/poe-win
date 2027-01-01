@@ -106,19 +106,27 @@ internal static class SeatBroker
         string name="PoeRooms."+Guid.NewGuid().ToString("N");
         await using var pipe=NamedPipeServerStreamAcl.Create(name,PipeDirection.InOut,1,PipeTransmissionMode.Byte,
             PipeOptions.Asynchronous|PipeOptions.FirstPipeInstance,8192,8192,acl);
-        bool sent=false;
-        try
-        {
+        return await ExchangeAsync(async ()=>{
             // A worker that never connects, or connects and stays silent, is refused before anything is sent.
             bool ready=await ConnectAsync(token=>activate(name,token),pipe.WaitForConnectionAsync,pipe,ConnectBound,ct);
             SecurityIdentifier? peer=null;
             pipe.RunAsClient(()=>{using var identity=WindowsIdentity.GetCurrent();peer=identity.User;});
-            if(!ready || peer!=seatSid || !GetNamedPipeClientProcessId(pipe.SafePipeHandle,out uint pid))
-                return WindowsTurnLauncher.Stop(TurnStatus.Denied,"runtime.attestation_failed");
+            if(!ready || peer!=seatSid || !GetNamedPipeClientProcessId(pipe.SafePipeHandle,out uint pid))return null;
             // Same-account processes may open their ticket. Require the expected trusted broker image,
             // read without administrator rights (decision 16).
-            if(!string.Equals(ClientImage(pid),brokerImage,StringComparison.OrdinalIgnoreCase))
-                return WindowsTurnLauncher.Stop(TurnStatus.Denied,"runtime.attestation_failed");
+            return string.Equals(ClientImage(pid),brokerImage,StringComparison.OrdinalIgnoreCase) ? pid : null;
+        },pipe,request,tools,started,ct);
+    }
+
+    // worker authenticates the worker at the other end of the pipe and gives its process, or null for one that is refused. Only
+    // after started has taken that process is the turn sent. Tests call it with a stand-in for both ends.
+    internal static async Task<TurnResult> ExchangeAsync(Func<Task<uint?>> worker,Stream pipe,TurnRequest request,SeatTools? tools,
+        Action<uint>? started,CancellationToken ct)
+    {
+        bool sent=false;
+        try
+        {
+            if(await worker() is not {} pid)return WindowsTurnLauncher.Stop(TurnStatus.Denied,"runtime.attestation_failed");
             started?.Invoke(pid);
             sent=true;
             await WriteAsync(pipe,request,ct);
