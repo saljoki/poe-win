@@ -74,7 +74,7 @@ checked strictly. A shape change in A01 fails `alpha.test.mjs` and the fixture, 
    failed or ran out of time stops the room: the page says which agent it was, why it failed if the host has a reason and, if
    every agent of the room can still be chosen, that the same brief can be tried again after a cancel. The operator's own pause or cancel needs no explanation. A paused room that
    can only be cancelled is **Stopped**, not Paused: one whose turn ended without an answer, which includes a pause that reached
-   the turn too late, and one whose time limit ran out. The page says which, and takes no note for it. A seat on a usage hold is named. Resume is not offered while a seat
+   the turn too late, and one whose time limit ran out. The page says which, and takes no note for it. A held seat is named. Resume is not offered while a seat
    is not ready, and there is no paid fallback.
    After a non-success turn settlement (`peer.turnUnknown`, `engine.recoveredUnknown`, `peer.usageLimited`,
    `peer.authRequired`, `peer.turnFailed`, `peer.timedOut`, and the other policy or outcome refusals), the dashboard offers **only
@@ -138,8 +138,8 @@ and sends the owner's release. The host decides what can be released and checks 
     longer running.
   - Nothing is pre-filled, and nothing is sent until the attestation is complete. No provider is contacted.
 - **Blocked holds.** An earlier-build or second hold, a seat whose client the host has not confirmed as ended, one with an
-  unreadable record or an Unknown or unavailable status, or a sign-in seat that is not Ready, gets fixed text and no
-  control. An unrecognised code gets a neutral "cannot be released from the dashboard".
+  unreadable record or an Unknown or unavailable status, a sign-in seat that is not Ready, or a clock that is behind a
+  sign-in hold, gets fixed text and no control. An unrecognised code gets a neutral "cannot be released from the dashboard".
 - **Keyboard.** If a refresh removes the form you are in, because the hold was released or changed elsewhere, focus moves
   to that account's heading, or to the **Account holds** heading if the account is gone as well. After a refused release
   that keeps the form, focus is back on its button, unless you have moved on meanwhile.

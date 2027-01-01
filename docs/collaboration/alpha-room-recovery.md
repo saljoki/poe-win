@@ -30,7 +30,7 @@ The release exists only on the operator-certificate route of an Alpha Rooms host
    - the seat's availability and its A02 usage hold state: `held`, `clear`, `unended` or `unreadable`
    - each current hold's `roomId`, `sequence`, `reason`, `heldUtc` and whether it is `releasable`, with a `blockedReason` when it is not
 
-   A hold that only the seat's record has is listed with `roomId` `00000000-0000-0000-0000-000000000000`, `sequence` 0 and no `agentId` or `heldUtc`. Its reason is `usageLimited` or `unknown`. It can stand beside a hold of another kind, and each is released by itself.
+   A hold that only the seat's record has is listed with `roomId` `00000000-0000-0000-0000-000000000000`, `sequence` 0 and no `agentId` or `heldUtc`. Its reason is `usageLimited` or `unknown`. The usage limit can stand beside a hold of another kind, and each is released by itself.
 
    The blocked reasons are:
    - `hold.unknown`: the account has an Unknown hold that stands beside another hold in the store, was recorded under a seat's provider registration ID (see Account identity), or has no settlement to explain it, for example after a partial restore. The last kind also has `sequence` 0. Every other hold in the store on that account is then listed with this reason too
@@ -73,6 +73,7 @@ The release exists only on the operator-certificate route of an Alpha Rooms host
 - a launch recorded by an older build, or by a launch path that records no processes (Grok and Antigravity today)
 - an account with more than one current hold in the store, for example an Unknown beside another hold
 - a hold that an earlier build recorded under a provider registration ID
+- an Unknown hold that no settlement explains
 - a seat record that [cannot be read](alpha-providers.md#a-missing-or-damaged-record)
 
 **Retries and errors.**

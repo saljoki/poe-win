@@ -40,7 +40,7 @@ The combined drill creates a disposable repository and stages an inclusive upper
   2. Close and reopen Poe.
   3. If the note says that Poe has not confirmed yet that the program has stopped, restart Windows and open Poe again. Choose **Restart**: **Shut down** may not end every program. A new program with the same process number and name also keeps the reviewer held.
   4. On the Roundtable tab, release the hold. The turn stays without a result and is never sent again.
-- Poe does not release a hold after a launch that an older version of Poe recorded, more than one recorded hold on the same reviewer, or a hold whose local usage record it cannot read.
+- A reviewer stays held if an older version of Poe started the lost turn, if the review history has more than one hold on that reviewer, or if Poe cannot read its local usage record. This version cannot release these holds.
 - If a turn fails or runs out of its own time, the review stops with it. The window says which reviewer it was and, where Poe knows it, why. Finished turns stay readable, no other reviewer is asked, and only cancel is available. That alone does not hold the reviewer, so you can start a new review after the cancel. A client's usage limit can look like any other error to Poe, and so can an answer that is too long. The window says so.
 - The window shows plain sentences instead of internal reason codes. The follow-up panel says that every reviewer in the session receives a follow-up word for word.
 
